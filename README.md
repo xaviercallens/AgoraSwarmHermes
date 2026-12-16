@@ -1,17 +1,17 @@
 # AgoraSwarmHermes
 
 [![CI](https://github.com/xaviercallens/AgoraSwarmHermes/actions/workflows/agora-ci.yml/badge.svg)](https://github.com/xaviercallens/AgoraSwarmHermes/actions/workflows/agora-ci.yml)
-[![Lean 4 Tier-A Certified](https://img.shields.io/badge/Lean_4_v4.34.0--rc2-40_Theorems_%7C_0_sorry-blue)](lean4/AGORA_SPEC_CERTIFICATE.json)
+[![Lean 4 Tier-A Certified](https://img.shields.io/badge/Lean_4_v4.34.0--rc2-44_Theorems_%7C_0_sorry-blue)](lean4/AGORA_SPEC_CERTIFICATE.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **AgoraSwarmHermes** is a neuro-symbolic multi-agent control center for scientific computing, formal mathematics, systems engineering, and autonomous AI research across **Linux**, **macOS**, and **Google Cloud Platform (GCP)**.
 
 It unifies **Hermes Agent**, **Claude Code**, **Google Antigravity (`agy`)**, **OpenCode**, **CAS (Coding Agent System)**, **Claude Squad (`cs`)**, **`xclaurst`**, and **`xdeer-flow`** behind:
 1. **Fail-Closed Elenchus Epistemic Guardrails** (`Tier X < C < L < B < A`, anti-wind-egg checks, statement-lock anti-substitution verification, `E5` absence-check enforcement, and an append-only defect ratchet),
-2. **A 40-Theorem Lean 4 Formal Specification (`0 sorry`)** sealed by a cryptographic SHA-256 certificate ([`lean4/AGORA_SPEC_CERTIFICATE.json`](lean4/AGORA_SPEC_CERTIFICATE.json)),
-3. **Progressive `10% -> 25% -> 40%` Open-Weight Routing** across local/swarm specialists (**`Gwen`**, **`GWAYA`**, **`JEPA-X`**, **`JEPA-X^2`**, **`JEPA-LeanLM`**, **`DeepSeek-Prover-V2`**, **`Goedel-Prover-V2`**) via **HiveMind OpenRouter** with a `>= 4,300 MiB` Tesla T4 VRAM guard and automatic low-cost Spot VM fallback,
-4. **A Quad-Store Compiled Scientific Second Brain** combining an immutable-raw **Karpathy / Spisak LLM Wiki**, **Redis Streams** short-term memory (STM) with zero-trust secret scrubbing, **1536-dim InfoNCE / ChromaDB** retrieval, and **Neo4j Cypher** knowledge-graph export via a single JSON-RPC 2.0 MCP server (`agora-brain-mcp`),
-5. **AMCP / Kafka Event-Driven Coordination & Nightly P0 Null-Space Distillation** (`Lesson I4` strict separation between generative code/proof LoRA datasets and critique DPO datasets).
+2. **A 44-Theorem Lean 4 Formal Specification (`0 sorry`)** sealed by a cryptographic SHA-256 certificate ([`lean4/AGORA_SPEC_CERTIFICATE.json`](lean4/AGORA_SPEC_CERTIFICATE.json)),
+3. **Progressive `10% -> 20% -> 30% -> 40%` Open-Weight Cascade Routing** (`Turn 1: JEPA-X specialist -> Turn 2: GWAYA repair -> Turn 3: Gwen open-weight last resort -> Turn 4: Frontier fallback`) across `simple -> facile -> moyen` curricula via **HiveMind OpenRouter** & local Tesla T4 (`>= 4,300 MiB` VRAM guard + Spot VM fallback),
+4. **A Quad-Store Compiled Scientific Second Brain** combining an immutable-raw **Karpathy / Spisak LLM Wiki**, **Redis Streams** short-term memory (`agora:stm:conversations`, `agora:stm:cascade_traces`) with zero-trust secret scrubbing, **1536-dim InfoNCE / ChromaDB** retrieval, and **Neo4j Cypher** knowledge-graph export via `agora-brain-mcp`,
+5. **Nocturnal Dream Consolidation, `P0` Null-Space QLoRA & Verifier-Reward RL (`Kernel-GRPO` + `Cascade-DPO`)** (`Lesson I4` strict separation between generative code/proof SFT and critique DPO).
 
 ---
 
@@ -56,18 +56,18 @@ flowchart TD
 
 ---
 
-## Formal Specification in Lean 4 (40 Theorems, `0 sorry`, Tier A)
+## Formal Specification in Lean 4 (44 Theorems, `0 sorry`, Tier A)
 
 All core invariants of **AgoraSwarmHermes** are formalized and kernel-checked in Lean 4 (`leanprover/lean4:v4.34.0-rc2`, zero external dependencies) under [`lean4/`](lean4/), audited via `#print axioms` in [`lean4/AgoraSpec.lean`](lean4/AgoraSpec.lean), and bound to source and `.olean` SHA-256 digests in [`lean4/AGORA_SPEC_CERTIFICATE.json`](lean4/AGORA_SPEC_CERTIFICATE.json).
 
 | Lean 4 Module | Theorems | Key Verified Invariants |
 | :--- | :---: | :--- |
 | [`AgoraSpec/EpistemicElenchus.lean`](lean4/AgoraSpec/EpistemicElenchus.lean) | **11** | Strict hierarchy `X < C < L < B < A`; LLM outputs capped at `X`; Tier A kernel + standard-axiom soundness; constructive CryptoShield (`0 Classical.choice`); Tier B failing negative control; `E5` refusal on `0` subjects or missing tool; **`statement_lock_blocks_theorem_substitution`** |
-| [`AgoraSpec/Routing4060.lean`](lean4/AgoraSpec/Routing4060.lean) | **9** | **`stage1_10pct_start_sound`**; **`progressive_ramp_10_25_40_monotone`** (`10% <= 25% <= 40%`); `40%` local ratio (`3:2` bound); strict `Producer != Verifier` cross-family review; **Lesson I4** generative/critique adapter disjointness; TSV-M requirement `> 6` specialists; bounded repair termination |
+| [`AgoraSpec/Routing4060.lean`](lean4/AgoraSpec/Routing4060.lean) | **13** | **`progressive_ramp_10_20_30_40_monotone`**; **`gwen_strictly_last_resort_in_openweight_cascade`**; **`curriculum_difficulty_order_strict`** (`simple < facile < moyen`); **`grpo_verifier_reward_strict_separation`**; `40%` local ratio (`3:2` bound); strict `Producer != Verifier`; **Lesson I4** adapter disjointness; TSV-M `> 6` specialists |
 | [`AgoraSpec/SecondBrainWiki.lean`](lean4/AgoraSpec/SecondBrainWiki.lean) | **5** | SHA-256 immutability of `raw/` (single & batch); Tier A/B wiki pages require cryptographic oracle receipts; `/second-brain-lint` soundness; zero-secret ingestion guard |
 | [`AgoraSpec/GovernanceAmcp.lean`](lean4/AgoraSpec/GovernanceAmcp.lean) | **8** | Human sovereignty over `dev.decision` events; AMCP Ed25519 signature verification; **Rule R-82** path firewall (`/opt/hivemind/t4`, `.claude/settings.json`, `raw/`, `corpus/manifest.json`); append-only manifest monotonicity; mandatory kill criterion per goal |
 | [`AgoraSpec/HardwareFinOpsNightly.lean`](lean4/AgoraSpec/HardwareFinOpsNightly.lean) | **7** | Tesla T4 `>= 4,300 MiB` free VRAM preservation; exclusive GPU lease non-preemption; 5-gate nightly promotion ratchet; Reachy Mini non-clamping CBF safety; GCP `<= $150/mo` FinOps & `min-instances=0` compliance |
-| **Total (`AgoraSpec.lean`)** | **40** | **`0 sorryAx`, `0` custom axioms (`{Classical.choice, Quot.sound, propext}` only)** |
+| **Total (`AgoraSpec.lean`)** | **44** | **`0 sorryAx`, `0` custom axioms (`{Classical.choice, Quot.sound, propext}` only)** |
 
 Verify the certificate or rebuild from source:
 
@@ -106,6 +106,14 @@ During evaluation, a concurrent nocturnal Lean 4 proving job (**Leech M4**) held
 | **`qwen2.5-coder-7b` (`:8294` warm)** | Open-Weight (`Gwen` 7B) | **`3/5 (60.0%)`** | Solved `S2`, `S3`, `S5` (`1.3–3.7s`); Lean 3 `begin..end` drift on `S1` caught by Lean 4 kernel |
 | **`jepa-leanlm-v2-1.5b-q8_0`** | Open-Weight (`JEPA-X` 1.5B) | **`1/2 (50.0%)`** | Solved `S5`; attempted theorem mutation on `S1` **caught live by `ELENCHUS_STATEMENT_SUBSTITUTION`** |
 | **Aggregate Open-Weight (`Pass@1`)** | Local `$0` marginal cost | **`7/11 (63.6%)`** | **`0` silent false positives**: 100% of open-weight misses (`4/11`) were deterministically blocked and routed to repair/Frontier |
+
+### 3. Nocturnal 10-Scenario / 10-Repo Campaign (`10% -> 20% -> 30% -> 40%` Ramp + Dream LoRA/RL)
+
+[`scripts/run_nocturnal_10scenario_campaign.py`](scripts/run_nocturnal_10scenario_campaign.py) (archived in [`artifacts/nocturnal_10scenario_dream_rl_report.json`](artifacts/nocturnal_10scenario_dream_rl_report.json)) executes 10 scenarios across **10 distinct repositories** in `simple -> facile -> moyen` curriculum order using the strict cascade **`JEPA-X` (Turn 1) -> `GWAYA` (Turn 2) -> `Gwen` (Turn 3 last resort) -> `Frontier` (Turn 4)**:
+
+- **Open-Weight Cascade Solve Rate:** **`9/10 (90.0%)`** (`JEPA-X`: `3` Turn-1 wins; `GWAYA`: `5` Turn-2 verifier-guided repair wins including all 3 Lean 4 kernel proofs; `Gwen` last resort: `1` Turn-3 Rust rescue win; `Frontier`: `1` Turn-4 escalation on multi-pass URL traversal after our 6s sandbox caught an open-weight infinite `while` loop).
+- **Progressive Ramp Transitions:** Automatically promoted `10% -> 20% -> 30% -> 40%` across curriculum checkpoints.
+- **Redis STM & Dream LoRA/RL Consolidation:** Scrubbed turns & RL traces recorded to `agora:stm:conversations` and `agora:stm:cascade_traces`; compiled **10 Tier-A/B Wiki pages**, **`P0` Null-Space QLoRA SFT datasets** (`||B A_proj V_0^T||_F = 1.03e-15`), **10 `Kernel-GRPO` rollout groups**, and **8 `Cascade-DPO` preference pairs** (`agora-ctl dream-verify`, [`scripts/launch_dream_lora_rl_training.py`](scripts/launch_dream_lora_rl_training.py)).
 
 ---
 

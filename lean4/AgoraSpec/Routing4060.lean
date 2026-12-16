@@ -132,4 +132,65 @@ theorem progressive_ramp_10_25_40_monotone (localCalls frontierCalls : Nat)
   simp only [decide_eq_true_eq] at *
   refine ⟨⟨h40.1, ?_⟩, ⟨h40.1, ?_⟩⟩ <;> omega
 
+/-- Theorem 2.9: Four-stage nocturnal ramp monotonicity (40% -> 30% -> 20% -> 10%). -/
+theorem progressive_ramp_10_20_30_40_monotone (localCalls frontierCalls : Nat)
+    (h40 : meetsRampPct 40 localCalls frontierCalls = true) :
+    meetsRampPct 30 localCalls frontierCalls = true ∧
+    meetsRampPct 20 localCalls frontierCalls = true ∧
+    meetsRampPct 10 localCalls frontierCalls = true := by
+  unfold meetsRampPct at *
+  simp only [decide_eq_true_eq] at *
+  refine ⟨⟨h40.1, ?_⟩, ⟨h40.1, ?_⟩, ⟨h40.1, ?_⟩⟩ <;> omega
+
+/-- Open-weight cascade stages: JEPA-X specialist (Turn 1) -> GWAYA repair (Turn 2) -> Gwen last resort (Turn 3) -> Frontier (Turn 4). -/
+inductive CascadeTier where
+  | jepaX_Specialist
+  | gwaya_Repair
+  | gwen_OpenWeightLastResort
+  | frontier_Fallback
+  deriving Repr, DecidableEq
+
+def selectCascadeWinner (jepaOk gwayaOk gwenOk : Bool) : CascadeTier :=
+  if jepaOk then .jepaX_Specialist
+  else if gwayaOk then .gwaya_Repair
+  else if gwenOk then .gwen_OpenWeightLastResort
+  else .frontier_Fallback
+
+/-- Theorem 2.10: Gwen is invoked as open-weight winner iff both JEPA-X and GWAYA failed and Gwen passed (strict last resort before Frontier). -/
+theorem gwen_strictly_last_resort_in_openweight_cascade (jepaOk gwayaOk gwenOk : Bool) :
+    selectCascadeWinner jepaOk gwayaOk gwenOk = .gwen_OpenWeightLastResort ↔
+    (jepaOk = false ∧ gwayaOk = false ∧ gwenOk = true) := by
+  cases jepaOk <;> cases gwayaOk <;> cases gwenOk <;> decide
+
+/-- Curriculum difficulty progression: simple -> facile -> moyen. -/
+inductive CurriculumDifficulty where
+  | simple
+  | facile
+  | moyen
+  deriving Repr, DecidableEq
+
+def difficultyRank : CurriculumDifficulty → Nat
+  | .simple => 1
+  | .facile => 2
+  | .moyen => 3
+
+/-- Theorem 2.11: Strict curriculum ordering `simple < facile < moyen`. -/
+theorem curriculum_difficulty_order_strict :
+    difficultyRank .simple < difficultyRank .facile ∧
+    difficultyRank .facile < difficultyRank .moyen := by
+  decide
+
+/-- Integer-scaled (x10) Verifier-in-the-Loop RL reward: -10 (Elenchus fail), -5 (Oracle fail), +2 (Tier C), +10 (Tier A/B). -/
+def verifierRewardScaled10 (elenchusOk oracleOk tierAB : Bool) : Int :=
+  if !elenchusOk then -10
+  else if !oracleOk then -5
+  else if tierAB then 10
+  else 2
+
+/-- Theorem 2.12: Any Tier A/B verified rollout strictly dominates any unverified rollout by margin >= 15 (i.e. >= 1.5 in R) for GRPO/DPO. -/
+theorem grpo_verifier_reward_strict_separation (eFail oFail : Bool)
+    (hRejected : eFail = false ∨ oFail = false) :
+    verifierRewardScaled10 true true true - verifierRewardScaled10 eFail oFail false ≥ 15 := by
+  cases eFail <;> cases oFail <;> simp [verifierRewardScaled10] at * <;> omega
+
 end AgoraSpec.Routing4060

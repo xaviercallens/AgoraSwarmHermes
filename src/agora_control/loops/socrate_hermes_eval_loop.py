@@ -13,12 +13,53 @@ import urllib.request
 from agora_control.integrations.jepa_leanlm_client import validate_endpoint_url
 
 
-RampStage = Literal["stage1_10pct", "stage2_25pct", "stage3_40pct"]
+RampStage = Literal[
+    "stage1_10pct",
+    "stage2_20pct",
+    "stage3_30pct",
+    "stage4_40pct",
+    "stage2_25pct",
+    "stage3_40pct",
+]
+CurriculumDifficulty = Literal["simple", "facile", "moyen"]
+
 STAGE_TARGET_PCT: dict[RampStage, int] = {
     "stage1_10pct": 10,
+    "stage2_20pct": 20,
+    "stage3_30pct": 30,
+    "stage4_40pct": 40,
     "stage2_25pct": 25,
     "stage3_40pct": 40,
 }
+
+FOUR_STAGE_LADDER: tuple[RampStage, ...] = (
+    "stage1_10pct",
+    "stage2_20pct",
+    "stage3_30pct",
+    "stage4_40pct",
+)
+
+OPENWEIGHT_CASCADE_ORDER: tuple[str, ...] = ("jepa_x", "gwaya", "gwen")
+
+
+def select_openweight_cascade_chain(domain: str) -> list[dict[str, str]]:
+    """Return the strict open-weight cascade: Turn 1 JEPA-X specialist -> Turn 2 GWAYA -> Turn 3 Gwen (last resort)."""
+    dom = domain.strip().lower()
+    jepa_specialist_by_domain = {
+        "lean4": "jepa-leanlm-v2-1.5b-q8_0",
+        "math": "jepa-leanlm-v2-1.5b-q8_0",
+        "rust": "hivemind-jepa-rustlm:v2",
+        "security": "hivemind-jepa-seclm:v2",
+        "biology": "hivemind-jepa-biolm:v2",
+        "physics": "hivemind-jepa-physlm:v2",
+        "quantum": "hivemind-jepa-quantumlm:v2",
+    }
+    jepa_model = jepa_specialist_by_domain.get(dom, "hivemind-jepa-x-swarm:v2")
+    return [
+        {"turn": "1", "family": "jepa_x", "role": "primary_specialist", "model": jepa_model},
+        {"turn": "2", "family": "gwaya", "role": "secondary_neurosymbolic_repair", "model": "gwaya-qwen2.5-coder-3b-q4_k_m"},
+        {"turn": "3", "family": "gwen", "role": "openweight_last_resort", "model": "qwen2.5-coder-7b-warm-8294"},
+    ]
 
 
 @dataclass(frozen=True)
@@ -52,8 +93,9 @@ class ModelEvalRecord:
 class SocrateHermesRampScheduler:
     """Deterministic 10% -> 25% -> 40% open-weight generation scheduler with automatic Elenchus promotion/freeze."""
 
-    def __init__(self, *, stage: RampStage = "stage1_10pct") -> None:
+    def __init__(self, *, stage: RampStage = "stage1_10pct", four_stage_mode: bool = False) -> None:
         self.stage: RampStage = stage
+        self.four_stage_mode: bool = four_stage_mode or stage in ("stage2_20pct", "stage3_30pct", "stage4_40pct")
         self.local_generated: int = 0
         self.frontier_generated: int = 0
 
@@ -72,14 +114,20 @@ class SocrateHermesRampScheduler:
         return (self.local_generated * 100.0) / self.total
 
     def select_generator_tier(self, step_index: int) -> Literal["local_t4_openweight", "frontier_carbon"]:
-        """Deterministically allocate >= target_pct (start: 10% = 1 of every 10 tasks) to T4 open-weight models."""
+        """Deterministically allocate >= target_pct (10%, 20%, 25%, 30%, 40%) to open-weight models."""
+        if step_index < 0:
+            return "frontier_carbon"
         pct = self.target_pct
         if pct == 10:
-            return "local_t4_openweight" if (step_index >= 0 and step_index % 10 == 0) else "frontier_carbon"
+            return "local_t4_openweight" if (step_index % 10 == 0) else "frontier_carbon"
+        if pct == 20:
+            return "local_t4_openweight" if (step_index % 5 == 0) else "frontier_carbon"
         if pct == 25:
-            return "local_t4_openweight" if (step_index >= 0 and step_index % 4 == 0) else "frontier_carbon"
+            return "local_t4_openweight" if (step_index % 4 == 0) else "frontier_carbon"
+        if pct == 30:
+            return "local_t4_openweight" if ((step_index % 10) in (0, 3, 6)) else "frontier_carbon"
         slot = step_index % 100
-        if step_index >= 0 and slot < pct:
+        if slot < pct:
             return "local_t4_openweight"
         return "frontier_carbon"
 
@@ -90,7 +138,18 @@ class SocrateHermesRampScheduler:
             self.frontier_generated += 1
 
     def evaluate_stage_transition(self, *, verified_pass_rate: float, sample_size: int) -> RampStage:
-        """Promote 10% -> 25% -> 40% ONLY if Elenchus oracle pass rate >= 0.70 on >= 5 tasks; freeze if < 0.50."""
+        """Promote 10%->20%->30%->40% (or legacy 10%->25%->40%) if oracle pass rate >= 0.70; revert one step if < 0.50."""
+        if sample_size < 3:
+            return self.stage
+        if self.four_stage_mode:
+            idx = FOUR_STAGE_LADDER.index(self.stage) if self.stage in FOUR_STAGE_LADDER else 0
+            if verified_pass_rate < 0.50:
+                self.stage = FOUR_STAGE_LADDER[max(0, idx - 1)]
+                return self.stage
+            if verified_pass_rate >= 0.70 and idx + 1 < len(FOUR_STAGE_LADDER):
+                self.stage = FOUR_STAGE_LADDER[idx + 1]
+            return self.stage
+
         if sample_size < 5:
             return self.stage
         if verified_pass_rate < 0.50:

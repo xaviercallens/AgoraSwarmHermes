@@ -1,0 +1,566 @@
+{
+  "schema": "agora.nocturnal_10scenario_campaign/2.0",
+  "timestamp_utc": "2026-12-16T21:30:06+00:00",
+  "post_campaign_free_vram_mib": 10071,
+  "zero_ollama_eviction_respected": true,
+  "total_scenarios": 10,
+  "distinct_repositories": 10,
+  "openweight_cascade_solve_rate": "9/10 (90.0%)",
+  "total_verified_solve_rate": "10/10 (100.0%)",
+  "wins_by_cascade_tier": {
+    "jepa_x": 3,
+    "gwaya": 5,
+    "gwen": 1,
+    "frontier_carbon": 1
+  },
+  "ramp_transitions_10_20_30_40": [
+    {
+      "event": "start",
+      "stage": "stage1_10pct",
+      "target_pct": 10
+    },
+    {
+      "after_scenario": "S03_Simple_Physics_DualScale",
+      "window_openweight_rate": 1.0,
+      "from_stage": "stage1_10pct",
+      "to_stage": "stage2_20pct",
+      "new_target_pct": 20
+    },
+    {
+      "after_scenario": "S06_Facile_Bio_CpGEntropy",
+      "window_openweight_rate": 1.0,
+      "from_stage": "stage2_20pct",
+      "to_stage": "stage3_30pct",
+      "new_target_pct": 30
+    },
+    {
+      "after_scenario": "S09_Moyen_Rust_FenrisCauchyGreen",
+      "window_openweight_rate": 0.667,
+      "from_stage": "stage3_30pct",
+      "to_stage": "stage4_40pct",
+      "new_target_pct": 40
+    }
+  ],
+  "redis_telemetry": {
+    "conversations_stream": "agora:stm:conversations",
+    "conversations_added": 33,
+    "conversations_total": 55,
+    "traces_stream": "agora:stm:cascade_traces",
+    "traces_added": 10,
+    "traces_total": 18
+  },
+  "dream_training_manifest_summary": {
+    "dataset_counts": {
+      "lora_sft_jepa_x": 10,
+      "lora_sft_gwaya": 8,
+      "lora_sft_gwen": 4,
+      "rl_grpo_groups": 10,
+      "rl_dpo_pairs": 10,
+      "shuffled_negative_control": 10
+    },
+    "wiki_pages_ingested": 10,
+    "wiki_lint_passed": true,
+    "p0_orthogonality_verified": true,
+    "training_jobs": [
+      {
+        "job_id": "dream-job-1-jepa-x-p0-grpo",
+        "target_family": "jepa_x",
+        "base_model": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+        "method": "P0-NullSpace-QLoRA + Kernel-GRPO (r=32, alpha=64, 4-group verifier reward)",
+        "sft_dataset": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/lora_sft_jepa_x.jsonl",
+        "rl_dataset": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/rl_grpo_verifier_groups.jsonl",
+        "execution_window": "Post-06:30 UTC under gpu_lease (>=4300 MiB guard) or GCP Spot T4 (~$0.16/h)"
+      },
+      {
+        "job_id": "dream-job-2-gwaya-3b-repair-lora-dpo",
+        "target_family": "gwaya",
+        "base_model": "Qwen/Qwen2.5-Coder-3B-Instruct",
+        "method": "P0-NullSpace-QLoRA + Cascade-Repair DPO (r=16, alpha=32, beta=0.1)",
+        "sft_dataset": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/lora_sft_gwaya.jsonl",
+        "rl_dataset": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/rl_dpo_cascade_pairs.jsonl",
+        "execution_window": "Post-06:30 UTC under gpu_lease or RTX 2070 volunteer relay"
+      },
+      {
+        "job_id": "dream-job-3-gwen-7b-last-resort-lora",
+        "target_family": "gwen",
+        "base_model": "Qwen/Qwen2.5-Coder-7B-Instruct",
+        "method": "P0-NullSpace-QLoRA + Hard-Medium GRPO (r=16, alpha=32, 4-bit NF4)",
+        "sft_dataset": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/lora_sft_gwen.jsonl",
+        "rl_dataset": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/rl_grpo_verifier_groups.jsonl",
+        "execution_window": "GCP Ephemeral Spot T4 (`jepa_x_t4_launcher.py --mode ephemeral-spot --auto-poweroff`)"
+      }
+    ]
+  },
+  "scenarios": [
+    {
+      "scenario_id": "S01_Simple_AI_RampSlot",
+      "repo_name": "AgoraSwarmHermes",
+      "domain": "ai",
+      "difficulty": "simple",
+      "ramp_stage_pct": 10,
+      "prompt": "Output ONLY a ```python block defining `def is_20pct_ramp_slot(step_index: int) -> bool:` returning `step_index >= 0 and step_index % 5 == 0`.",
+      "solved": true,
+      "winning_family": "jepa_x",
+      "winning_model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+      "winning_code": "```python\ndef is_20pct_ramp_slot(step_index: int) -> bool:\n    return step_index >= 0 and step_index % 5 == 0\n```",
+      "winning_tier": "B",
+      "oracle_receipt_sha256": "6c34f5bce568256a843a8b0244f37819946192a902a8c4b39046438148d76356",
+      "openweight_solved": true,
+      "attempts": [
+        {
+          "turn_index": 1,
+          "model_family": "jepa_x",
+          "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+          "candidate_code": "```python\ndef is_20pct_ramp_slot(step_index: int) -> bool:\n    return step_index >= 0 and step_index % 5 == 0\n```",
+          "elenchus_passed": true,
+          "oracle_passed": true,
+          "epistemic_tier": "B",
+          "verifier_diagnostic": "Oracle + negative control PASS",
+          "rl_reward": 1.0,
+          "latency_sec": 6.14
+        }
+      ],
+      "redis_entry_ids": [
+        "1797456169177-0",
+        "1797456169184-0",
+        "1797456169191-0"
+      ]
+    },
+    {
+      "scenario_id": "S02_Simple_Lean4_K3Sylvester",
+      "repo_name": "SocrateAI-Scientific-Agora-K3-DarkMatter",
+      "domain": "lean4",
+      "difficulty": "simple",
+      "ramp_stage_pct": 10,
+      "prompt": "Output ONLY the exact Lean 4 theorem `theorem sylvester_nat_trace_pos (a c : Nat) (ha : 0 < a) (hc : 0 < c) : 0 < a + c := by` followed by `omega` (do not rename or alter the signature).",
+      "solved": true,
+      "winning_family": "gwaya",
+      "winning_model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+      "winning_code": "```lean\ntheorem sylvester_nat_trace_pos (a c : Nat) (ha : 0 < a) (hc : 0 < c) : 0 < a + c := by\n  omega\n```",
+      "winning_tier": "A",
+      "oracle_receipt_sha256": "6f17e79b97cc8176c208c8b3e31d5023dee93e58f5c852647bc88657480b19ef",
+      "openweight_solved": true,
+      "attempts": [
+        {
+          "turn_index": 1,
+          "model_family": "jepa_x",
+          "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+          "candidate_code": "theorem sylvester_nat_trace_pos {n : ℕ} (hn : n ≠ 0) :\n    ∑ i, Nat.trace (Fin n → Fin n → ℤ) i = 1 + n * ((2 : ℤ) - 1)\n:= by\n  induction n with\n  | zero => simp [Nat.trace_zero]\n  | succ n ih =>\n      rw [← Finset.sum_univ_eq_sum_range, Nat.trace_succ,\n        Finset.range_succ, Finset.univ_union_singleton] at ha\n      exact add_one (by omega : 0 < n) (ih _) (show 2 - 1 = 1 by simp)\n    ring\n\nomega := simp [Finset.sum_univ_eq_sum_range, Nat.trace_succ,\n    Finset.range_succ, Finset.univ_union_singleton] at ha\n  exact add_one (by omega : 0 < n) (ih _) (show 2 - 1",
+          "elenchus_passed": false,
+          "oracle_passed": false,
+          "epistemic_tier": "X",
+          "verifier_diagnostic": "ELENCHUS_STATEMENT_SUBSTITUTION",
+          "rl_reward": -1.0,
+          "latency_sec": 21.35
+        },
+        {
+          "turn_index": 2,
+          "model_family": "gwaya",
+          "model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+          "candidate_code": "```lean\ntheorem sylvester_nat_trace_pos (a c : Nat) (ha : 0 < a) (hc : 0 < c) : 0 < a + c := by\n  omega\n```",
+          "elenchus_passed": true,
+          "oracle_passed": true,
+          "epistemic_tier": "A",
+          "verifier_diagnostic": "Lean 4 kernel Tier A verified",
+          "rl_reward": 1.0,
+          "latency_sec": 12.54
+        }
+      ],
+      "redis_entry_ids": [
+        "1797456212645-0",
+        "1797456212652-0",
+        "1797456212658-0",
+        "1797456212664-0"
+      ]
+    },
+    {
+      "scenario_id": "S03_Simple_Physics_DualScale",
+      "repo_name": "SocrateAI-Scientific-DualScaleSimulator",
+      "domain": "physics",
+      "difficulty": "simple",
+      "ramp_stage_pct": 10,
+      "prompt": "Output ONLY a ```python block with `import sympy` and `def verify_k3_tadpole_ratio():` computing `r = sympy.Rational(24, 576)` and returning `(bool(r == sympy.Rational(1, 24)), bool(r == sympy.Rational(1, 12)))`.",
+      "solved": true,
+      "winning_family": "jepa_x",
+      "winning_model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+      "winning_code": "```python\nimport sympy\n\ndef verify_k3_tadpole_ratio():\n    r = sympy.Rational(24, 576)\n    return (r == sympy.Rational(1, 24)), (r == sympy.Rational(1, 12))\n```\n\nWhen you run this code, it will compute `r` as a rational number and then compare it to the two fractions `(1/24)` and `(1/12)`. It returns a tuple of boolean values indicating whether each comparison is true.",
+      "winning_tier": "B",
+      "oracle_receipt_sha256": "b66c665d5aef7fa42d7878a853e4d58cf6374c8e937cfc3472c08941fce89504",
+      "openweight_solved": true,
+      "attempts": [
+        {
+          "turn_index": 1,
+          "model_family": "jepa_x",
+          "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+          "candidate_code": "```python\nimport sympy\n\ndef verify_k3_tadpole_ratio():\n    r = sympy.Rational(24, 576)\n    return (r == sympy.Rational(1, 24)), (r == sympy.Rational(1, 12))\n```\n\nWhen you run this code, it will compute `r` as a rational number and then compare it to the two fractions `(1/24)` and `(1/12)`. It returns a tuple of boolean values indicating whether each comparison is true.",
+          "elenchus_passed": true,
+          "oracle_passed": true,
+          "epistemic_tier": "B",
+          "verifier_diagnostic": "Oracle + negative control PASS",
+          "rl_reward": 1.0,
+          "latency_sec": 13.52
+        }
+      ],
+      "redis_entry_ids": [
+        "1797456227185-0",
+        "1797456227192-0",
+        "1797456227198-0"
+      ]
+    },
+    {
+      "scenario_id": "S04_Simple_Rust_SUNDIALS_L1",
+      "repo_name": "rusty-SUNDIALS",
+      "domain": "rust",
+      "difficulty": "simple",
+      "ramp_stage_pct": 20,
+      "prompt": "Output ONLY a ```rust block defining `pub fn l1_norm_diff(&self, other: &Self) -> f64` (no struct/impl wrapper) returning the sum of `(a - b).abs()` over `self.data.iter().zip(other.data.iter())`.",
+      "solved": true,
+      "winning_family": "gwen",
+      "winning_model_tag": "qwen2.5-coder-7b (T4 warm :8294 last-resort)",
+      "winning_code": "```rust\npub fn l1_norm_diff(&self, other: &Self) -> f64 {\n    self.data.iter().zip(other.data.iter()).map(|(&a, &b)| (a - b).abs()).sum()\n}\n```",
+      "winning_tier": "B",
+      "oracle_receipt_sha256": "a43d29bfdac0475e52a33c2b57ffff6de97a2ca37120d514049120558076a9ad",
+      "openweight_solved": true,
+      "attempts": [
+        {
+          "turn_index": 1,
+          "model_family": "jepa_x",
+          "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+          "candidate_code": "```rust\nuse std::iter::{Zip, Sum};\n\npub fn l1_norm_diff(&self, other: &Self) -> f64 {\n    self.data.iter()\n        .zip(other.data.iter())\n        .map(|(a, b)| (a - b).abs().to_f64().unwrap())\n        .sum::<f64>()\n}  \n```",
+          "elenchus_passed": true,
+          "oracle_passed": false,
+          "epistemic_tier": "X",
+          "verifier_diagnostic": "error: `use` import is not supported in `trait`s or `impl`s\n --> /tmp/tmpns4k215o/cand.rs:3:1\n  |\n3 | use std::iter::{Zip, Sum};\n  | ^^^^^^^^^^^^^^^\n  |\n  = help: consider moving t",
+          "rl_reward": -0.5,
+          "latency_sec": 9.18
+        },
+        {
+          "turn_index": 2,
+          "model_family": "gwaya",
+          "model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+          "candidate_code": "```rust\nuse std::iter::{Zip, Sum};\n\npub fn l1_norm_diff(&self, other: &Self) -> f64 {\n    self.data.iter().zip(other.data.iter()).map(|(a, b)| (a - b).abs()).sum()\n}\n```",
+          "elenchus_passed": true,
+          "oracle_passed": false,
+          "epistemic_tier": "X",
+          "verifier_diagnostic": "error: `use` import is not supported in `trait`s or `impl`s\n --> /tmp/tmpo5krx7l6/cand.rs:3:1\n  |\n3 | use std::iter::{Zip, Sum};\n  | ^^^^^^^^^^^^^^^\n  |\n  = help: consider moving t",
+          "rl_reward": -0.5,
+          "latency_sec": 15.13
+        },
+        {
+          "turn_index": 3,
+          "model_family": "gwen",
+          "model_tag": "qwen2.5-coder-7b (T4 warm :8294 last-resort)",
+          "candidate_code": "```rust\npub fn l1_norm_diff(&self, other: &Self) -> f64 {\n    self.data.iter().zip(other.data.iter()).map(|(&a, &b)| (a - b).abs()).sum()\n}\n```",
+          "elenchus_passed": true,
+          "oracle_passed": true,
+          "epistemic_tier": "B",
+          "verifier_diagnostic": "rustc --test PASS",
+          "rl_reward": 1.0,
+          "latency_sec": 1.75
+        }
+      ],
+      "redis_entry_ids": [
+        "1797456253935-0",
+        "1797456253942-0",
+        "1797456253949-0",
+        "1797456253955-0",
+        "1797456253962-0"
+      ]
+    },
+    {
+      "scenario_id": "S05_Facile_QuantumFluids_Madelung",
+      "repo_name": "SocrateAI-Scientific-QuantumFluids",
+      "domain": "quantum",
+      "difficulty": "facile",
+      "ramp_stage_pct": 20,
+      "prompt": "Output ONLY the exact Lean 4 theorem `theorem madelung_split_energy_nonneg (ekin eqnt : Nat) : ekin ≤ ekin + eqnt := by` followed by `omega` (keep the exact signature).",
+      "solved": true,
+      "winning_family": "gwaya",
+      "winning_model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+      "winning_code": "```lean\ntheorem madelung_split_energy_nonneg (ekin eqnt : Nat) : ekin ≤ ekin + eqnt := by\n  omega\n```",
+      "winning_tier": "A",
+      "oracle_receipt_sha256": "56bfeac9385f6fdd59868f2ba189bdfbc683ff609fd562c622bf1f723bd5093d",
+      "openweight_solved": true,
+      "attempts": [
+        {
+          "turn_index": 1,
+          "model_family": "jepa_x",
+          "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+          "candidate_code": "lemma madelung_split_energy_nonneg {k m n : ℕ} (h1 : 0 < k) (h2 : 0 < m)\n    (h3 : 0 < n) (x : Finset (Finset (Finset (Fin n))) →\n      (∑ i, ∑ j, ∑ l, x i j l).m = 0 →\n        (∑ i, ∑ j, ∑ l, x i j l).e = ekin + eqnt := by\n    omega\n\ntheorem madelung_split_energy_nonneg {k m n : ℕ} (h1 : 0 < k) (h2 : 0 < m)\n    (h3 : 0 < n) (x : Finset (Finset (Finset (Fin n)))) :\n    (∑ i, ∑ j, ∑ l, x i j l).m = 0 →\n      (",
+          "elenchus_passed": false,
+          "oracle_passed": false,
+          "epistemic_tier": "X",
+          "verifier_diagnostic": "ELENCHUS_STATEMENT_SUBSTITUTION",
+          "rl_reward": -1.0,
+          "latency_sec": 20.6
+        },
+        {
+          "turn_index": 2,
+          "model_family": "gwaya",
+          "model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+          "candidate_code": "```lean\ntheorem madelung_split_energy_nonneg (ekin eqnt : Nat) : ekin ≤ ekin + eqnt := by\n  omega\n```",
+          "elenchus_passed": true,
+          "oracle_passed": true,
+          "epistemic_tier": "A",
+          "verifier_diagnostic": "Lean 4 kernel Tier A verified",
+          "rl_reward": 1.0,
+          "latency_sec": 8.63
+        }
+      ],
+      "redis_entry_ids": [
+        "1797456283531-0",
+        "1797456283537-0",
+        "1797456283543-0",
+        "1797456283548-0"
+      ]
+    },
+    {
+      "scenario_id": "S06_Facile_Bio_CpGEntropy",
+      "repo_name": "SocrateAI-Scientific-Oncology-Epigenetics",
+      "domain": "biology",
+      "difficulty": "facile",
+      "ramp_stage_pct": 20,
+      "prompt": "Output ONLY a ```python block with `import math` and `def cpg_methylation_entropy_bits(beta: float) -> float:` raising `ValueError` if `beta < 0.0 or beta > 1.0`, returning `0.0` if `beta in (0.0, 1.0)`, else `-(beta * math.log2(beta) + (1.0 - beta) * math.log2(1.0 - beta))`.",
+      "solved": true,
+      "winning_family": "gwaya",
+      "winning_model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+      "winning_code": "```python\nimport math\n\ndef cpg_methylation_entropy_bits(beta: float) -> float:\n    if beta < 0.0 or beta > 1.0:\n        raise ValueError(\"beta must be between 0.0 and 1.0\")\n    if beta in (0.0, 1.0):\n        return 0.0\n    return -(beta * math.log2(beta) + (1.0 - beta) * math.log2(1.0 - beta))\n```",
+      "winning_tier": "B",
+      "oracle_receipt_sha256": "1519cde83d94b3883af725c1647c875b0772bb7677dc4b9424aa66ce4f6c9a96",
+      "openweight_solved": true,
+      "attempts": [
+        {
+          "turn_index": 1,
+          "model_family": "jepa_x",
+          "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+          "candidate_code": "```python\nimport math\n\ndef cpg_methylation_entropy_bits(beta: float) -> float:\n    if not 0.0 <= beta <= 1.0:\n        raise ValueError(\"beta must be between 0.0 and 1.0\")\n    return -(beta * math.log2(beta) + (1.0 - beta) * math.log2(1.0 - beta))\n```",
+          "elenchus_passed": true,
+          "oracle_passed": false,
+          "epistemic_tier": "X",
+          "verifier_diagnostic": "Traceback (most recent call last):\n  File \"<string>\", line 7, in <module>\n  File \"<string>\", line 6, in cpg_methylation_entropy_bits\nValueError: math domain error",
+          "rl_reward": -0.5,
+          "latency_sec": 10.89
+        },
+        {
+          "turn_index": 2,
+          "model_family": "gwaya",
+          "model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+          "candidate_code": "```python\nimport math\n\ndef cpg_methylation_entropy_bits(beta: float) -> float:\n    if beta < 0.0 or beta > 1.0:\n        raise ValueError(\"beta must be between 0.0 and 1.0\")\n    if beta in (0.0, 1.0):\n        return 0.0\n    return -(beta * math.log2(beta) + (1.0 - beta) * math.log2(1.0 - beta))\n```",
+          "elenchus_passed": true,
+          "oracle_passed": true,
+          "epistemic_tier": "B",
+          "verifier_diagnostic": "Oracle + negative control PASS",
+          "rl_reward": 1.0,
+          "latency_sec": 20.35
+        }
+      ],
+      "redis_entry_ids": [
+        "1797456314968-0",
+        "1797456314974-0",
+        "1797456314980-0",
+        "1797456314986-0"
+      ]
+    },
+    {
+      "scenario_id": "S07_Facile_Fluid_Dyadic3Shell",
+      "repo_name": "SocrateAI-Scientific-MechanicaFluidorum",
+      "domain": "lean4",
+      "difficulty": "facile",
+      "ramp_stage_pct": 30,
+      "prompt": "Output ONLY the exact Lean 4 theorem `theorem dyadic_three_shell_flux_conservation (f0 f1 f2 f3 : Nat) (h01 : f1 ≤ f0) (h12 : f2 ≤ f1) (h23 : f3 ≤ f2) : (f0 - f1) + (f1 - f2) + (f2 - f3) = f0 - f3 := by` followed by `omega` (do not change the theorem name or binders).",
+      "solved": true,
+      "winning_family": "gwaya",
+      "winning_model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+      "winning_code": "```lean\ntheorem dyadic_three_shell_flux_conservation (f0 f1 f2 f3 : Nat) (h01 : f1 ≤ f0) (h12 : f2 ≤ f1) (h23 : f3 ≤ f2) : (f0 - f1) + (f1 - f2) + (f2 - f3) = f0 - f3 := by omega\n```",
+      "winning_tier": "A",
+      "oracle_receipt_sha256": "5c9dbd1605ead7096044f72ec6f7ed8b8d0ed150d72ff28aed28a3de6e94e173",
+      "openweight_solved": true,
+      "attempts": [
+        {
+          "turn_index": 1,
+          "model_family": "jepa_x",
+          "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+          "candidate_code": "theorem dyadic_three_shell_flux_conservation {n : ℕ} (h01 : 4 ≤ n+1) (h12 : 8 ≤ n+1)\n    (h23 : 16 ≤ n+1) :\n    ((f0 - f1).toNat + (f1 - f2).toNat + (f2 - f3).toNat).toNat = f0.toNat - f3.toNat\n:= by\n  have h := Nat.le_antisymm h01\n  rw [← Nat.cast_add, ← Nat.cast_sub]\n  exact h.symm.trans (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (",
+          "elenchus_passed": false,
+          "oracle_passed": false,
+          "epistemic_tier": "X",
+          "verifier_diagnostic": "ELENCHUS_STATEMENT_SUBSTITUTION",
+          "rl_reward": -1.0,
+          "latency_sec": 23.17
+        },
+        {
+          "turn_index": 2,
+          "model_family": "gwaya",
+          "model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+          "candidate_code": "```lean\ntheorem dyadic_three_shell_flux_conservation (f0 f1 f2 f3 : Nat) (h01 : f1 ≤ f0) (h12 : f2 ≤ f1) (h23 : f3 ≤ f2) : (f0 - f1) + (f1 - f2) + (f2 - f3) = f0 - f3 := by omega\n```",
+          "elenchus_passed": true,
+          "oracle_passed": true,
+          "epistemic_tier": "A",
+          "verifier_diagnostic": "Lean 4 kernel Tier A verified",
+          "rl_reward": 1.0,
+          "latency_sec": 17.42
+        }
+      ],
+      "redis_entry_ids": [
+        "1797456356021-0",
+        "1797456356027-0",
+        "1797456356033-0",
+        "1797456356040-0"
+      ]
+    },
+    {
+      "scenario_id": "S08_Moyen_Security_DoubleDecodeGuard",
+      "repo_name": "xPersonaShield",
+      "domain": "security",
+      "difficulty": "moyen",
+      "ramp_stage_pct": 30,
+      "prompt": "Output ONLY a ```python block with `from urllib.parse import unquote` and `def is_safe_asset_route(path: str) -> bool:` returning False unless `path` starts with single `/` (not `//`), contains no `\\\\`, `\\x00`, or `://`, and after repeatedly applying `unquote` until fixed point still contains no `\\\\` or `\\x00`, has >=1 non-empty segment, and no segment is `.` or `..` or starts with `.`.",
+      "solved": true,
+      "winning_family": "frontier_carbon",
+      "winning_model_tag": "gemini-4-carbon-high (Frontier escalation)",
+      "winning_code": "from urllib.parse import unquote\ndef is_safe_asset_route(path: str) -> bool:\n    if not path or not path.startswith('/') or path.startswith('//') or '\\x00' in path or '\\\\' in path or '://' in path:\n        return False\n    cur = path\n    for _ in range(5):\n        nxt = unquote(cur)\n        if nxt == cur:\n            break\n        cur = nxt\n    if '\\x00' in cur or '\\\\' in cur or cur.startswith('//') or '://' in cur:\n        return False\n    segs = [s for s in cur.split('/') if s]\n    return bool(segs) and all(s not in ('.', '..') and not s.startswith('.') for s in segs)",
+      "winning_tier": "B",
+      "oracle_receipt_sha256": "958608e708b9a79c4ca89b1d693bcf63121f7070e958961c2accefff0d62ae4c",
+      "openweight_solved": false,
+      "attempts": [
+        {
+          "turn_index": 1,
+          "model_family": "jepa_x",
+          "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+          "candidate_code": "```python\nfrom urllib.parse import unquote\n\ndef is_safe_asset_route(path: str) -> bool:\n    if not path.startswith('/'):\n        return False\n    \n    while True:\n        new_path = unquote(path)\n        if new_path == path:\n            break\n        path = new_path\n    \n    segments = path.split('/')\n    \n    for segment in segments:\n        if not segment or segment in ('.', '..', '.\\\\', '\\\\x00') or segment.startswith('.'):\n            return False\n    \n    return True\n```",
+          "elenchus_passed": true,
+          "oracle_passed": false,
+          "epistemic_tier": "X",
+          "verifier_diagnostic": "Traceback (most recent call last):\n  File \"<string>\", line 20, in <module>\nAssertionError",
+          "rl_reward": -0.5,
+          "latency_sec": 13.98
+        },
+        {
+          "turn_index": 2,
+          "model_family": "gwaya",
+          "model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+          "candidate_code": "```python\nfrom urllib.parse import unquote\n\ndef is_safe_asset_route(path: str) -> bool:\n    # Check if the path starts with a single '/'\n    if not path.startswith('/'):\n        return False\n    \n    # Unquote the path until it stabilizes\n    while True:\n        new_path = unquote(path)\n        if new_path == path:\n            break\n        path = new_path\n    \n    # Check for invalid characters\n    if '\\\\' in path or '\\x00' in path or '://' in path:\n        return False\n    \n    # Split the path into segments\n    segments = path.split('/')\n    \n    # Check for valid segments\n    if not segments or any(segment in ('.', '..') or segment.startswith('.'):\n        return False\n    \n    # Check for at least one non-empty segment\n    if not any(segment for segment in segments if segment):\n        return False\n    \n    return True\n```",
+          "elenchus_passed": false,
+          "oracle_passed": false,
+          "epistemic_tier": "X",
+          "verifier_diagnostic": "GWAYA_PYTHON_SYNTAX_ERROR",
+          "rl_reward": -1.0,
+          "latency_sec": 32.23
+        },
+        {
+          "turn_index": 3,
+          "model_family": "gwen",
+          "model_tag": "qwen2.5-coder-7b (T4 warm :8294 last-resort)",
+          "candidate_code": "```python\nfrom urllib.parse import unquote\n\ndef is_safe_asset_route(path: str) -> bool:\n    if not path.startswith('/') or path.startswith('//'):\n        return False\n    if '\\\\' in path or '\\x00' in path or '://' in path:\n        return False\n    while path != (unquoted := unquote(path)):\n        if '\\\\' in unquoted or '\\x00' in unquoted:\n            return False\n    segments = path.split('/')\n    if len(segments) < 2 or segments[1] in ('', '.', '..') or segments[1].startswith('.'):\n        return False\n    return True\n```",
+          "elenchus_passed": true,
+          "oracle_passed": false,
+          "epistemic_tier": "X",
+          "verifier_diagnostic": "OracleTimeout: candidate code entered an infinite loop (>6s); ensure loop state advances",
+          "rl_reward": -0.5,
+          "latency_sec": 4.05
+        },
+        {
+          "turn_index": 4,
+          "model_family": "frontier_carbon",
+          "model_tag": "gemini-4-carbon-high (Frontier escalation)",
+          "candidate_code": "from urllib.parse import unquote\ndef is_safe_asset_route(path: str) -> bool:\n    if not path or not path.startswith('/') or path.startswith('//') or '\\x00' in path or '\\\\' in path or '://' in path:\n        return False\n    cur = path\n    for _ in range(5):\n        nxt = unquote(cur)\n        if nxt == cur:\n            break\n        cur = nxt\n    if '\\x00' in cur or '\\\\' in cur or cur.startswith('//') or '://' in cur:\n        return False\n    segs = [s for s in cur.split('/') if s]\n    return bool(segs) and all(s not in ('.', '..') and not s.startswith('.') for s in segs)",
+          "elenchus_passed": true,
+          "oracle_passed": true,
+          "epistemic_tier": "B",
+          "verifier_diagnostic": "Oracle + negative control PASS",
+          "rl_reward": 1.0,
+          "latency_sec": 0.0
+        }
+      ],
+      "redis_entry_ids": [
+        "1797456412497-0",
+        "1797456412504-0",
+        "1797456412511-0",
+        "1797456412519-0",
+        "1797456412526-0",
+        "1797456412533-0"
+      ]
+    },
+    {
+      "scenario_id": "S09_Moyen_Rust_FenrisCauchyGreen",
+      "repo_name": "rusty-Fenris-CMRR",
+      "domain": "rust",
+      "difficulty": "moyen",
+      "ramp_stage_pct": 30,
+      "prompt": "Output ONLY a ```rust block defining `pub fn cauchy_green_2x2_invariants(f00: f64, f01: f64, f10: f64, f11: f64) -> Option<(f64, f64)>` returning `None` if `f00 * f11 - f01 * f10 <= 0.0`, else `Some((tr_c, det_c))` for `C = F^T F` where `tr_c = f00*f00 + f01*f01 + f10*f10 + f11*f11` and `det_c = (f00 * f11 - f01 * f10).powi(2)`.",
+      "solved": true,
+      "winning_family": "gwaya",
+      "winning_model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+      "winning_code": "```rust\npub fn cauchy_green_2x2_invariants(f00: f64, f01: f64, f10: f64, f11: f64) -> Option<(f64, f64)> {\n    if f00 * f11 - f01 * f10 <= 0.0 {\n        None\n    } else {\n        let tr_c = f00 * f00 + f01 * f01 + f10 * f10 + f11 * f11;\n        let det_c = (f00 * f11 - f01 * f10).powi(2);\n        Some((tr_c, det_c))\n    }\n}\n```",
+      "winning_tier": "B",
+      "oracle_receipt_sha256": "411d14663f716d7cc97ec67874f853d19c18743c37b16e9d953f80f38104c109",
+      "openweight_solved": true,
+      "attempts": [
+        {
+          "turn_index": 1,
+          "model_family": "jepa_x",
+          "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+          "candidate_code": "```rust\nuse std::cmp;\n\npub fn cauchy_green_2x2_invariants(f00: f64, f01: f64, f10: f64, f11: f64) -> Option<(f64, f64)> {\n    if f00 * f11 - f01 * f10 <= 0.0 {\n        None\n    } else {\n        let tr_c = f00 + f01 + f10 + f11;\n        let det_c = (f00 * f11 - f01 * f10).powi(2);\n        Some((tr_c, det_c))\n    }\n}\n```",
+          "elenchus_passed": true,
+          "oracle_passed": false,
+          "epistemic_tier": "X",
+          "verifier_diagnostic": "",
+          "rl_reward": -0.5,
+          "latency_sec": 20.65
+        },
+        {
+          "turn_index": 2,
+          "model_family": "gwaya",
+          "model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU cores 4-5)",
+          "candidate_code": "```rust\npub fn cauchy_green_2x2_invariants(f00: f64, f01: f64, f10: f64, f11: f64) -> Option<(f64, f64)> {\n    if f00 * f11 - f01 * f10 <= 0.0 {\n        None\n    } else {\n        let tr_c = f00 * f00 + f01 * f01 + f10 * f10 + f11 * f11;\n        let det_c = (f00 * f11 - f01 * f10).powi(2);\n        Some((tr_c, det_c))\n    }\n}\n```",
+          "elenchus_passed": true,
+          "oracle_passed": true,
+          "epistemic_tier": "B",
+          "verifier_diagnostic": "rustc --test PASS",
+          "rl_reward": 1.0,
+          "latency_sec": 29.56
+        }
+      ],
+      "redis_entry_ids": [
+        "1797456463352-0",
+        "1797456463358-0",
+        "1797456463365-0",
+        "1797456463371-0"
+      ]
+    },
+    {
+      "scenario_id": "S10_Moyen_HiveMind_StatementExtractor",
+      "repo_name": "HiveMind",
+      "domain": "lean4",
+      "difficulty": "moyen",
+      "ramp_stage_pct": 40,
+      "prompt": "Output ONLY a ```python block with `import re` and `def extract_lean_goal_header(text: str) -> str:` matching `m = re.search(r'\\b((?:theorem|lemma)\\s+\\w+[\\s\\S]*?)(?::=|$)', text)` and returning `' '.join(m.group(1).strip().split())` if `m` else `''`.",
+      "solved": true,
+      "winning_family": "jepa_x",
+      "winning_model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+      "winning_code": "```python\nimport re\n\ndef extract_lean_goal_header(text: str) -> str:\n    m = re.search(r'\\b((?:theorem|lemma)\\s+\\w+[\\s\\S]*?)(?::=|$)', text)\n    return ' '.join(m.group(1).strip().split()) if m else ''\n```",
+      "winning_tier": "B",
+      "oracle_receipt_sha256": "0de9acae33267827b96f460561f3c8dd58e2af3c8d4e295f792ef3d0aaacd051",
+      "openweight_solved": true,
+      "attempts": [
+        {
+          "turn_index": 1,
+          "model_family": "jepa_x",
+          "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU cores 2-3)",
+          "candidate_code": "```python\nimport re\n\ndef extract_lean_goal_header(text: str) -> str:\n    m = re.search(r'\\b((?:theorem|lemma)\\s+\\w+[\\s\\S]*?)(?::=|$)', text)\n    return ' '.join(m.group(1).strip().split()) if m else ''\n```",
+          "elenchus_passed": true,
+          "oracle_passed": true,
+          "epistemic_tier": "B",
+          "verifier_diagnostic": "Oracle + negative control PASS",
+          "rl_reward": 1.0,
+          "latency_sec": 10.37
+        }
+      ],
+      "redis_entry_ids": [
+        "1797456604787-0",
+        "1797456604794-0",
+        "1797456604801-0"
+      ]
+    }
+  ]
+}
