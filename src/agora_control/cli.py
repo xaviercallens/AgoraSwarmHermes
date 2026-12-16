@@ -21,6 +21,7 @@ from agora_control.integrations.lean4_certificate import (
 )
 from agora_control.integrations.lean4_oracle import verify_lean_file
 from agora_control.integrations.redis_stm_collector import RedisCliClient
+from agora_control.loops.daily_posttrain_engine import run_daily_dream_posttraining_cycle
 from agora_control.loops.dream_lora_rl_pipeline import verify_p0_nullspace_lora_and_grpo_step
 from agora_control.loops.nightly_distillation_loop import run_nightly_cycle
 from agora_control.loops.socrate_hermes_eval_loop import FOUR_STAGE_LADDER, OPENWEIGHT_CASCADE_ORDER
@@ -86,6 +87,13 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("live-check", help="Run zero-VRAM live integration checks against local JEPA, Redis, Kafka, Ollama")
     sub.add_parser("dream-verify", help="Verify P0 Null-Space LoRA + GRPO math invariants and 10->20->30->40% cascade config")
+
+    p_dtrain = sub.add_parser("dream-train", help="Execute live Dream Redis harvest + P0 LoRA/GRPO/DPO daily post-training")
+    p_dtrain.add_argument("--mode", choices=("consolidate-only", "full-posttrain"), default="full-posttrain")
+    p_dtrain.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    p_dtrain.add_argument("--steps", type=int, default=14)
+    p_dtrain.add_argument("--skip-7b", action="store_true", help="Skip local 7B Gwen stage and emit Spot T4 handoff")
+    p_dtrain.add_argument("--receipt-out", type=Path, default=None, help="Optional extra JSON path for training receipt")
 
     sub.add_parser("mcp", help="Start unified agora-brain-mcp JSON-RPC 2.0 stdio server")
 
@@ -220,6 +228,20 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         return 0 if p0["p0_orthogonality_verified"] else 1
+
+    if args.cmd == "dream-train":
+        receipt = run_daily_dream_posttraining_cycle(
+            paths,
+            mode=args.mode,
+            requested_device=args.device,
+            steps=args.steps,
+            include_7b=not bool(args.skip_7b),
+        )
+        if args.receipt_out is not None:
+            args.receipt_out.parent.mkdir(parents=True, exist_ok=True)
+            args.receipt_out.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _print_json(receipt)
+        return 0 if receipt.get("status") in ("ok", "paused") else 1
 
     if args.cmd == "mcp":
         serve_stdio(paths=paths)
