@@ -12,7 +12,7 @@ import AgoraSpec.SecondBrainWiki
 import AgoraSpec.GovernanceAmcp
 import AgoraSpec.HardwareFinOpsNightly
 
--- Module 1: EpistemicElenchus (8 theorems)
+-- Module 1: EpistemicElenchus (11 theorems)
 #print axioms AgoraSpec.EpistemicElenchus.tier_chain_strict
 #print axioms AgoraSpec.EpistemicElenchus.tier_le_trans
 #print axioms AgoraSpec.EpistemicElenchus.llm_output_capped_at_X
@@ -23,8 +23,9 @@ import AgoraSpec.HardwareFinOpsNightly
 #print axioms AgoraSpec.EpistemicElenchus.absence_check_e5_refuses_missing_tool
 #print axioms AgoraSpec.EpistemicElenchus.gate_pass_guarantees_evidence
 #print axioms AgoraSpec.EpistemicElenchus.ledger_transitive_tier_cap
+#print axioms AgoraSpec.EpistemicElenchus.statement_lock_blocks_theorem_substitution
 
--- Module 2: Routing4060 (7 theorems)
+-- Module 2: Routing4060 (9 theorems)
 #print axioms AgoraSpec.Routing4060.local_ratio_40pct_bound
 #print axioms AgoraSpec.Routing4060.local_40pct_iff_3_to_2
 #print axioms AgoraSpec.Routing4060.ten_scenarios_baseline_meets_40pct
@@ -32,6 +33,8 @@ import AgoraSpec.HardwareFinOpsNightly
 #print axioms AgoraSpec.Routing4060.lesson_i4_strict_adapter_disjointness
 #print axioms AgoraSpec.Routing4060.tsv_m_required_above_six_specialists
 #print axioms AgoraSpec.Routing4060.repair_loop_bounded_termination
+#print axioms AgoraSpec.Routing4060.stage1_10pct_start_sound
+#print axioms AgoraSpec.Routing4060.progressive_ramp_10_25_40_monotone
 
 -- Module 3: SecondBrainWiki (5 theorems)
 #print axioms AgoraSpec.SecondBrainWiki.raw_source_immutability

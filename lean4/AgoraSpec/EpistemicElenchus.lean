@@ -157,4 +157,17 @@ theorem ledger_transitive_tier_cap (tClaim tMid tBase : EpistemicTier)
     tierLe tClaim tBase :=
   tier_le_trans tClaim tMid tBase h1 h2
 
+/-- Statement-Lock Guard (Leech M4 prover incident): a candidate proof is rejected if its signature digest differs from the target signature, even when `sorryCount = 0`. -/
+def statementLockedQualifiesTierA (targetSigHash candidateSigHash : Nat) (r : ProofGateReport) (constructiveOnly : Bool) : Bool :=
+  (targetSigHash == candidateSigHash) && qualifiesTierA r constructiveOnly
+
+/-- Theorem 1.9 (Anti-Substitution Lock): Proving a different theorem (`candidateSigHash ≠ targetSigHash`) NEVER qualifies for Tier A, even if the substituted theorem compiles cleanly. -/
+theorem statement_lock_blocks_theorem_substitution (targetSigHash candidateSigHash : Nat)
+    (r : ProofGateReport) (c : Bool)
+    (hSub : targetSigHash ≠ candidateSigHash) :
+    statementLockedQualifiesTierA targetSigHash candidateSigHash r c = false := by
+  unfold statementLockedQualifiesTierA
+  have hbeq : (targetSigHash == candidateSigHash) = false := beq_false_of_ne hSub
+  simp [hbeq]
+
 end AgoraSpec.EpistemicElenchus

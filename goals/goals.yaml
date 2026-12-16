@@ -18,12 +18,12 @@ goals:
     linked_scenarios: ["S10"]
     budget_ceiling_usd: 0.0
   - id: "G1"
-    title: ">= 40% Local Open-Weight Execution (JEPA-X, GWEN, GWAYA)"
+    title: "10% -> 40% Progressive Open-Weight Ramp on T4 (Gwen, GWAYA, JEPA-X / JEPA-X^2)"
     status: "active"
     epistemic_tier_target: "B"
-    metric: "local_open_weight_turn_ratio"
-    target_value: 0.40
-    kill_criterion: "Disable local-first route for a domain if verified Pass@3 < 0.25 after 2 distillation cycles."
+    metric: "local_open_weight_turn_ratio_stage1_10pct"
+    target_value: 0.10
+    kill_criterion: "Freeze ramp at 10% or revert domain to shadow-only if verified oracle Pass@3 < 0.50 vs Carbon Frontier."
     linked_scenarios: ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10"]
     budget_ceiling_usd: 35.0
   - id: "G2"

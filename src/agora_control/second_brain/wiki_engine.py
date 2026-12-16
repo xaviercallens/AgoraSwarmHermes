@@ -150,7 +150,7 @@ def ingest_page(
     title: str,
     body: str,
     domain: str,
-    repo: str = "xaviercallens/agora-hermes-control",
+    repo: str = "xaviercallens/AgoraSwarmHermes",
     epistemic_tier: str = "X",
     oracle_receipt_sha256: str = "",
     sources: list[str] | None = None,

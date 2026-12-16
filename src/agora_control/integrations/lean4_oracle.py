@@ -54,11 +54,12 @@ def parse_axioms_from_output(output: str) -> frozenset[str]:
 def verify_lean_file(
     lean_file: Path,
     *,
+    expected_signature: str | None = None,
     constructive_only: bool = False,
     timeout_s: float = 60.0,
     lean_bin: str | None = None,
 ) -> LeanKernelResult:
-    """Verify a Lean 4 file via real `lean` kernel + `#print axioms` + Elenchus anti-wind-egg audit.
+    """Verify a Lean 4 file via statement-lock + real local `lean` kernel + `#print axioms` + Elenchus audit.
 
     Enforces Elenchus Absence Rule (E5): if `lean` is missing or the file does not exist,
     returns `status='not_run'` and `exit_code=2` (never `pass`).
@@ -78,7 +79,7 @@ def verify_lean_file(
 
     source = lean_file.read_text(encoding="utf-8")
     digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
-    static_findings = check_lean_source(source, filename=str(lean_file))
+    static_findings = check_lean_source(source, filename=str(lean_file), expected_signature=expected_signature)
     finding_codes = tuple(sorted({f.code for f in static_findings if f.severity == "block"}))
     if finding_codes:
         return LeanKernelResult(

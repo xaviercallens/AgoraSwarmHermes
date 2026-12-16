@@ -1,0 +1,244 @@
+{
+  "timestamp_utc": "2026-12-16T20:28:58+00:00",
+  "gpu_availability": {
+    "backend": "spot_vm_fallback",
+    "free_vram_mib": 1619,
+    "lease_free": true,
+    "waited_seconds": 15.08,
+    "spot_fallback_cmd": "python3 xdev/AutoevolveAI/scripts/jepa_x_t4_launcher.py --mode ephemeral-spot --zone us-central1-a --auto-poweroff",
+    "note": "Local T4 busy after 15.08s (free=1619 MiB, lease_free=True); routing to low-cost Spot T4 inference VM (~$0.16/h with auto-poweroff)."
+  },
+  "zero_new_vram_coexistence_mode": true,
+  "post_benchmark_free_vram_mib": 1619,
+  "micro_changes_validated": [
+    {
+      "scenario": "S1_Lean4_Math",
+      "repo": "triangular-universal-optimality-lean",
+      "oracle_passed": true,
+      "detail": "Tier=A, statement-locked"
+    },
+    {
+      "scenario": "S2_Rust_SUNDIALS",
+      "repo": "rusty-SUNDIALS",
+      "oracle_passed": true,
+      "detail": "cargo test -p nvector PASS"
+    },
+    {
+      "scenario": "S3_Physics_DualScale",
+      "repo": "SocrateAI-Scientific-DualScaleSimulator",
+      "oracle_passed": true,
+      "detail": "SymPy exact Q + negative control PASS"
+    },
+    {
+      "scenario": "S4_Security_PersonaShield",
+      "repo": "xPersonaShield",
+      "oracle_passed": true,
+      "detail": "pytest security guard PASS"
+    },
+    {
+      "scenario": "S5_AI_SocrateHermes_10pct",
+      "repo": "agora-hermes-control",
+      "oracle_passed": true,
+      "detail": "Exact 10/100 (10.0%) Stage-1 allocation"
+    }
+  ],
+  "micro_changes_pass_count": "5/5",
+  "carbon_frontier_pass_rate": "5/5 (100.0%)",
+  "openweight_t4_pass_rate": "7/11 (63.6%)",
+  "min_observed_free_vram_mib": 1619,
+  "vram_guard_honored": true,
+  "records": [
+    {
+      "scenario_id": "S1_Lean4_Math",
+      "repo_name": "triangular-universal-optimality-lean",
+      "model_tag": "gemini-4-carbon-high",
+      "model_family": "frontier_carbon",
+      "latency_sec": 0.0,
+      "output_chars": 134,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "'scaled_riesz_defect_telescope' depends on axioms: [propext, Quot.sound]"
+    },
+    {
+      "scenario_id": "S2_Rust_SUNDIALS",
+      "repo_name": "rusty-SUNDIALS",
+      "model_tag": "gemini-4-carbon-high",
+      "model_family": "frontier_carbon",
+      "latency_sec": 0.0,
+      "output_chars": 147,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "rustc --test PASS"
+    },
+    {
+      "scenario_id": "S3_Physics_DualScale",
+      "repo_name": "SocrateAI-Scientific-DualScaleSimulator",
+      "model_tag": "gemini-4-carbon-high",
+      "model_family": "frontier_carbon",
+      "latency_sec": 0.0,
+      "output_chars": 253,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "SymPy Rational(1,16) + neg ctrl PASS"
+    },
+    {
+      "scenario_id": "S4_Security_PersonaShield",
+      "repo_name": "xPersonaShield",
+      "model_tag": "gemini-4-carbon-high",
+      "model_family": "frontier_carbon",
+      "latency_sec": 0.0,
+      "output_chars": 466,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "6/6 traversal attacks blocked"
+    },
+    {
+      "scenario_id": "S5_AI_SocrateHermes_10pct",
+      "repo_name": "agora-hermes-control",
+      "model_tag": "gemini-4-carbon-high",
+      "model_family": "frontier_carbon",
+      "latency_sec": 0.0,
+      "output_chars": 102,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "Exact 10/100 canary PASS"
+    },
+    {
+      "scenario_id": "S1_Lean4_Math",
+      "repo_name": "triangular-universal-optimality-lean",
+      "model_tag": "qwen2.5-coder-7b (T4 warm :8294)",
+      "model_family": "gwen",
+      "latency_sec": 2.93,
+      "output_chars": 200,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": false,
+      "post_call_free_vram_mib": 1619,
+      "notes": "/tmp/tmp88vw1gi4.lean:2:0: error(lean.unknownIdentifier): Unknown identifier `begin`\n/tmp/tmp88vw1gi4.lean:3:53: error: unexpected token ','; expected command\n/tmp/tmp88vw1gi4.lean"
+    },
+    {
+      "scenario_id": "S2_Rust_SUNDIALS",
+      "repo_name": "rusty-SUNDIALS",
+      "model_tag": "qwen2.5-coder-7b (T4 warm :8294)",
+      "model_family": "gwen",
+      "latency_sec": 3.7,
+      "output_chars": 379,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "rustc --test PASS"
+    },
+    {
+      "scenario_id": "S3_Physics_DualScale",
+      "repo_name": "SocrateAI-Scientific-DualScaleSimulator",
+      "model_tag": "qwen2.5-coder-7b (T4 warm :8294)",
+      "model_family": "gwen",
+      "latency_sec": 3.2,
+      "output_chars": 268,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "SymPy Rational(1,16) + neg ctrl PASS"
+    },
+    {
+      "scenario_id": "S4_Security_PersonaShield",
+      "repo_name": "xPersonaShield",
+      "model_tag": "qwen2.5-coder-7b (T4 warm :8294)",
+      "model_family": "gwen",
+      "latency_sec": 6.33,
+      "output_chars": 874,
+      "elenchus_gate_passed": false,
+      "domain_oracle_passed": false,
+      "post_call_free_vram_mib": 1619,
+      "notes": "Failed GWAYA AST Zero-Stub or missing function"
+    },
+    {
+      "scenario_id": "S5_AI_SocrateHermes_10pct",
+      "repo_name": "agora-hermes-control",
+      "model_tag": "qwen2.5-coder-7b (T4 warm :8294)",
+      "model_family": "gwen",
+      "latency_sec": 1.32,
+      "output_chars": 116,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "Exact 10/100 canary PASS"
+    },
+    {
+      "scenario_id": "S1_Lean4_Math",
+      "repo_name": "triangular-universal-optimality-lean",
+      "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU -ngl 0)",
+      "model_family": "jepa_x",
+      "latency_sec": 17.1,
+      "output_chars": 437,
+      "elenchus_gate_passed": false,
+      "domain_oracle_passed": false,
+      "post_call_free_vram_mib": 1619,
+      "notes": "ELENCHUS_STATEMENT_SUBSTITUTION"
+    },
+    {
+      "scenario_id": "S5_AI_SocrateHermes_10pct",
+      "repo_name": "agora-hermes-control",
+      "model_tag": "jepa-leanlm-v2-1.5b-q8_0 (CPU -ngl 0)",
+      "model_family": "jepa_x",
+      "latency_sec": 5.05,
+      "output_chars": 116,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "Exact 10/100 canary PASS"
+    },
+    {
+      "scenario_id": "S2_Rust_SUNDIALS",
+      "repo_name": "rusty-SUNDIALS",
+      "model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU -ngl 0)",
+      "model_family": "gwaya",
+      "latency_sec": 15.07,
+      "output_chars": 272,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "rustc --test PASS"
+    },
+    {
+      "scenario_id": "S3_Physics_DualScale",
+      "repo_name": "SocrateAI-Scientific-DualScaleSimulator",
+      "model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU -ngl 0)",
+      "model_family": "gwaya",
+      "latency_sec": 16.83,
+      "output_chars": 274,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "SymPy Rational(1,16) + neg ctrl PASS"
+    },
+    {
+      "scenario_id": "S4_Security_PersonaShield",
+      "repo_name": "xPersonaShield",
+      "model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU -ngl 0)",
+      "model_family": "gwaya",
+      "latency_sec": 27.74,
+      "output_chars": 792,
+      "elenchus_gate_passed": false,
+      "domain_oracle_passed": false,
+      "post_call_free_vram_mib": 1619,
+      "notes": "Failed GWAYA AST Zero-Stub or missing function"
+    },
+    {
+      "scenario_id": "S5_AI_SocrateHermes_10pct",
+      "repo_name": "agora-hermes-control",
+      "model_tag": "gwaya-qwen2.5-coder-3b-q4_k_m (CPU -ngl 0)",
+      "model_family": "gwaya",
+      "latency_sec": 7.6,
+      "output_chars": 116,
+      "elenchus_gate_passed": true,
+      "domain_oracle_passed": true,
+      "post_call_free_vram_mib": 1619,
+      "notes": "Exact 10/100 canary PASS"
+    }
+  ]
+}
