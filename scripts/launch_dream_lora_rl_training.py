@@ -23,9 +23,11 @@ import sys
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from agora_control.config import AgoraPaths  # noqa: E402
 from agora_control.loops.dream_lora_rl_pipeline import verify_p0_nullspace_lora_and_grpo_step  # noqa: E402
 from agora_control.loops.nightly_distillation_loop import CandidateEvalMetrics, evaluate_5gate_ratchet  # noqa: E402
 from agora_control.loops.socrate_hermes_eval_loop import wait_for_t4_or_spot_fallback  # noqa: E402
+from agora_control.loops.t4_gpu_execution import execute_free_t4_training  # noqa: E402
 
 DEFAULT_DREAM_DIR = Path("/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets")
 
@@ -75,8 +77,26 @@ def verify_dream_datasets_and_ratchet(dream_dir: Path) -> dict[str, object]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dream-dir", type=Path, default=DEFAULT_DREAM_DIR)
-    parser.add_argument("--mode", choices=("dry-verify", "spot-plan"), default="dry-verify")
+    parser.add_argument("--control-root", type=Path, default=None)
+    parser.add_argument("--quantum-repo", type=Path, default=None)
+    parser.add_argument("--job", choices=("all", "jepa_x", "gwaya", "gwen", "quantumlm"), default="all")
+    parser.add_argument("--steps", type=int, default=24)
+    parser.add_argument("--allow-cpu-fallback", action="store_true")
+    parser.add_argument("--mode", choices=("dry-verify", "spot-plan", "execute-t4"), default="dry-verify")
     args = parser.parse_args(argv)
+
+    if args.mode == "execute-t4":
+        paths = AgoraPaths.resolve(control_root=args.control_root)
+        rep = execute_free_t4_training(
+            paths=paths,
+            dream_dir=args.dream_dir,
+            quantum_repo=args.quantum_repo,
+            job_filter=args.job,
+            steps=args.steps,
+            require_cuda=not bool(args.allow_cpu_fallback),
+        )
+        sys.stdout.write(json.dumps(asdict(rep), indent=2, ensure_ascii=False) + "\n")
+        return rep.exit_code
 
     summary = verify_dream_datasets_and_ratchet(args.dream_dir)
     if args.mode == "spot-plan":
