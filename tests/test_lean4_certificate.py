@@ -52,8 +52,11 @@ def test_live_certificate_generation_verification_and_all_tamper_controls(tmp_pa
     assert vres.theorems_verified == 40
     assert vres.olean_files_verified >= 6
 
-    # 3. Verify via CLI and MCP tool
-    assert cli_main(["--control-root", str(repo_root.parent), "lean-cert-verify", "--cert", str(cert_path)]) == 0
+    # 3. Verify via CLI and MCP tool (portable across any checkout directory name)
+    ctrl_dir = tmp_path / "ctrl_root"
+    ctrl_dir.mkdir()
+    (ctrl_dir / "repo").symlink_to(repo_root)
+    assert cli_main(["--control-root", str(ctrl_dir), "lean-cert-verify", "--cert", str(cert_path)]) == 0
     mcp_res = dispatch_tool("brain_lean_cert_verify", {})
     assert mcp_res["valid"] is True and mcp_res["theorems_verified"] == 40
 
