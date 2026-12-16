@@ -124,11 +124,18 @@ def test_gpu_lease_lock_contention_and_rule_r82_firewall(tmp_path: Path) -> None
                 raise AssertionError("Concurrent lease must fail closed")
     assert not good_lock.exists()
 
-    # Positive + Negative Control 2b: Shared gpu_lease.py script acquire/release and refusal handling
+    # Positive + Negative Control 2b: Shared gpu_lease.py script acquire/release, --purpose enforcement, and existing t4.lock preservation
+    good_lock.parent.mkdir(parents=True, exist_ok=True)
+    good_lock.write_text("", encoding="utf-8")
     ok_script = tmp_path / "mock_lease_ok.py"
-    ok_script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    ok_script.write_text(
+        "import sys\nif sys.argv[1] == 'acquire' and '--purpose' not in sys.argv:\n    sys.exit(2)\nsys.exit(0)\n",
+        encoding="utf-8",
+    )
     with acquire_t4_gpu_lease(owner="worker-script", lock_path=good_lock, lease_script=ok_script) as meta2:
         assert meta2["used_lease_script"] is True
+        assert meta2["lock_path"].endswith("t4.agora_pid.lock")
+    assert good_lock.exists(), "Shared gpu_lease.py t4.lock must never be deleted"
 
     deny_script = tmp_path / "mock_lease_deny.py"
     deny_script.write_text("import sys\nsys.stderr.write('busy')\nsys.exit(1)\n", encoding="utf-8")

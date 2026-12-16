@@ -205,7 +205,19 @@ def acquire_t4_gpu_lease(
     used_script = False
     if lease_script.is_file():
         proc = subprocess.run(
-            ["python3", str(lease_script), "acquire", "--holder", owner],
+            [
+                "python3",
+                str(lease_script),
+                "acquire",
+                "--holder",
+                owner,
+                "--purpose",
+                f"agora-t4-exec:{owner}",
+                "--ttl",
+                "1800",
+                "--pid",
+                str(os.getpid()),
+            ],
             capture_output=True,
             text=True,
             timeout=10,
@@ -215,19 +227,21 @@ def acquire_t4_gpu_lease(
             raise RuntimeError(f"gpu_lease.py refused lease for '{owner}': {proc.stderr.strip() or proc.stdout.strip()}")
         used_script = True
 
+    # Preserve shared `t4.lock` managed by `gpu_lease.py` (fcntl.flock) by using an Agora sidecar PID lockfile
+    pid_lock_path = lock_path.parent / f"{lock_path.stem}.agora_pid.lock" if used_script else lock_path
     try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        fd = os.open(str(pid_lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError as exc:
         if used_script:
             subprocess.run(["python3", str(lease_script), "release", "--holder", owner], check=False, timeout=5)
-        raise RuntimeError(f"GPU lease lockfile already held at {lock_path}") from exc
+        raise RuntimeError(f"GPU lease lockfile already held at {pid_lock_path}") from exc
 
     meta = {
         "owner": owner,
         "pid": os.getpid(),
         "acquired_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "used_lease_script": used_script,
-        "lock_path": str(lock_path),
+        "lock_path": str(pid_lock_path),
     }
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -235,8 +249,8 @@ def acquire_t4_gpu_lease(
         yield meta
     finally:
         try:
-            if lock_path.exists():
-                lock_path.unlink()
+            if pid_lock_path.exists():
+                pid_lock_path.unlink()
         finally:
             if used_script:
                 subprocess.run(

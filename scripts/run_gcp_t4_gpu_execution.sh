@@ -93,6 +93,12 @@ else
   PY_BIN="python3"
 fi
 
+# Prefer CUDA-enabled PyTorch virtualenv for live GPU execution step [3/4] when present on Disk 2
+ML_PY_BIN="${PY_BIN}"
+if [[ -x "/mnt/disks/disk-socrateai-local-1/offload_from_boot/autoevolve-venv/bin/python3.11" ]]; then
+  ML_PY_BIN="/mnt/disks/disk-socrateai-local-1/offload_from_boot/autoevolve-venv/bin/python3.11"
+fi
+
 PYTHONPATH="${REPO_ROOT}/src" CUDA_VISIBLE_DEVICES="" "${TASKSET_PREFIX[@]}" "${PY_BIN}" -m agora_control.cli ratchet --all >/dev/null
 PYTHONPATH="${REPO_ROOT}/src" CUDA_VISIBLE_DEVICES="" "${TASKSET_PREFIX[@]}" "${PY_BIN}" -m agora_control.cli lean-cert-verify >/dev/null
 PYTHONPATH="${REPO_ROOT}/src" "${TASKSET_PREFIX[@]}" "${PY_BIN}" -m agora_control.cli t4-exec --mode check
@@ -122,7 +128,7 @@ EXEC_ARGS=(--mode execute --job "${JOB_TARGET}" --steps "${STEPS}")
 if [[ -n "${QUANTUM_REPO}" ]]; then
   EXEC_ARGS+=(--quantum-repo "${QUANTUM_REPO}")
 fi
-PYTHONPATH="${REPO_ROOT}/src" "${TASKSET_PREFIX[@]}" "${PY_BIN}" -m agora_control.cli t4-exec "${EXEC_ARGS[@]}"
+PYTHONPATH="${REPO_ROOT}/src" "${TASKSET_PREFIX[@]}" "${ML_PY_BIN}" -m agora_control.cli t4-exec "${EXEC_ARGS[@]}"
 
 if [[ "${WITH_FULL_QUANTUMLM_7B}" == "1" ]]; then
   echo "=== [4/4] Chaining Coexistence-Safe NF4+FP16 ker(V_0) JEPA-QuantumLM Training & Honest AUROC Gate ==="
