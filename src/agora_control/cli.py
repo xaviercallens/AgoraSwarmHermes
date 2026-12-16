@@ -12,6 +12,10 @@ from agora_control.config import AgoraPaths
 from agora_control.doctor import report_to_dict, run_doctor
 from agora_control.elenchus_gate import run_gate_on_files
 from agora_control.goals import load_goal_register
+from agora_control.integrations.amcp_kafka_bridge import check_kafka_broker_ready
+from agora_control.integrations.jepa_leanlm_client import JepaLeanLMClient
+from agora_control.integrations.lean4_oracle import verify_lean_file
+from agora_control.integrations.redis_stm_collector import RedisCliClient
 from agora_control.loops.nightly_distillation_loop import run_nightly_cycle
 from agora_control.ratchet import run_ratchet
 from agora_control.routing import route_task
@@ -61,6 +65,12 @@ def main(argv: list[str] | None = None) -> int:
     p_night = sub.add_parser("night", help="Execute unified Nightly REM + Wiki Lint + Lesson-I4 Curation cycle")
     p_night.add_argument("--dry-run", action="store_true", help="Plan and curate without mutating logs or GPU")
     p_night.add_argument("--cellgemma-active", action="store_true", default=True)
+
+    p_lean = sub.add_parser("lean-verify", help="Verify a Lean 4 file via real lean kernel + #print axioms + Elenchus")
+    p_lean.add_argument("file", type=Path)
+    p_lean.add_argument("--constructive", action="store_true", help="Forbid Classical.choice (CryptoShield mode)")
+
+    sub.add_parser("live-check", help="Run zero-VRAM live integration checks against local JEPA, Redis, Kafka, Ollama")
 
     sub.add_parser("mcp", help="Start unified agora-brain-mcp JSON-RPC 2.0 stdio server")
 
@@ -140,6 +150,36 @@ def main(argv: list[str] | None = None) -> int:
         )
         _print_json(res)
         return 0 if res["wiki_lint_passed"] else 1
+
+    if args.cmd == "lean-verify":
+        res = verify_lean_file(args.file, constructive_only=bool(args.constructive))
+        _print_json(asdict(res))
+        return res.exit_code
+
+    if args.cmd == "live-check":
+        client = JepaLeanLMClient()
+        redis_client = RedisCliClient()
+        summary: dict[str, object] = {
+            "kafka_amcp_9092": check_kafka_broker_ready(),
+            "redis_local_6379": redis_client.ping(),
+        }
+        try:
+            h = client.v2_health()
+            summary["jepa_leanlm_8094"] = {"ok": h.get("status") == "ok", "bank_theorems": h.get("bank_theorems_aligned")}
+        except Exception as exc:
+            summary["jepa_leanlm_8094"] = {"ok": False, "error": str(exc)}
+        try:
+            embs = client.embed_cpu_1536(["theorem t : 1 + 1 = 2 := rfl"])
+            summary["jepa_embed_cpu_8096"] = {"ok": bool(embs), "dim": len(embs[0]) if embs else 0}
+        except Exception as exc:
+            summary["jepa_embed_cpu_8096"] = {"ok": False, "error": str(exc)}
+        try:
+            tags = client.list_ollama_models()
+            summary["ollama_11434"] = {"ok": True, "models_count": len(tags)}
+        except Exception as exc:
+            summary["ollama_11434"] = {"ok": False, "error": str(exc)}
+        _print_json(summary)
+        return 0
 
     if args.cmd == "mcp":
         serve_stdio(paths=paths)

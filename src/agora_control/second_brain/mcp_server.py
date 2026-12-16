@@ -11,6 +11,7 @@ from typing import Any
 from agora_control.config import AgoraPaths
 from agora_control.elenchus_gate import run_gate_on_files
 from agora_control.goals import load_goal_register
+from agora_control.integrations.lean4_oracle import verify_lean_file
 from agora_control.ratchet import run_ratchet
 from agora_control.routing import route_task
 from agora_control.second_brain.wiki_engine import ingest_page, lint_wiki, query_wiki
@@ -78,6 +79,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": "Return validated Goal Register entries and kill criteria (GOALS.md / goals.yaml).",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "brain_lean_verify",
+        "description": "Compile a Lean 4 file with real lean kernel + #print axioms + Elenchus anti-wind-egg audit.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string"},
+                "constructive_only": {"type": "boolean", "default": False},
+            },
+            "required": ["file"],
+        },
+    },
 ]
 
 
@@ -122,6 +135,9 @@ def dispatch_tool(name: str, arguments: dict[str, Any], *, paths: AgoraPaths | N
     if name == "brain_goals_status":
         reg, errs = load_goal_register(resolved.repo_root / "goals" / "goals.yaml")
         return {"valid": len(errs) == 0, "errors": errs, "register": asdict(reg)}
+    if name == "brain_lean_verify":
+        res = verify_lean_file(Path(str(arguments["file"])), constructive_only=bool(arguments.get("constructive_only", False)))
+        return asdict(res)
     raise ValueError(f"Unknown MCP tool '{name}'")
 
 
