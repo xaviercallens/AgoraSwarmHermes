@@ -21,7 +21,9 @@ from agora_control.integrations.lean4_certificate import (
 )
 from agora_control.integrations.lean4_oracle import verify_lean_file
 from agora_control.integrations.redis_stm_collector import RedisCliClient
+from agora_control.loops.dream_lora_rl_pipeline import verify_p0_nullspace_lora_and_grpo_step
 from agora_control.loops.nightly_distillation_loop import run_nightly_cycle
+from agora_control.loops.socrate_hermes_eval_loop import FOUR_STAGE_LADDER, OPENWEIGHT_CASCADE_ORDER
 from agora_control.ratchet import run_ratchet
 from agora_control.routing import route_task
 from agora_control.second_brain.mcp_server import serve_stdio
@@ -83,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cver.add_argument("--cert", type=Path, default=None, help="Certificate JSON path")
 
     sub.add_parser("live-check", help="Run zero-VRAM live integration checks against local JEPA, Redis, Kafka, Ollama")
+    sub.add_parser("dream-verify", help="Verify P0 Null-Space LoRA + GRPO math invariants and 10->20->30->40% cascade config")
 
     sub.add_parser("mcp", help="Start unified agora-brain-mcp JSON-RPC 2.0 stdio server")
 
@@ -206,6 +209,17 @@ def main(argv: list[str] | None = None) -> int:
             summary["ollama_11434"] = {"ok": False, "error": str(exc)}
         _print_json(summary)
         return 0
+
+    if args.cmd == "dream-verify":
+        p0 = verify_p0_nullspace_lora_and_grpo_step()
+        _print_json(
+            {
+                "ramp_stages": list(FOUR_STAGE_LADDER),
+                "openweight_cascade_order": list(OPENWEIGHT_CASCADE_ORDER),
+                "p0_nullspace_grpo_check": p0,
+            }
+        )
+        return 0 if p0["p0_orthogonality_verified"] else 1
 
     if args.cmd == "mcp":
         serve_stdio(paths=paths)

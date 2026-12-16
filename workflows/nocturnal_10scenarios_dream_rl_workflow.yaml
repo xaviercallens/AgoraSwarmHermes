@@ -1,0 +1,87 @@
+name: "nocturnal_10scenarios_dream_rl_workflow"
+version: "2.0"
+goal_ids: ["G0", "G1", "G2", "G3", "G4", "G5"]
+progressive_ramp_ladder_pct: [10, 20, 30, 40]
+curriculum_progression: ["simple", "facile", "moyen"]
+
+openweight_cascade_policy:
+  turn_1_primary_specialist: "jepa_x (jepa-leanlm-v2 / jepa-rustlm / jepa-seclm / jepa-biolm / jepa-physlm / jepa-quantumlm)"
+  turn_2_neurosymbolic_repair: "gwaya (gwaya-qwen2.5-coder-3b-q4_k_m)"
+  turn_3_openweight_last_resort: "gwen (qwen2.5-coder-7b warm :8294 / qwen3:8b)"
+  turn_4_escalation_only_if_all_fail: "frontier_carbon (gemini-4-carbon-high / claude-ultra)"
+
+redis_telemetry_streams:
+  conversations_stream: "agora:stm:conversations"
+  cascade_rl_traces_stream: "agora:stm:cascade_traces"
+  zero_trust_scrubbing: true
+
+scenarios:
+  - id: "S01"
+    difficulty: "simple"
+    ramp_stage_pct: 10
+    domain: "ai"
+    repo: "xaviercallens/AgoraSwarmHermes"
+    oracle: "pytest_exact_4stage_10_20_30_40"
+  - id: "S02"
+    difficulty: "simple"
+    ramp_stage_pct: 10
+    domain: "lean4"
+    repo: "xaviercallens/SocrateAI-Scientific-Agora-K3-DarkMatter"
+    oracle: "lean4_kernel_statement_lock_tier_a"
+  - id: "S03"
+    difficulty: "simple"
+    ramp_stage_pct: 20
+    domain: "physics"
+    repo: "xaviercallens/SocrateAI-Scientific-DualScaleSimulator"
+    oracle: "sympy_exact_rational_plus_neg_ctrl_tier_b"
+  - id: "S04"
+    difficulty: "simple"
+    ramp_stage_pct: 20
+    domain: "rust"
+    repo: "xaviercallens/rusty-SUNDIALS"
+    oracle: "cargo_and_rustc_nvector_l1_norm"
+  - id: "S05"
+    difficulty: "facile"
+    ramp_stage_pct: 20
+    domain: "quantum"
+    repo: "xaviercallens/SocrateAI-Scientific-QuantumFluids"
+    oracle: "lean4_kernel_madelung_energy_tier_a"
+  - id: "S06"
+    difficulty: "facile"
+    ramp_stage_pct: 30
+    domain: "biology"
+    repo: "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics"
+    oracle: "pytest_cpg_shannon_entropy_tier_b"
+  - id: "S07"
+    difficulty: "facile"
+    ramp_stage_pct: 30
+    domain: "lean4"
+    repo: "xaviercallens/SocrateAI-Scientific-MechanicaFluidorum"
+    oracle: "lean4_kernel_dyadic_3shell_flux_tier_a"
+  - id: "S08"
+    difficulty: "moyen"
+    ramp_stage_pct: 30
+    domain: "security"
+    repo: "xaviercallens/xPersonaShield"
+    oracle: "pytest_double_decode_traversal_ssrf_8_of_8"
+  - id: "S09"
+    difficulty: "moyen"
+    ramp_stage_pct: 40
+    domain: "rust"
+    repo: "xaviercallens/rusty-Fenris-CMRR"
+    oracle: "cargo_and_rustc_cauchy_green_2x2_invariants"
+  - id: "S10"
+    difficulty: "moyen"
+    ramp_stage_pct: 40
+    domain: "lean4"
+    repo: "xaviercallens/HiveMind"
+    oracle: "pytest_jepa_leanlm_statement_lock_and_mathlib_indexer"
+
+dream_and_training_phase:
+  lesson_i4_strict_split: true
+  sft_lora_method: "P0 = I - V_0^T V_0 Null-Space Projected QLoRA (||B A V_0^T||_F < 1e-6)"
+  rl_methods:
+    - "P0-Kernel-GRPO (Verifier Reward R in {-1.0, -0.5, +0.2, +1.0})"
+    - "Cascade-Repair DPO (chosen=verified_winner, rejected=failed_openweight_turn)"
+  target_families: ["jepa_x", "gwaya", "gwen"]
+  hardware_schedule: "Defer local T4 training until >= 06:30 UTC under gpu_lease (>= 4300 MiB free) or run on ephemeral GCP Spot T4 (~$0.16/h)"

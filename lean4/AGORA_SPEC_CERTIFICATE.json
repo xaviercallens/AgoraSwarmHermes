@@ -1,10 +1,10 @@
 {
   "schema": "agora.lean4.certificate/1.0",
-  "generated_utc": "2026-12-16T20:33:33+00:00",
+  "generated_utc": "2026-12-16T21:31:52+00:00",
   "lean_version": "Lean (version 4.34.0-rc2, x86_64-unknown-linux-gnu, commit 6a10ac8c22beadecabdbb0919c2b50214762f91d, Release)",
   "root_module": "AgoraSpec.lean",
   "epistemic_tier": "A",
-  "theorem_count": 40,
+  "theorem_count": 44,
   "all_zero_sorry": true,
   "all_standard_axioms_only": true,
   "elenchus_gate_passed": true,
@@ -97,6 +97,11 @@
       "Quot.sound",
       "propext"
     ],
+    "AgoraSpec.Routing4060.curriculum_difficulty_order_strict": [],
+    "AgoraSpec.Routing4060.grpo_verifier_reward_strict_separation": [
+      "propext"
+    ],
+    "AgoraSpec.Routing4060.gwen_strictly_last_resort_in_openweight_cascade": [],
     "AgoraSpec.Routing4060.lesson_i4_strict_adapter_disjointness": [],
     "AgoraSpec.Routing4060.local_40pct_iff_3_to_2": [
       "Classical.choice",
@@ -107,6 +112,10 @@
       "propext"
     ],
     "AgoraSpec.Routing4060.producer_neq_verifier_strict": [],
+    "AgoraSpec.Routing4060.progressive_ramp_10_20_30_40_monotone": [
+      "Quot.sound",
+      "propext"
+    ],
     "AgoraSpec.Routing4060.progressive_ramp_10_25_40_monotone": [
       "Quot.sound",
       "propext"
@@ -140,11 +149,11 @@
   },
   "source_sha256": {
     "AgoraControlSpec.lean": "a3a03331fed31fa85174d7fd52addc1ef1dd4f9ebda3c9755dd91ab48898f5a9",
-    "AgoraSpec.lean": "9fdf9763f20becd428c8f2cced6fd86a91ec86ba937123d0e43c3b736c94a95a",
+    "AgoraSpec.lean": "f7970e35d81acf1e2e31782bb9bebbf447b20bbcb9de162f04157b4be8b6eefb",
     "AgoraSpec/EpistemicElenchus.lean": "18706f09ce4563b38fc884b64c2dfa1068eccf1b912925aee806aafc541e8043",
     "AgoraSpec/GovernanceAmcp.lean": "af3daa9c18a73b450b5304d2bf406c3d4f6afca1b03104a2c360647318249d28",
     "AgoraSpec/HardwareFinOpsNightly.lean": "29dd45597e87836f0d2c85d588450e8a25fd724fe901023a38d8dd970e1ef4f7",
-    "AgoraSpec/Routing4060.lean": "dcca9302d0f072044880abd3815d505ca33bab493db33f07a877307a5aab0de3",
+    "AgoraSpec/Routing4060.lean": "0e5d80a6a7da7bd5a95f841d6ce8c6ea57777dec5c1fe766493aea66c20992d6",
     "AgoraSpec/SecondBrainWiki.lean": "a1eb863561c1cf652aa92cbce5be82b0992a424289659facd8a52b212c3b911c",
     "lakefile.lean": "25182e3ca3de309925905d46d62b512859b0c76f0e98d800bdea8ccd913aef2b",
     "lean-toolchain": "8190e75a201741065fe508b28955dd64dd72d090babe5f70ce6848879d68ae88"
@@ -154,8 +163,8 @@
     ".lake/build/lib/lean/AgoraSpec/EpistemicElenchus.olean": "f3756486c1c192643a1cd2b9a13f80d34be085563adbe6b1010175325299c211",
     ".lake/build/lib/lean/AgoraSpec/GovernanceAmcp.olean": "24c727b604d72e63dbf825880fec0e75ed983434e2b5ea9b9a0fe6dcfc6006a3",
     ".lake/build/lib/lean/AgoraSpec/HardwareFinOpsNightly.olean": "f0665bc5d76f7dcc73656aaabe45d41150f8f5984d1b7504a90aa2bd2ffcd735",
-    ".lake/build/lib/lean/AgoraSpec/Routing4060.olean": "f1cca538fac10655b550b372c09c32c8be7ddec7606b03aa60b8bf51541c9566",
+    ".lake/build/lib/lean/AgoraSpec/Routing4060.olean": "54d75ebbaed4e982f25bb296b000d13a7b117e5de4e8cf6b8be15be934c47d5f",
     ".lake/build/lib/lean/AgoraSpec/SecondBrainWiki.olean": "2776e79f5472bf741c3f7385a15787c5b3ee608088e3782181cb026a24709091"
   },
-  "certificate_sha256": "b17dbfaae01714dd2b63984727a11b680af91091489cc6e61887e24c90f47156"
+  "certificate_sha256": "20192944b94c988cc7831f2c569edf7e194dbe92901dcb166ad94d3bd46d6dd1"
 }
