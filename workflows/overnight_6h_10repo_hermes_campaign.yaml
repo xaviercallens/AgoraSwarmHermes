@@ -1,0 +1,111 @@
+schema: agora.hermes.overnight_6h_campaign/1.0
+campaign_id: overnight-6h-10repo-rust-lean-bio-physics-quantum
+budget_hours: 6.0
+dream_posttrain_utc: "05:00"
+rem_consolidate_utc: "04:45"
+post_leech_confirmation_utc: "06:40"
+hardware_guard:
+  gpu: "Tesla T4 (15,360 MiB)"
+  min_free_vram_mib: 4300
+  coexistence_cap_mib: 4800
+  cpu_affinity: "2-7"
+  protected_core_0: "AutoevolveAI SandierSerfatyL1"
+  protected_gpu_overnight: "SocrateAI-Scientific-FrustratedOptimality Leech M4 (<= 06:30 UTC)"
+  protected_paths:
+    - "/opt/hivemind/t4"
+    - ".claude/settings.json"
+  disk2_worktree_root: "/mnt/disks/disk-socrateai-local-1/agora_control/worktrees/overnight_10repos"
+
+domain_priority_order:
+  - rust
+  - lean4
+  - bio
+  - physics
+  - quantum
+
+repositories_10_older_roadmap:
+  - order: 1
+    domain: rust
+    repo: xaviercallens/rusty-SUNDIALS
+    wave1_pr: "https://github.com/xaviercallens/rusty-SUNDIALS/pull/96"
+    roadmap_source: "TODO.md Priority 3"
+    wave1_delivered: "EisenstatWalkerForcing (Choice 1 golden safeguard & Choice 2 superlinear forcing, 15/15 cargo test)"
+    next_wave_plan: "Wire EisenstatWalkerForcing into CVODE Newton-Krylov GMRES inner loop + 3D toroidal N_phi=16 slice test (TODO Priority 1)"
+
+  - order: 2
+    domain: rust_lean4
+    repo: xaviercallens/rust-linux-mini-kernel
+    wave1_pr: "https://github.com/xaviercallens/rust-linux-mini-kernel/pull/86"
+    roadmap_source: "ROADMAP.md Tracks T1 & T2 / Milestone M2"
+    wave1_delivered: "Safe no_std KernelBitmap<WORDS> (4/4 cargo test) + Lean 4 zero-axiom disproof of false SCTP determinism spec & 3 bitmap bounds proofs"
+    next_wave_plan: "Audit remaining ConntrackICMP/UDP/Generic sorry obligations into MVK/Audit/SpecDefects + page_alloc no_std bounds proofs"
+
+  - order: 3
+    domain: rust
+    repo: xaviercallens/rusty-Fenris-CMRR
+    wave1_pr: "https://github.com/xaviercallens/rusty-Fenris-CMRR/pull/3"
+    roadmap_source: "README.md Yukawa caveats & relaxation diagnostics"
+    wave1_delivered: "analyze_mesh_quality (min separation, NN spacing CV, shifted-force cutoff bound exp(-kappa*rc), 3/3 cargo test)"
+    next_wave_plan: "Integrate MeshQualityReport into Cmrr Report struct & add Lean 4 yukawa_admissible complete-monotonicity lemma"
+
+  - order: 4
+    domain: lean4
+    repo: xaviercallens/SocrateAI-Lean-Lib
+    wave1_pr: "https://github.com/xaviercallens/SocrateAI-Lean-Lib/pull/2"
+    roadmap_source: "Lean/SocrateAI.lean Duality & K3"
+    wave1_delivered: "BuscherInvolutionExact.lean (v4.32.2, 0 sorry: Buscher involution, O(1,1;Z) pairing invariance, K3 Euler=24 & signature=-16)"
+    next_wave_plan: "Extend BuscherInvolutionExact to O(d,d;Z) general dimension n and bridge to CooperSym2"
+
+  - order: 5
+    domain: lean4
+    repo: xaviercallens/SocrateAI-Scientific-DualScaleSimulator
+    wave1_pr: "https://github.com/xaviercallens/SocrateAI-Scientific-DualScaleSimulator/pull/29"
+    roadmap_source: "ROADMAP.md F6 (retraction of inconsistent BuscherRules/HoloAlg axioms)"
+    wave1_delivered: "proofs/TadpoleFluxCancelExact.lean (v4.34.0-rc2, 0 sorry, 0 custom axioms: K3xK3 tadpole budget 24, flux tradeoff, negative control)"
+    next_wave_plan: "Complete L5 log-mode ODE trajectories (y in {0.5, 0.8, 1.2}) & bind rust_simulator unit tests to TadpoleFluxCancelExact"
+
+  - order: 6
+    domain: lean4
+    repo: xaviercallens/SocrateAI-Scientific-Agora-LeanMaster
+    wave1_pr: "https://github.com/xaviercallens/SocrateAI-Scientific-Agora-LeanMaster/pull/24"
+    roadmap_source: "docs/RIGOR_ROADMAP.md §1 (Mathlib-free Tier-A core)"
+    wave1_delivered: "DoubleFieldTheory/OddMetricInvariance.lean (v4.34.0-rc2, 0 sorry: O(2,2;Z) B-shear invariance, T1/T2 Z2xZ2 commutativity, negative control)"
+    next_wave_plan: "Extend O(2,2;Z) generators with GL(2,Z) basis changes and verify SL(2,Z) modular subgroup closure"
+
+  - order: 7
+    domain: bio
+    repo: xaviercallens/SocrateAI-Scientific-Genetic
+    wave1_pr: "https://github.com/xaviercallens/SocrateAI-Scientific-Genetic/pull/9"
+    roadmap_source: "docs/RESEARCH_DIRECTIONS_AND_ROADMAP.md Correction Notice & Appendix C D1"
+    wave1_delivered: "InteractingStageThresholdExact.lean (v4.34.1, 0 sorry: Kane 2014 Lambda >= 53, Xing 2019 inversion) + 2/2 pytest"
+    next_wave_plan: "Formalize D1 replication synthesis-ratio discriminant intervals and add multi-cohort TMB null-control tests"
+
+  - order: 8
+    domain: physics
+    repo: xaviercallens/SocrateAI-Scientific-MechanicaFluidorum
+    wave1_pr: "https://github.com/xaviercallens/SocrateAI-Scientific-MechanicaFluidorum/pull/3"
+    roadmap_source: "docs/ROADMAP_6_MONTHS.md"
+    wave1_delivered: "DyadicShellEnergyBudget.lean (v4.33.1, 0 sorry: exact telescoping flux sum=0, viscous dissipation >=0) + 2/2 pytest"
+    next_wave_plan: "Formalize dyadic enstrophy production upper bound & couple to tests/tier_b_enstrophy_production.py"
+
+  - order: 9
+    domain: physics
+    repo: xaviercallens/SocrateAI-Scientific-CondensedMatterTheory
+    wave1_pr: "https://github.com/xaviercallens/SocrateAI-Scientific-CondensedMatterTheory/pull/4"
+    roadmap_source: "docs/roadmap.md Tracks T/N (AdS/CMT hyperbolic entanglement & null controls)"
+    wave1_delivered: "tools/rt_entanglement_audit.py (exact Edmonds-Karp RT min-cut, subadditivity, SSA, shuffled volume-law null, 3/3 pytest)"
+    next_wave_plan: "Add hyperbolic depth scaling sweep (depth=2..6) verifying log(kappa) universality against shuffled bulk nulls"
+
+  - order: 10
+    domain: quantum
+    repo: xaviercallens/SocrateAI-Scientific-QuantumFluids
+    wave1_pr: "https://github.com/xaviercallens/SocrateAI-Scientific-QuantumFluids/pull/6"
+    roadmap_source: "docs/LEAN4_QUANTUM_FLUIDS_ROADMAP.md"
+    wave1_delivered: "QuantizedVortexWindingExact.lean (v4.34.1, 0 sorry: additive winding, dipole=0, q>=2 splitting instability q < q^2) + 2/2 pytest"
+    next_wave_plan: "Formalize Gross-Pitaevskii healing length & quantized circulation 2*pi*hbar/m residual check (T3)"
+
+quantum_t4_partner:
+  repo: xaviercallens/SocrateAI-Scientific-QuantumComputing
+  pr: 11
+  title: "Wave 8 (QC2-P6): 7 Classic Alice & Bob SDK Tutorial Baselines + AgoraSwarmHermes T4 GPU Runner (<= 4,800 MiB)"
+  honest_auroc_protocol: "Dual-path exact Mann-Whitney U == ROC-trapezoid (< 1e-12), length-deconfounded |AUROC_len - 0.50| <= 0.08, 1,000-resample 95% CI, shuffled-label control"

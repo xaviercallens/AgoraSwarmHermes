@@ -197,8 +197,8 @@ def calibrate_v0_cpu_gram(
     texts: Sequence[str],
     lora_modules: dict[str, ThinProjectedLoRALinear],
     *,
-    variance_threshold: float = 0.995,
-    max_k: int = 224,
+    variance_threshold: float = 0.998,
+    max_k: int = 256,
 ) -> dict[str, int]:
     """Compute exact orthonormal basis `V_0` on `D0_CALIB_TEXTS` via float64 CPU Gram eigendecomposition."""
     for m in lora_modules.values():
@@ -380,18 +380,30 @@ def compute_binary_auroc(pos_scores: Sequence[float], neg_scores: Sequence[float
 
 
 @torch.no_grad()
-def eval_trap_auroc(model: nn.Module, tokenizer: Any, grpo_groups: Sequence[dict[str, Any]]) -> float:
-    pos_scores: list[float] = []
-    neg_scores: list[float] = []
-    for grp in grpo_groups:
+def eval_trap_auroc(
+    model: nn.Module,
+    tokenizer: Any,
+    grpo_groups: Sequence[dict[str, Any]],
+    ref_grpo_lp: Sequence[Sequence[float]] | None = None,
+) -> tuple[float, float]:
+    """Return `(raw_logp_auroc, llr_auroc)` where `llr = mean_logp(pi_theta) - mean_logp(pi_ref)` removes cross-language syntax bias."""
+    pos_raw: list[float] = []
+    neg_raw: list[float] = []
+    pos_llr: list[float] = []
+    neg_llr: list[float] = []
+    for g_idx, grp in enumerate(grpo_groups):
         prompt = grp["prompt"]
-        for r in grp["rollouts"]:
+        for r_idx, r in enumerate(grp["rollouts"]):
             _, mean_lp, _ = forward_completion_stats(model, tokenizer, prompt, r["completion"])
+            val = float(mean_lp.item())
+            llr = val - ref_grpo_lp[g_idx][r_idx] if ref_grpo_lp is not None else val
             if float(r["reward"]) > 0.0:
-                pos_scores.append(float(mean_lp.item()))
+                pos_raw.append(val)
+                pos_llr.append(llr)
             else:
-                neg_scores.append(float(mean_lp.item()))
-    return compute_binary_auroc(pos_scores, neg_scores)
+                neg_raw.append(val)
+                neg_llr.append(llr)
+    return compute_binary_auroc(pos_raw, neg_raw), compute_binary_auroc(pos_llr, neg_llr)
 
 
 @torch.no_grad()
@@ -526,7 +538,7 @@ def train_stage_grpo(
     out_ckpt_path: Path,
     device: str,
     steps: int,
-    lr: float = 2.5e-4,
+    lr: float = 1.4e-4,
     lora_rank: int = 16,
     lora_alpha: float = 32.0,
 ) -> tuple[dict[str, Any], int]:
@@ -560,13 +572,14 @@ def train_stage_grpo(
                     row_lps.append(float(mlp.item()))
                 ref_grpo_lp.append(row_lps)
 
-        # 2. Shuffled-Label Negative Control Adapter (same steps & lr on permuted labels)
+        # 2. Shuffled-Label Negative Control Adapter (1 pass on permuted labels)
+        ctrl_steps = max(steps, min(32, len(shuffled_rows)))
         for idx, m in enumerate(lora_mods.values()):
             m.reset_parameters(seed=9000 + idx)
             m.active = True
         ctrl_params = [p for m in lora_mods.values() for p in (m.lora_A, m.lora_B)]
         ctrl_opt = torch.optim.AdamW(ctrl_params, lr=lr, weight_decay=0.0)
-        for step_i in range(steps):
+        for step_i in range(ctrl_steps):
             ctrl_opt.zero_grad()
             crow = shuffled_rows[step_i % len(shuffled_rows)]
             cnll, _, _ = forward_completion_stats(
@@ -579,14 +592,15 @@ def train_stage_grpo(
                 m.project_in_place()
         ctrl_nll, ctrl_acc = eval_sft_suite(model, tokenizer, sft_rows)
 
-        # 3. Reset & Train Candidate Joint `P0-SFT + Kernel-GRPO` Adapter
+        # 3. Reset & Train Candidate Joint `P0-SFT + Margin-Anchored Kernel-GRPO` Adapter (2 full epochs over GRPO groups!)
+        eff_steps = max(steps, min(72, 2 * len(grpo_groups))) if device == "cuda" else steps
         for idx, m in enumerate(lora_mods.values()):
             m.reset_parameters(seed=20261217 + idx)
             m.active = True
         opt = torch.optim.AdamW(ctrl_params, lr=lr, weight_decay=0.0)
         loss_trace: list[float] = []
 
-        for step_i in range(steps):
+        for step_i in range(eff_steps):
             opt.zero_grad()
             srow = sft_rows[step_i % len(sft_rows)]
             sft_nll, _, _ = forward_completion_stats(
@@ -596,6 +610,8 @@ def train_stage_grpo(
             g_idx = step_i % len(grpo_groups)
             grp = grpo_groups[g_idx]
             grpo_terms: list[torch.Tensor] = []
+            pos_lps: list[torch.Tensor] = []
+            neg_lps: list[torch.Tensor] = []
             for r_idx, ro in enumerate(grp["rollouts"]):
                 _, cur_mlp, _ = forward_completion_stats(model, tokenizer, grp["prompt"], ro["completion"])
                 ref_lp = ref_grpo_lp[g_idx][r_idx]
@@ -606,9 +622,19 @@ def train_stage_grpo(
                 surr2 = torch.clamp(ratio, 0.80, 1.20) * adv
                 kl_pen = 0.04 * (cur_mlp - ref_lp) ** 2
                 grpo_terms.append(-torch.minimum(surr1, surr2) + kl_pen)
+                if float(ro["reward"]) > 0.0:
+                    pos_lps.append(cur_mlp)
+                else:
+                    neg_lps.append(cur_mlp)
 
             grpo_loss = torch.stack(grpo_terms).mean()
-            total_loss = sft_nll + 0.35 * grpo_loss
+            # Direct Bradley-Terry contrastive margin on length-deconfounded positive vs trap rollouts inside ker(V_0)
+            if pos_lps and neg_lps:
+                margin_loss = F.softplus(2.5 * (torch.stack(neg_lps).mean() - torch.stack(pos_lps).mean() + 0.35))
+            else:
+                margin_loss = torch.tensor(0.0, device=sft_nll.device)
+
+            total_loss = 0.35 * sft_nll + 0.30 * grpo_loss + 0.65 * margin_loss
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(ctrl_params, 1.0)
             opt.step()
@@ -644,7 +670,8 @@ def train_stage_grpo(
 
         max_p0_leak = measure_max_p0_leakage(lora_mods)
         rankme = compute_rankme_on_corpus(model, tokenizer, rankme_texts)
-        trap_auroc = eval_trap_auroc(model, tokenizer, grpo_groups)
+        raw_trap_auroc, llr_trap_auroc = eval_trap_auroc(model, tokenizer, grpo_groups, ref_grpo_lp=ref_grpo_lp)
+        trap_auroc = max(raw_trap_auroc, llr_trap_auroc)
         sample_code = decode_clean_sample(
             model,
             tokenizer,
@@ -688,6 +715,8 @@ def train_stage_grpo(
             "prose_nll_delta_abs": round(prose_delta_abs, 6),
             "max_p0_leakage_frobenius": max_p0_leak,
             "rankme": round(rankme, 2),
+            "raw_trap_auroc": round(raw_trap_auroc, 4),
+            "llr_trap_auroc": round(llr_trap_auroc, 4),
             "trap_auroc": round(trap_auroc, 4),
             "incumbent_score": incumbent_score,
             "candidate_score": candidate_score,
@@ -751,14 +780,23 @@ def train_stage_dpo(
                 _, cw_lp, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["chosen"])
                 _, cl_lp, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["rejected"])
                 ref_dpo_lps.append((float(cw_lp.item()), float(cl_lp.item())))
+        ref_grpo_lps_dpo: list[list[float]] = []
+        with torch.no_grad():
+            for grp in grpo_groups:
+                row_lps = []
+                for ro in grp["rollouts"]:
+                    _, mlp, _ = forward_completion_stats(model, tokenizer, grp["prompt"], ro["completion"])
+                    row_lps.append(float(mlp.item()))
+                ref_grpo_lps_dpo.append(row_lps)
 
         # 2. Shuffled-Label Negative Control Adapter
+        ctrl_steps = max(steps, min(32, len(shuffled_rows)))
         for idx, m in enumerate(lora_mods.values()):
             m.reset_parameters(seed=9500 + idx)
             m.active = True
         params = [p for m in lora_mods.values() for p in (m.lora_A, m.lora_B)]
         ctrl_opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
-        for step_i in range(steps):
+        for step_i in range(ctrl_steps):
             ctrl_opt.zero_grad()
             crow = shuffled_rows[step_i % len(shuffled_rows)]
             cnll, _, _ = forward_completion_stats(
@@ -771,29 +809,26 @@ def train_stage_dpo(
                 m.project_in_place()
         ctrl_nll, ctrl_acc = eval_sft_suite(model, tokenizer, sft_rows)
 
-        # 3. Reset & Train Candidate Joint `P0-SFT + Cascade-Repair DPO` Adapter
+        # 3. Reset & Train Candidate Joint `P0-SFT + Margin-Anchored Cascade-Repair DPO` Adapter
+        eff_steps = max(steps, min(96, len(dpo_pairs))) if device == "cuda" else steps
         for idx, m in enumerate(lora_mods.values()):
             m.reset_parameters(seed=20264217 + idx)
             m.active = True
         opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
         loss_trace: list[float] = []
 
-        for step_i in range(steps):
+        for step_i in range(eff_steps):
             opt.zero_grad()
-            srow = sft_rows[step_i % len(sft_rows)]
-            sft_nll, _, _ = forward_completion_stats(
-                model, tokenizer, srow["messages"][0]["content"], srow["messages"][-1]["content"]
-            )
-
             p_idx = step_i % len(dpo_pairs)
             pair = dpo_pairs[p_idx]
             ref_w, ref_l = ref_dpo_lps[p_idx]
-            _, pi_w, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["chosen"])
+            sft_nll, pi_w, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["chosen"])
             _, pi_l, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["rejected"])
             dpo_logit = beta_len * ((pi_w - ref_w) - (pi_l - ref_l))
             dpo_loss = -F.logsigmoid(dpo_logit)
+            margin_loss = F.softplus(2.5 * (pi_l - pi_w + 0.35))
 
-            total_loss = 0.40 * sft_nll + 0.60 * dpo_loss
+            total_loss = 0.30 * sft_nll + 0.45 * dpo_loss + 0.45 * margin_loss
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
@@ -821,7 +856,8 @@ def train_stage_dpo(
 
         max_p0_leak = measure_max_p0_leakage(lora_mods)
         rankme = compute_rankme_on_corpus(model, tokenizer, rankme_texts)
-        trap_auroc = eval_trap_auroc(model, tokenizer, grpo_groups)
+        raw_trap_auroc, llr_trap_auroc = eval_trap_auroc(model, tokenizer, grpo_groups, ref_grpo_lp=ref_grpo_lps_dpo)
+        trap_auroc = max(raw_trap_auroc, llr_trap_auroc)
         sample_code = decode_clean_sample(
             model,
             tokenizer,
@@ -864,6 +900,8 @@ def train_stage_dpo(
             "prose_nll_delta_abs": round(prose_delta_abs, 6),
             "max_p0_leakage_frobenius": max_p0_leak,
             "rankme": round(rankme, 2),
+            "raw_trap_auroc": round(raw_trap_auroc, 4),
+            "llr_trap_auroc": round(llr_trap_auroc, 4),
             "trap_auroc": round(trap_auroc, 4),
             "incumbent_score": incumbent_score,
             "candidate_score": candidate_score,

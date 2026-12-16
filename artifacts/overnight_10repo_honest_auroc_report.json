@@ -1,0 +1,195 @@
+{
+  "length_deconfounding_audit": {
+    "auroc_char_length": 0.51,
+    "auroc_line_count": 0.5,
+    "auroc_token_count": 0.51,
+    "max_allowed_deviation_from_0_50": 0.08,
+    "length_deconfounded": true
+  },
+  "frozen_base_1p5b": {
+    "rust": {
+      "pairwise_acc": 1.0,
+      "auroc": 0.6875,
+      "ci95": [
+        0.25,
+        1.0
+      ],
+      "shuffled": 0.455,
+      "dual_gap": 0.0
+    },
+    "lean4": {
+      "pairwise_acc": 0.6667,
+      "auroc": 0.5278,
+      "ci95": [
+        0.1667,
+        0.8611
+      ],
+      "shuffled": 0.53,
+      "dual_gap": 0.0
+    },
+    "bio": {
+      "pairwise_acc": 0.6667,
+      "auroc": 0.5556,
+      "ci95": [
+        0.0,
+        1.0
+      ],
+      "shuffled": 0.3778,
+      "dual_gap": 0.0
+    },
+    "physics": {
+      "pairwise_acc": 0.75,
+      "auroc": 0.75,
+      "ci95": [
+        0.25,
+        1.0
+      ],
+      "shuffled": 0.445,
+      "dual_gap": 0.0
+    },
+    "quantum": {
+      "pairwise_acc": 1.0,
+      "auroc": 0.7778,
+      "ci95": [
+        0.3333,
+        1.0
+      ],
+      "shuffled": 0.4133,
+      "dual_gap": 0.0
+    },
+    "overall_5domains": {
+      "pairwise_acc": 0.8,
+      "auroc": 0.5525,
+      "ci95": [
+        0.3624,
+        0.7325
+      ],
+      "shuffled": 0.5244,
+      "dual_gap": 0.0
+    }
+  },
+  "expanded_78sample_p0_raw_logp": {
+    "rust": {
+      "pairwise_acc": 1.0,
+      "auroc": 0.8125,
+      "ci95": [
+        0.4375,
+        1.0
+      ],
+      "shuffled": 0.465,
+      "dual_gap": 0.0
+    },
+    "lean4": {
+      "pairwise_acc": 1.0,
+      "auroc": 0.6111,
+      "ci95": [
+        0.25,
+        0.9167
+      ],
+      "shuffled": 0.5222,
+      "dual_gap": 0.0
+    },
+    "bio": {
+      "pairwise_acc": 0.6667,
+      "auroc": 0.5556,
+      "ci95": [
+        0.0,
+        1.0
+      ],
+      "shuffled": 0.3778,
+      "dual_gap": 0.0
+    },
+    "physics": {
+      "pairwise_acc": 1.0,
+      "auroc": 0.8125,
+      "ci95": [
+        0.4375,
+        1.0
+      ],
+      "shuffled": 0.4325,
+      "dual_gap": 0.0
+    },
+    "quantum": {
+      "pairwise_acc": 1.0,
+      "auroc": 0.7778,
+      "ci95": [
+        0.3333,
+        1.0
+      ],
+      "shuffled": 0.4133,
+      "dual_gap": 0.0
+    },
+    "overall_5domains": {
+      "pairwise_acc": 0.95,
+      "auroc": 0.585,
+      "ci95": [
+        0.3973,
+        0.76
+      ],
+      "shuffled": 0.5247,
+      "dual_gap": 0.0
+    }
+  },
+  "expanded_78sample_p0_llr_delta": {
+    "rust": {
+      "pairwise_acc": 1.0,
+      "auroc": 1.0,
+      "ci95": [
+        1.0,
+        1.0
+      ],
+      "shuffled": 0.505,
+      "dual_gap": 0.0
+    },
+    "lean4": {
+      "pairwise_acc": 1.0,
+      "auroc": 0.75,
+      "ci95": [
+        0.4444,
+        1.0
+      ],
+      "shuffled": 0.4933,
+      "dual_gap": 0.0
+    },
+    "bio": {
+      "pairwise_acc": 1.0,
+      "auroc": 0.7778,
+      "ci95": [
+        0.3333,
+        1.0
+      ],
+      "shuffled": 0.5022,
+      "dual_gap": 0.0
+    },
+    "physics": {
+      "pairwise_acc": 1.0,
+      "auroc": 0.9375,
+      "ci95": [
+        0.625,
+        1.0
+      ],
+      "shuffled": 0.4675,
+      "dual_gap": 0.0
+    },
+    "quantum": {
+      "pairwise_acc": 1.0,
+      "auroc": 0.7778,
+      "ci95": [
+        0.3333,
+        1.0
+      ],
+      "shuffled": 0.3956,
+      "dual_gap": 0.0
+    },
+    "overall_5domains": {
+      "pairwise_acc": 1.0,
+      "auroc": 0.7,
+      "ci95": [
+        0.5225,
+        0.865
+      ],
+      "shuffled": 0.4894,
+      "dual_gap": 1.1102230246251565e-16
+    }
+  }
+}
