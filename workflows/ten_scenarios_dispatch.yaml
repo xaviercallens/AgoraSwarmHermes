@@ -1,0 +1,105 @@
+name: "ten_scenarios_dispatch"
+version: "1.0"
+target_global_local_ratio: 0.40
+scenarios:
+  - id: "S1"
+    domain: "ai_distillation"
+    title: "IA, Auto-Évolution & Distillation Nocturne (JEPA-X / GWEN / GWAYA)"
+    repos: ["xaviercallens/HiveMind", "xaviercallens/AutoevolveAI", "xaviercallens/GWAYA-GwenLayaOpenModel", "xaviercallens/OptimalEnergyAI"]
+    cockpit: "hermes_cron"
+    local_ratio_target: 0.70
+    local_models: ["hivemind/jepa-x-swarm", "hivemind/coder", "gwaya-gwen-7b"]
+    frontier_advisors: ["gemini-ultra", "claude-ultra"]
+    oracles: ["p0_nullspace_check", "shuffled_label_control", "gwaya_zero_stub", "pytest_cov_95"]
+    target_tier: "B"
+  - id: "S2"
+    domain: "lean4_math"
+    title: "Mathématiques Pures & Preuves Formelles Lean 4"
+    repos: ["xaviercallens/SocrateAI-Lean-Lib", "xaviercallens/SocrateAI-Scientific-Agora-LeanMaster", "xaviercallens/triangular-universal-optimality-lean"]
+    cockpit: "cas_factory"
+    local_ratio_target: 0.55
+    local_models: ["hivemind/jepa-leanlm-v3", "hivemind/jepa-leanlm-edge", "hivemind/deepseek-lean", "hivemind/goedel-lean"]
+    frontier_advisors: ["claude-ultra", "gemini-ultra"]
+    oracles: ["lake_env_lean", "audit_axioms", "lean4checker", "elenchus_check_wind_egg", "run6f_trap_scorer"]
+    target_tier: "A"
+  - id: "S3"
+    domain: "physics_k3_cosmo"
+    title: "Physique Théorique, Cosmologie & Géométrie K3xT2"
+    repos: ["xaviercallens/SocrateAI-Scientific-Agora-K3-DarkMatter", "xaviercallens/SocrateAI-Scientific-DualScaleSimulator", "xaviercallens/k3-period-toolbox"]
+    cockpit: "cs_interactive"
+    local_ratio_target: 0.40
+    local_models: ["hivemind/jepa-physlm", "hivemind/jepa-leanlm-edge"]
+    frontier_advisors: ["gemini-ultra", "claude-ultra"]
+    oracles: ["sympy_exact_rational", "preregister_check", "falsification_ledger", "lake_env_lean"]
+    target_tier: "B"
+  - id: "S4"
+    domain: "fluids_frustrated_matter"
+    title: "Mécanique des Fluides, Fluides Quantiques & Matière Frustrée"
+    repos: ["xaviercallens/SocrateAI-Scientific-MechanicaFluidorum", "xaviercallens/SocrateAI-Scientific-QuantumFluids", "xaviercallens/SocrateAI-Scientific-FrustratedMatter"]
+    cockpit: "cas_factory"
+    local_ratio_target: 0.45
+    local_models: ["hivemind/jepa-physlm", "hivemind/jepa-leanlm-v3", "gwaya-gwen-7b"]
+    frontier_advisors: ["claude-ultra", "gemini-ultra"]
+    oracles: ["dual_kernel_comparator", "exact_rational_q_z", "ledger_transitive_check", "elenchus_check_wind_egg"]
+    target_tier: "A"
+  - id: "S5"
+    domain: "rust_verus_sundials"
+    title: "Calcul Scientifique & Systèmes Rust Vérifiés (SUNDIALS / RunuX)"
+    repos: ["xaviercallens/rusty-SUNDIALS", "xaviercallens/rusty-Fenris-CMRR", "xaviercallens/runux-ai-runtime", "xaviercallens/SocrateAI-Numerica"]
+    cockpit: "cas_factory"
+    local_ratio_target: 0.55
+    local_models: ["hivemind/jepa-rustlm", "hivemind/jepa-physlm", "hivemind/coder"]
+    frontier_advisors: ["claude-ultra", "gemini-ultra"]
+    oracles: ["cargo_test", "verus_z3_smt", "gwaya_zero_stub", "robertson_conservation_and_wrong_field_control"]
+    target_tier: "B"
+  - id: "S6"
+    domain: "security_cryptoshield"
+    title: "Cybersécurité, Défense Adversariale & Cryptographie Constructive"
+    repos: ["xaviercallens/SocrateAI-Scientific-CryptoShield", "xaviercallens/xPersonaShield", "xaviercallens/HiveMind"]
+    cockpit: "cs_interactive"
+    local_ratio_target: 0.50
+    local_models: ["seclm_reviewer_p0", "seclm_asan_patcher_p0"]
+    lesson_i4_split: true
+    frontier_advisors: ["claude-ultra", "gemini-ultra"]
+    oracles: ["lean4_constructive_no_choice", "rust_no_std_zero_unsafe", "gcc_asan_ubsan", "10_scenario_leak_shield"]
+    target_tier: "A"
+  - id: "S7"
+    domain: "biology_oncology_organon"
+    title: "Biologie Computationnelle, Oncologie & Épigénétique (Organon)"
+    repos: ["xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics", "xaviercallens/SocrateAI-Scientific-OrganonBiosymbolicum", "xaviercallens/SocrateAI-Scientific-Genetic"]
+    cockpit: "hermes_and_xdeer"
+    local_ratio_target: 0.40
+    local_models: ["hivemind/jepa-biolm", "gwaya-gwen-7b"]
+    frontier_advisors: ["gemini-ultra", "claude-ultra"]
+    oracles: ["orgabench_anti_leakage", "similarity_probe_selftest", "biopython_gudhi_pytest", "manuscript_modesty_audit"]
+    target_tier: "B"
+  - id: "S8"
+    domain: "quantum_qec"
+    title: "Calcul Quantique, Codes de Golay & QEC"
+    repos: ["xaviercallens/SocrateAI-Scientific-QuantumComputing", "xaviercallens/SocrateAI-Lean-Lib"]
+    cockpit: "cs_interactive"
+    local_ratio_target: 0.45
+    local_models: ["hivemind/jepa-quantumlm", "hivemind/jepa-leanlm-v3"]
+    frontier_advisors: ["gemini-ultra", "claude-ultra"]
+    oracles: ["qiskit_stim_qutip_cptp", "noisy_negative_control", "lake_env_lean"]
+    target_tier: "B"
+  - id: "S9"
+    domain: "robotics_reachy_mini"
+    title: "Robotique Embodied & Contrôle Sécurisé (Reachy Mini / ControlLM)"
+    repos: ["xaviercallens/HiveMind"]
+    cockpit: "hermes_delegation"
+    local_ratio_target: 0.60
+    local_models: ["controllm_reachy_v1", "hivemind/jepa-physlm"]
+    frontier_advisors: ["claude-ultra", "gemini-ultra"]
+    oracles: ["reachy_cbf_non_clamping_margin_ge_0", "sigreg_rankme_non_collapse", "loopback_ssrf_guard"]
+    target_tier: "B"
+  - id: "S10"
+    domain: "finops_amcp_second_brain"
+    title: "FinOps Multi-Machines, Swarm AMCP & Second Brain Wiki"
+    repos: ["xaviercallens/AutoevolveAI", "xaviercallens/HiveMind", "xaviercallens/amcp-v1.5-opensource", "xaviercallens/agora-wiki"]
+    cockpit: "hermes_cron"
+    local_ratio_target: 0.65
+    local_models: ["hivemind/qwen35-core", "hivemind/gemma-core", "jepa-leanlm-v2-infonce"]
+    frontier_advisors: ["gemini-ultra", "claude-ultra"]
+    oracles: ["gcp_finops_budget_le_150", "second_brain_lint", "publish_gate_check", "secret_scrub_zero_hits"]
+    target_tier: "B"

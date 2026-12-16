@@ -1,0 +1,27 @@
+{
+  "worktree_base": "/mnt/disks/disk-socrateai-local-1/agora_control/worktrees/cs",
+  "default_program": "claude",
+  "autoyes_allowed_tiers": ["X"],
+  "profiles": {
+    "claude-ultra": {
+      "program": "claude",
+      "description": "Claude Code (Claude Ultra + advisorModel + agora-brain-mcp + cas serve)"
+    },
+    "agy-ultra": {
+      "program": "agy",
+      "description": "Antigravity CLI (Gemini Ultra + shared .agents-shared skills)"
+    },
+    "opencode-openrouter": {
+      "program": "opencode",
+      "description": "OpenCode routed to HiveMind OpenRouter (18 live models) / local Ollama"
+    },
+    "agora-code-local": {
+      "program": "agora-ctl loop run --mode interactive",
+      "description": "Agora-Elenchus 40/60 neuro-symbolic local-first coding loop (xclaurst / JEPA-X / GWAYA)"
+    },
+    "aider-jepa-swarm": {
+      "program": "aider --model ollama_chat/hivemind-jepa-x-swarm:v2",
+      "description": "Zero-cost local open-weight JEPA-X swarm edits"
+    }
+  }
+}

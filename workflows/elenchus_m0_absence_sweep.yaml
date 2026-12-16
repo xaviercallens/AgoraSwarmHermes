@@ -1,0 +1,14 @@
+name: "elenchus_m0_absence_sweep"
+version: "1.0"
+goal_ids: ["G2"]
+description: "Elenchus Milestone M0: verify every gate whose pass condition is an absence distinguishes 'clean' from 'never ran' (exit 2 on missing tool or 0 scanned subjects)."
+steps:
+  - id: "enumerate_absence_checks"
+    checks: ["elenchus_wind_egg", "gwaya_ast_zero_stub", "axiom_footprint", "wiki_lint", "secret_scrubber"]
+  - id: "empty_subject_probe"
+    requirement: "Feeding 0 files or missing toolchain MUST return status=not_run (exit code 2), never status=pass (exit code 0)."
+  - id: "planted_defect_probe"
+    requirement: "Every planted defect in corpus/manifest.json MUST trigger a named refusal; every clean control fixture MUST produce 0 blocking findings."
+  - id: "ratchet_self_test"
+    command: "agora-ctl ratchet --all"
+    requirement: "Exit 0 mandatory; corpus/manifest.json must be append-only."

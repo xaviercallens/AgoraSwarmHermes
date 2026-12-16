@@ -1,0 +1,58 @@
+version: "1.0"
+target_local_ratio: 0.40
+max_local_repair_turns: 3
+trap_energy_threshold: 0.82667
+lesson_i4_strict_split: true
+tsv_m_whitening_above_n: 6
+openrouter_base_url: "https://hivemind-openrouter-cfhmhmvv5a-uc.a.run.app/v1"
+local_jepa_base_url: "http://127.0.0.1:8094"
+local_embed_cpu_url: "http://127.0.0.1:8096/v1/embeddings"
+frontier_families:
+  anthropic: "claude-ultra"
+  google: "gemini-ultra"
+local_specialists:
+  lean4_prover:
+    model: "hivemind/jepa-leanlm-v3"
+    fallback_local: ["hivemind/deepseek-lean", "hivemind/goedel-lean", "hivemind/jepa-leanlm-edge"]
+    ollama_tag: "callensxavier/jepa-leanlm:v3"
+    vram_guard_mib: 4300
+    sub_role: "prover"
+  lean4_trap_scorer:
+    model: "jepa-leanlm-v2-infonce:latest"
+    endpoint: "http://127.0.0.1:8096/v1/embeddings"
+    vram_mib: 0
+    sub_role: "trap_scorer"
+  rust_verus:
+    model: "hivemind/jepa-rustlm"
+    ollama_tag: "hivemind-jepa-rustlm:v2"
+    sub_role: "verifier"
+  security_reviewer:
+    model: "seclm_reviewer_p0"
+    public_model: "hivemind/jepa-seclm"
+    sub_role: "reviewer"
+  security_patcher:
+    model: "seclm_asan_patcher_p0"
+    public_model: "hivemind/jepa-seclm"
+    sub_role: "patcher"
+  biology_genomics:
+    model: "hivemind/jepa-biolm"
+    ollama_tag: "hivemind-jepa-biolm:v2"
+    sub_role: "genomics_tda"
+  physics_sundials:
+    model: "hivemind/jepa-physlm"
+    ollama_tag: "hivemind-jepa-physlm:v2"
+    sub_role: "conservation_ode"
+  quantum_qec:
+    model: "hivemind/jepa-quantumlm"
+    ollama_tag: "hivemind-jepa-quantumlm:v2"
+    sub_role: "circuits_qec_qutip"
+  gwaya_gwen_coder:
+    model: "hivemind/coder"
+    fallback_local: ["hivemind/qwen35-core", "hivemind/jepa-x-swarm"]
+    ollama_tag: "qwen2.5-coder:7b-instruct"
+    sub_role: "code_synthesis"
+  wiki_summarizer:
+    model: "hivemind/gemma-core"
+    fallback_local: ["hivemind/mistral-core", "hivemind/qwen35-core"]
+    ollama_tag: "qwen3:8b"
+    sub_role: "wiki_compile"

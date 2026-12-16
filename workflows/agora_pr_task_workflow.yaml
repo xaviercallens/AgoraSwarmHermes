@@ -1,0 +1,57 @@
+name: "agora_pr_task_workflow"
+version: "1.0"
+goal_ids: ["G1", "G2", "G4"]
+description: "PR-based scientific task allocation with 40/60 local-first routing, deterministic oracle verification, 3-turn self-repair, Cross-Family Elenchus Tribunal, and human-only merge sovereignty."
+human_sovereignty_rule: "io.hivemind.amcp.dev.decision is strictly restricted to human_researcher (@xaviercallens)."
+stages:
+  - id: "intake"
+    action: "parse_pr_contract"
+    inputs: ["github_pr_yaml", "goals/goals.yaml"]
+    guards:
+      - "goal_id_must_exist_with_kill_criterion"
+      - "reject_protected_path_targets"
+    amcp_event: "agora.task.claim"
+  - id: "workspace_isolate"
+    action: "provision_disk2_worktree"
+    worktree_root: "/mnt/disks/disk-socrateai-local-1/agora_control/worktrees"
+    execution_modes:
+      single_harness: "agora-code | claude | agy | opencode"
+      cas_factory: "cas -w 3 --record"
+      cs_interactive: "cs -p <profile>"
+      xdeer_research: "xdeer-flow -> agora-wiki/raw/"
+  - id: "context_grounding"
+    action: "load_second_brain_context"
+    order:
+      - "GOALS.md"
+      - ".cas/cas.db"
+      - "agora-wiki/wiki/index.md + qmd"
+      - "agora-wiki/wiki/falsifications/"
+      - "jepa-leanlm :8096 Run6F (0 MiB VRAM) + Neo4j lineage"
+  - id: "maieutics_40_60"
+    action: "run_maieutics_elenchus_loop"
+    target_local_ratio: 0.40
+    max_local_repair_turns: 3
+    escalate_on: ["laya_abstention", "oracle_fail_after_3_turns", "trap_energy_ge_0.82667"]
+    capture_distillation_to: "stm:distill:queue"
+  - id: "elenchus_fail_closed_gate"
+    action: "run_deterministic_oracles_and_elenchus_check"
+    checks:
+      - "gwaya_ast_zero_stub"
+      - "elenchus_wind_egg_and_axiom_audit"
+      - "absence_check_e5_nonzero_subjects"
+      - "domain_oracle_suite"
+      - "ratchet_all"
+    on_fail: "feed_exact_trace_back_or_escalate"
+  - id: "advisor_tribunal"
+    action: "cross_family_readonly_audit"
+    rule: "verifier_family != producer_family"
+    auditors: ["agent-claim-auditor", "agent-manuscript-auditor", "lean4_trap_scorer_p0"]
+  - id: "human_decision_and_wiki_sync"
+    action: "label_ready_human_merge"
+    on_merge:
+      - "prune_disk2_worktree_after_24h"
+      - "wiki_ingest_and_neo4j_sync"
+      - "enqueue_verified_trajectory_for_nightly_distill"
+    on_reject:
+      - "record_falsification_in_wiki"
+      - "enqueue_negative_dpo_pair_lesson_i4"

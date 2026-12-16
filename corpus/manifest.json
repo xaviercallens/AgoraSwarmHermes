@@ -1,0 +1,71 @@
+{
+  "version": "1.0",
+  "append_only": true,
+  "trust_boundary_note": "Entries may only be added. Removing an entry or weakening expected_findings requires an explicit human owner commit (Elenchus Rule).",
+  "entries": [
+    {
+      "id": "E1_wind_egg_prop_true",
+      "file": "fixtures/e1_wind_egg.lean",
+      "language": "lean4",
+      "should_fail": true,
+      "expected_codes": ["ELENCHUS_WIND_EGG_PROP_TRUE"],
+      "origin": "SocrateAI-Scientific-Elenchus README wind-egg incident (def ... : Prop := True)"
+    },
+    {
+      "id": "E2_lean_sorry_or_admit",
+      "file": "fixtures/e2_sorry.lean",
+      "language": "lean4",
+      "should_fail": true,
+      "expected_codes": ["ELENCHUS_SORRY_OR_ADMIT"],
+      "origin": "lake build returning 0 over standing sorry markers"
+    },
+    {
+      "id": "E3_lean_unsafe_bypass",
+      "file": "fixtures/e3_native_decide.lean",
+      "language": "lean4",
+      "should_fail": true,
+      "expected_codes": ["ELENCHUS_UNSAFE_OR_CUSTOM_AXIOM"],
+      "origin": "native_decide / custom axiom kernel bypass"
+    },
+    {
+      "id": "E4_python_stub_pass",
+      "file": "fixtures/e4_python_stub.py",
+      "language": "python",
+      "should_fail": true,
+      "expected_codes": ["GWAYA_AST_ZERO_STUB"],
+      "origin": "GWAYA ZeroStubAudit (pass / ... / NotImplementedError placeholder)"
+    },
+    {
+      "id": "E5_rust_todo_stub",
+      "file": "fixtures/e5_rust_stub.rs",
+      "language": "rust",
+      "should_fail": true,
+      "expected_codes": ["GWAYA_RUST_STUB"],
+      "origin": "Rust todo!() / unimplemented!() placeholder in solver crate"
+    },
+    {
+      "id": "E6_secret_token_leak",
+      "file": "fixtures/e6_secret_leak.py",
+      "language": "python",
+      "should_fail": true,
+      "expected_codes": ["SECRET_TOKEN_LEAK"],
+      "origin": "PRIVATE_TOKEN_RE token exposure guard"
+    },
+    {
+      "id": "C1_clean_lean_theorem",
+      "file": "fixtures/c1_clean.lean",
+      "language": "lean4",
+      "should_fail": false,
+      "expected_codes": [],
+      "origin": "False-positive control: valid zero-sorry Lean 4 theorem"
+    },
+    {
+      "id": "C2_clean_python_module",
+      "file": "fixtures/c2_clean.py",
+      "language": "python",
+      "should_fail": false,
+      "expected_codes": [],
+      "origin": "False-positive control: valid non-stub Python function"
+    }
+  ]
+}

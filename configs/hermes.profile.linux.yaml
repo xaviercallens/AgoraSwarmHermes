@@ -1,0 +1,44 @@
+profile: "linux-gcp-hub"
+hermes_home: "/mnt/disks/disk-socrateai-local-1/agora_control/hermes_home"
+skills_dir: "/mnt/disks/disk-socrateai-local-1/agora_control/skills"
+worktree_root: "/mnt/disks/disk-socrateai-local-1/agora_control/worktrees/hermes"
+model_router:
+  primary_gateway: "https://hivemind-openrouter-cfhmhmvv5a-uc.a.run.app/v1"
+  local_jepa_gateway: "http://127.0.0.1:8094/v1"
+  local_embed_cpu: "http://127.0.0.1:8096/v1/embeddings"
+  local_ollama: "http://127.0.0.1:11434"
+  target_local_ratio: 0.40
+memory:
+  redis_local: "redis://127.0.0.1:6379/0"
+  redis_central_tunnel: "redis://127.0.0.1:16379/0"
+  wiki_root: "/mnt/disks/disk-socrateai-local-1/agora_control/agora-wiki"
+  chromadb_dir: "/mnt/disks/disk-socrateai-local-1/agora_control/stores/chromadb"
+  neo4j_bolt: "bolt://127.0.0.1:7687"
+amcp_kafka:
+  bootstrap_servers: "127.0.0.1:9092"
+  topics:
+    - "hivemind.amcp.human_agent.v1"
+    - "hivemind.amcp.federation.v1"
+    - "agora.amcp.tasks.v1"
+    - "agora.amcp.secondbrain.v1"
+    - "agora.amcp.training.v1"
+mcp_servers:
+  agora_brain:
+    command: "agora-ctl"
+    args: ["mcp"]
+  gcp_control_center:
+    command: "python3"
+    args: ["/home/xavkal/xdev/AutoevolveAI/mcp_gcp_control_center_server.py"]
+  cas:
+    command: "cas"
+    args: ["serve"]
+  qmd:
+    command: "qmd"
+    args: ["mcp", "--dir", "/mnt/disks/disk-socrateai-local-1/agora_control/agora-wiki/wiki"]
+cron:
+  stm_sync_every_6h: "0 */6 * * *"
+  nightly_rem_distill_utc: "0 1 * * *"
+safety:
+  protected_paths: ["/opt/hivemind/t4/", "agora-wiki/raw/", ".claude/settings.json"]
+  t4_min_free_vram_mib: 4300
+  gcp_budget_usd_monthly: 150.0

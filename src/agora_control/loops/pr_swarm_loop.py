@@ -1,0 +1,135 @@
+"""PR Task Allocation, Execution Mode Dispatch (CAS / cs / Hermes), and Human Sovereignty Guard."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import re
+from typing import Any, Literal
+
+import yaml
+
+from agora_control.config import is_protected_path
+from agora_control.goals import GoalRegister
+
+
+ExecutionMode = Literal["single_harness", "cas_factory", "cs_interactive", "xdeer_research"]
+ParticipantKind = Literal["human_researcher", "ai_agent", "bee_specialist", "gpu_producer"]
+
+_YAML_BLOCK_RE = re.compile(r"```yaml\s*\n(.*?)\n```", flags=re.DOTALL)
+
+
+@dataclass(frozen=True)
+class PRTaskContract:
+    """Parsed `agora_task:` block from a GitHub Issue or Pull Request body."""
+
+    task_id: str
+    goal_id: str
+    repo: str
+    domain: str
+    target_epistemic_tier: str
+    execution_mode: ExecutionMode
+    preferred_harness: str
+    touched_paths: tuple[str, ...]
+    auto_merge_eligible: bool
+
+
+@dataclass(frozen=True)
+class DispatchPlan:
+    """Executable dispatch plan targeting Disk-2 isolated worktrees."""
+
+    accepted: bool
+    reason: str
+    worktree_dir: Path | None
+    command_preview: str
+    requires_human_merge: bool
+
+
+def parse_pr_task_contract(markdown_body: str) -> PRTaskContract:
+    """Extract and validate an `agora_task` YAML block from a PR/Issue description."""
+    m = _YAML_BLOCK_RE.search(markdown_body)
+    raw_yaml = m.group(1) if m else markdown_body
+    parsed: Any = yaml.safe_load(raw_yaml)
+    if not isinstance(parsed, dict) or "agora_task" not in parsed:
+        raise ValueError("PR body does not contain a valid 'agora_task:' YAML contract")
+    task = parsed["agora_task"]
+    mode = str(task.get("execution_mode", "single_harness"))
+    if mode not in ("single_harness", "cas_factory", "cs_interactive", "xdeer_research"):
+        raise ValueError(f"Unsupported execution_mode '{mode}'")
+    return PRTaskContract(
+        task_id=str(task["id"]),
+        goal_id=str(task.get("goal_id", "")),
+        repo=str(task["repo"]),
+        domain=str(task.get("domain", "general_code")),
+        target_epistemic_tier=str(task.get("target_epistemic_tier", "X")),
+        execution_mode=mode,  # type: ignore[arg-type]
+        preferred_harness=str(task.get("preferred_harness", "auto")),
+        touched_paths=tuple(str(p) for p in task.get("touched_paths", [])),
+        auto_merge_eligible=bool(task.get("auto_merge_eligible", False)),
+    )
+
+
+def plan_pr_dispatch(
+    contract: PRTaskContract,
+    *,
+    goal_register: GoalRegister,
+    worktrees_root: Path,
+) -> DispatchPlan:
+    """Validate Goal Register membership, Path Firewall, and construct isolated Disk-2 worktree command."""
+    if not contract.goal_id or goal_register.get(contract.goal_id) is None:
+        return DispatchPlan(
+            accepted=False,
+            reason=f"Rejected by Elenchus skill-goal-management: unknown or missing goal_id '{contract.goal_id}'",
+            worktree_dir=None,
+            command_preview="",
+            requires_human_merge=True,
+        )
+
+    for rel_path in contract.touched_paths:
+        blocked, msg = is_protected_path(rel_path)
+        if blocked:
+            return DispatchPlan(
+                accepted=False,
+                reason=msg,
+                worktree_dir=None,
+                command_preview="",
+                requires_human_merge=True,
+            )
+
+    repo_slug = contract.repo.replace("/", "__")
+    subdir = {
+        "cas_factory": "cas",
+        "cs_interactive": "cs",
+        "single_harness": "hermes",
+        "xdeer_research": "hermes",
+    }[contract.execution_mode]
+    wt_dir = worktrees_root / subdir / repo_slug / contract.task_id
+
+    if contract.execution_mode == "cas_factory":
+        cmd = f"cas -w 3 --record --worktree-root {wt_dir}"
+    elif contract.execution_mode == "cs_interactive":
+        prog = "claude" if contract.preferred_harness in ("auto", "claude") else contract.preferred_harness
+        cmd = f"cs -p '{prog}'  # worktree: {wt_dir}"
+    elif contract.execution_mode == "xdeer_research":
+        cmd = f"agora-ctl research --task {contract.task_id} --out-raw agora-wiki/raw/"
+    else:
+        cmd = f"agora-ctl loop run --task {contract.task_id} --cwd {wt_dir}"
+
+    # Tier A claims or .github/ touches ALWAYS require explicit human merge
+    touches_github = any(".github/" in p for p in contract.touched_paths)
+    requires_human = (contract.target_epistemic_tier == "A") or touches_github or (not contract.auto_merge_eligible)
+
+    return DispatchPlan(
+        accepted=True,
+        reason=f"Accepted under Goal {contract.goal_id} ({contract.execution_mode})",
+        worktree_dir=wt_dir,
+        command_preview=cmd,
+        requires_human_merge=requires_human,
+    )
+
+
+def authorize_amcp_decision(sender_kind: ParticipantKind, event_type: str) -> tuple[bool, str]:
+    """Enforce human-only sovereignty on `io.hivemind.amcp.dev.decision` events."""
+    if event_type == "io.hivemind.amcp.dev.decision" and sender_kind != "human_researcher":
+        return False, f"Forbidden: sender_kind='{sender_kind}' cannot emit '{event_type}' (human_researcher only)"
+    return True, "authorized"

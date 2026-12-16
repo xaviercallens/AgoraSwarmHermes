@@ -1,0 +1,152 @@
+"""Unified `agora-ctl` CLI for Goals, Workflows, Loops, Elenchus Ratchet, Second Brain Wiki, Doctor, and MCP."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import json
+from pathlib import Path
+import sys
+
+from agora_control.config import AgoraPaths
+from agora_control.doctor import report_to_dict, run_doctor
+from agora_control.elenchus_gate import run_gate_on_files
+from agora_control.goals import load_goal_register
+from agora_control.loops.nightly_distillation_loop import run_nightly_cycle
+from agora_control.ratchet import run_ratchet
+from agora_control.routing import route_task
+from agora_control.second_brain.mcp_server import serve_stdio
+from agora_control.second_brain.tri_store import compile_wiki_to_cypher
+from agora_control.second_brain.wiki_engine import ingest_page, lint_wiki, query_wiki, seal_raw_manifest
+
+
+def _print_json(data: object) -> None:
+    sys.stdout.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="agora-ctl", description="Agora-Hermes Scientific Agent Control Center CLI")
+    parser.add_argument("--control-root", type=Path, default=None, help="Override Disk-2 Agora control root")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor", help="Inspect disk, T4 VRAM guard, installed cockpits, and live local services")
+    sub.add_parser("goals", help="Validate and display the Elenchus Goal Register (GOALS.md / goals.yaml)")
+
+    p_route = sub.add_parser("route", help="Route a prompt under the 40% local JEPA-X/GWEN/GWAYA policy")
+    p_route.add_argument("prompt", help="Task prompt to route")
+    p_route.add_argument("--risk", choices=("low", "medium", "high"), default="medium")
+
+    p_gate = sub.add_parser("gate", help="Run fail-closed Elenchus + GWAYA gate on target files")
+    p_gate.add_argument("files", nargs="*", type=Path)
+
+    p_ratchet = sub.add_parser("ratchet", help="Run Elenchus append-only defect ratchet")
+    p_ratchet.add_argument("--all", action="store_true", help="Run all corpus checks, E5 check, and self-test")
+
+    p_wiki = sub.add_parser("wiki", help="Operate the Karpathy/Spisak Compiled Scientific Wiki")
+    wsub = p_wiki.add_subparsers(dest="wiki_cmd", required=True)
+    w_ing = wsub.add_parser("ingest", help="Compile a Markdown page into wiki/<category>/")
+    w_ing.add_argument("--category", required=True)
+    w_ing.add_argument("--title", required=True)
+    w_ing.add_argument("--body", required=True)
+    w_ing.add_argument("--domain", required=True)
+    w_ing.add_argument("--tier", default="X")
+    w_ing.add_argument("--receipt", default="")
+    w_q = wsub.add_parser("query", help="Search compiled wiki pages")
+    w_q.add_argument("query")
+    w_q.add_argument("--top-k", type=int, default=5)
+    wsub.add_parser("lint", help="Run /second-brain-lint health check")
+    wsub.add_parser("seal-raw", help="Seal immutable SHA-256 manifest of raw/ sources")
+    wsub.add_parser("cypher", help="Export Neo4j MERGE Cypher statements from wiki/")
+
+    p_night = sub.add_parser("night", help="Execute unified Nightly REM + Wiki Lint + Lesson-I4 Curation cycle")
+    p_night.add_argument("--dry-run", action="store_true", help="Plan and curate without mutating logs or GPU")
+    p_night.add_argument("--cellgemma-active", action="store_true", default=True)
+
+    sub.add_parser("mcp", help="Start unified agora-brain-mcp JSON-RPC 2.0 stdio server")
+
+    args = parser.parse_args(argv)
+    paths = AgoraPaths.resolve(control_root=args.control_root)
+
+    if args.cmd == "doctor":
+        rep = run_doctor(paths=paths)
+        _print_json(report_to_dict(rep))
+        return 0
+
+    if args.cmd == "goals":
+        reg, errs = load_goal_register(paths.repo_root / "goals" / "goals.yaml")
+        _print_json({"valid": len(errs) == 0, "errors": errs, "register": asdict(reg)})
+        return 0 if not errs else 1
+
+    if args.cmd == "route":
+        dec = route_task(args.prompt, epistemic_risk=args.risk)
+        _print_json(asdict(dec))
+        return 0
+
+    if args.cmd == "gate":
+        res = run_gate_on_files(list(args.files))
+        _print_json(
+            {
+                "status": res.status,
+                "exit_code": res.exit_code,
+                "subjects_scanned": res.subjects_scanned,
+                "penalty_energy": res.penalty_energy,
+                "findings": [asdict(f) for f in res.findings],
+            }
+        )
+        return res.exit_code
+
+    if args.cmd == "ratchet":
+        rep = run_ratchet(paths.repo_root / "corpus", include_self_test=True)
+        _print_json(asdict(rep))
+        return 0 if rep.all_passed else 1
+
+    if args.cmd == "wiki":
+        if args.wiki_cmd == "ingest":
+            p = ingest_page(
+                paths.wiki_root,
+                category=args.category,
+                title=args.title,
+                body=args.body,
+                domain=args.domain,
+                epistemic_tier=args.tier,
+                oracle_receipt_sha256=args.receipt,
+            )
+            _print_json({"written_path": str(p)})
+            return 0
+        if args.wiki_cmd == "query":
+            _print_json({"hits": query_wiki(paths.wiki_root, args.query, top_k=args.top_k)})
+            return 0
+        if args.wiki_cmd == "lint":
+            rep = lint_wiki(paths.wiki_root)
+            _print_json(asdict(rep))
+            return 0 if rep.passed else 1
+        if args.wiki_cmd == "seal-raw":
+            _print_json({"sealed_files": seal_raw_manifest(paths.wiki_root)})
+            return 0
+        if args.wiki_cmd == "cypher":
+            stmts = compile_wiki_to_cypher(paths.wiki_root)
+            sys.stdout.write("\n".join(stmts) + ("\n" if stmts else ""))
+            return 0
+
+    if args.cmd == "night":
+        doc = run_doctor(paths=paths)
+        res = run_nightly_cycle(
+            wiki_root=paths.wiki_root,
+            distill_jsonl=paths.nightly_root / "snapshots" / "stm_distill_latest.jsonl",
+            output_dir=paths.nightly_root / "datasets",
+            free_vram_mib=doc.t4_vram_free_mib or 0,
+            cellgemma_lock_active=bool(args.cellgemma_active),
+            dry_run=bool(args.dry_run),
+        )
+        _print_json(res)
+        return 0 if res["wiki_lint_passed"] else 1
+
+    if args.cmd == "mcp":
+        serve_stdio(paths=paths)
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

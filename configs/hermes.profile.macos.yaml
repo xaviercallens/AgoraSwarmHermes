@@ -1,0 +1,17 @@
+profile: "macos-apple-silicon"
+hermes_home: "~/Library/Application Support/agora-hermes/hermes_home"
+skills_dir: "~/Library/Application Support/agora-hermes/skills"
+worktree_root: "~/Library/Application Support/agora-hermes/worktrees"
+obsidian_vault: "~/AgoraWiki"
+model_router:
+  primary_gateway: "https://hivemind-openrouter-cfhmhmvv5a-uc.a.run.app/v1"
+  local_ollama: "http://127.0.0.1:11434"
+  target_local_ratio: 0.45
+cockpits:
+  claude_squad: "cs"
+  cas_factory: "cas -w 3 --record --notify"
+  spatial_canvas: "nodeterm"
+  wiki_search: "qmd"
+tunnels:
+  central_redis_ssh: "127.0.0.1:16379 -> 10.227.136.59:6379"
+  hub_wireguard: "wg-hivemind"

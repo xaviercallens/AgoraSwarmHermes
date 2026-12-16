@@ -1,0 +1,64 @@
+version: "1.0"
+owner: "xaviercallens"
+budget_ceiling_usd_monthly: 150.0
+vram_guard_free_mib: 4300
+protected_paths:
+  - "/opt/hivemind/t4/"
+  - "agora-wiki/raw/"
+  - ".claude/settings.json"
+  - "corpus/manifest.json"
+goals:
+  - id: "G0"
+    title: "Fleet Disk & T4 VRAM Hygiene"
+    status: "active"
+    epistemic_tier_target: "B"
+    metric: "root_disk_pct_lt_75_and_t4_free_vram_ge_4300"
+    target_value: 1.0
+    kill_criterion: "Abort automation if / free < 5 GiB or T4 free VRAM < 4300 MiB without active gpu_lease."
+    linked_scenarios: ["S10"]
+    budget_ceiling_usd: 0.0
+  - id: "G1"
+    title: ">= 40% Local Open-Weight Execution (JEPA-X, GWEN, GWAYA)"
+    status: "active"
+    epistemic_tier_target: "B"
+    metric: "local_open_weight_turn_ratio"
+    target_value: 0.40
+    kill_criterion: "Disable local-first route for a domain if verified Pass@3 < 0.25 after 2 distillation cycles."
+    linked_scenarios: ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10"]
+    budget_ceiling_usd: 35.0
+  - id: "G2"
+    title: "Elenchus Fail-Closed Guardrail & M0 Absence Sweep"
+    status: "active"
+    epistemic_tier_target: "A"
+    metric: "corpus_defect_catch_rate"
+    target_value: 1.0
+    kill_criterion: "Downgrade any blocking hook to warning immediately upon >= 1 false positive on a clean commit."
+    linked_scenarios: ["S2", "S3", "S4", "S5", "S6", "S7"]
+    budget_ceiling_usd: 0.0
+  - id: "G3"
+    title: "Quad-Store Second Brain & Compiled LLM Wiki"
+    status: "active"
+    epistemic_tier_target: "B"
+    metric: "wiki_lint_zero_errors_and_recall_ge_50pct"
+    target_value: 0.50
+    kill_criterion: "Close vector retrieval tier if Top-5 recall on actually-used Lean lemmas falls below 50%."
+    linked_scenarios: ["S1", "S2", "S3", "S10"]
+    budget_ceiling_usd: 15.0
+  - id: "G4"
+    title: "Multi-Harness Swarm (Hermes + CAS + cs + agora-code)"
+    status: "active"
+    epistemic_tier_target: "B"
+    metric: "verified_pr_dispatch_success_rate"
+    target_value: 0.90
+    kill_criterion: "Halt unattended PR dispatch on any secret-scan hit or protected-path mutation attempt."
+    linked_scenarios: ["S2", "S5", "S6", "S10"]
+    budget_ceiling_usd: 50.0
+  - id: "G5"
+    title: "Nightly P0 Null-Space Distillation & Monotone Ratchet"
+    status: "active"
+    epistemic_tier_target: "B"
+    metric: "nightly_ratchet_pass_and_control_separation"
+    target_value: 1.0
+    kill_criterion: "Reject any adapter failing any of the 5 ratchet gates; skip T4 training if CellGemma lease is active."
+    linked_scenarios: ["S1", "S2", "S5", "S6", "S8"]
+    budget_ceiling_usd: 50.0

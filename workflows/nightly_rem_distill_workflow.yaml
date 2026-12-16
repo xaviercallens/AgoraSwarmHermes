@@ -1,0 +1,72 @@
+name: "nightly_rem_distill_workflow"
+version: "1.0"
+goal_ids: ["G0", "G1", "G3", "G5"]
+schedule_cron_utc: "0 1 * * *"
+window_utc: "01:00-06:00"
+description: "Unified nightly self-improvement loop: STM harvest & zero-trust scrubbing -> Karpathy/Spisak Compiled Wiki REM Dream + /second-brain-lint -> Lesson-I4 oracle-filtered dataset split + shuffled-label control -> GPU-leased P0 null-space QLoRA via OpenTrainer -> 5-gate Monotone Ratchet -> Morning Digest."
+gpu_safety:
+  lease_file: "/mnt/disks/disk-socrateai-local-1/gpu_lease/t4.lock"
+  min_free_vram_mib: 4300
+  respect_cellgemma_lock: true
+  fallback_gpu_target: "rtx2070_outbound_https_relay"
+  ephemeral_t4_spot_launcher: "xdev/AutoevolveAI/scripts/jepa_x_t4_launcher.py"
+stages:
+  - id: "stage1_harvest_scrub"
+    window: "01:00-01:30"
+    device: "cpu"
+    vram_mib: 0
+    inputs:
+      - "central_redis:10.227.136.59:6379 (stm:distill:queue)"
+      - "local_redis:127.0.0.1:6379"
+      - "cas_db_and_recordings"
+      - "merged_and_rejected_github_prs"
+      - "agora-wiki/raw/"
+    outputs:
+      - "nightly/snapshots/YYYY-MM-DD_scrubbed.jsonl"
+  - id: "stage2_wiki_rem_and_lint"
+    window: "01:30-02:20"
+    device: "cpu"
+    vram_mib: 0
+    actions:
+      - "second_brain_ingest"
+      - "second_brain_lint"
+      - "sync_wiki_to_qmd_chromadb_neo4j"
+      - "propose_skill_md_updates"
+  - id: "stage3_lesson_i4_corpus_curation"
+    window: "02:20-03:00"
+    device: "cpu"
+    vram_mib: 0
+    lesson_i4_separation: true
+    datasets:
+      - "sft_verified_code_and_proofs (oracle_passed_only)"
+      - "wiki_compiled_scientific_curriculum (lint_clean_tier_A_B)"
+      - "dpo_review_and_2turn_repair (isolated_from_generative_lora)"
+      - "shuffled_label_negative_control (mandatory_falsifiability)"
+  - id: "stage4_p0_qlora_training"
+    window: "03:00-04:45"
+    device: "gpu_leased"
+    checkpoint_every_steps: 10
+    p0_orthogonality_bound: 1.0e-5
+    targets_rotation:
+      - "jepa-quantumlm"
+      - "jepa-leanlm-v3"
+      - "jepa-physlm"
+      - "jepa-rustlm"
+      - "gwaya-gwen-coder"
+  - id: "stage5_5gate_monotone_ratchet"
+    window: "04:45-05:30"
+    device: "gpu_and_cpu_oracles"
+    gates:
+      - "heldout_oracle_pass_gt_incumbent"
+      - "beats_shuffled_label_control_p_lt_0.05"
+      - "wiki_prose_delta_abs_le_0.002_and_p0_lt_1e-5"
+      - "rankme_and_run6f_trap_auroc_non_collapse"
+      - "gwaya_zero_stub_100pct_clean"
+  - id: "stage6_promote_and_morning_digest"
+    window: "05:30-06:00"
+    device: "cpu"
+    actions:
+      - "register_checkpoint_in_neo4j_and_wiki"
+      - "publish_promoted_gguf_to_ollama_and_openrouter"
+      - "release_gpu_lease_and_restore_daytime_shield"
+      - "emit_amcp_bee_report_and_hermes_morning_digest"

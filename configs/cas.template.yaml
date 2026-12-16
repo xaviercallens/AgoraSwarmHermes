@@ -1,0 +1,19 @@
+# Standard Agora-Elenchus CAS Factory Template (.cas/config.yaml)
+factory:
+  default_workers: 3
+  worktree_root: "/mnt/disks/disk-socrateai-local-1/agora_control/worktrees/cas"
+  record_sessions: true
+  desktop_notify: true
+supervisor:
+  role: "decompose_epics_and_cross_review"
+  enforce_goal_register: "GOALS.md"
+  enforce_elenchus_ratchet: "agora-ctl ratchet --all"
+workers:
+  default_harness: "claude"
+  local_first_wrapper: "agora-ctl route"
+  max_repair_turns: 3
+context:
+  sqlite_wal: true
+  tantivy_bm25: true
+  auto_sync_rules_to_claude: true
+  bridge_to_central_redis: "redis://127.0.0.1:16379/0"
