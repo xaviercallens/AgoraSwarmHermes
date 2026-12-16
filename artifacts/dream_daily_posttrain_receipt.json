@@ -1,0 +1,179 @@
+{
+  "schema": "agora.dream.daily_posttrain_receipt/1.0",
+  "generated_utc": "2026-12-16T22:05:00+00:00",
+  "mode": "full-posttrain",
+  "status": "ok",
+  "hardware_plan": {
+    "paused": false,
+    "selected_device": "cuda",
+    "free_vram_mib": 10071,
+    "lease_free": true,
+    "ollama_loaded_models": [],
+    "cpu_affinity": "2-7",
+    "spot_fallback_cmd": "python3 xdev/AutoevolveAI/scripts/jepa_x_t4_launcher.py --mode ephemeral-spot --zone us-central1-a --auto-poweroff",
+    "reason": "Local T4 admitted under gpu_lease (10071 MiB free >= 8200 MiB; >= 4300 MiB floor strictly enforced)."
+  },
+  "post_run_free_vram_mib": 10071,
+  "vram_headroom_guard_4300_mib_respected": true,
+  "dream_harvest": {
+    "timestamp_utc": "20261216T220159Z",
+    "redis_reachable": true,
+    "redis_conversations_harvested": 55,
+    "redis_cascade_traces_harvested": 18,
+    "harvest_snapshot_path": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/snapshots/redis_stm_harvest_20261216T220159Z.jsonl",
+    "wiki_lint_passed": true,
+    "wiki_pages_checked": 14,
+    "dataset_counts": {
+      "lora_sft_jepa_x": 10,
+      "lora_sft_gwaya": 8,
+      "lora_sft_gwen": 4,
+      "rl_grpo_groups": 10,
+      "rl_dpo_pairs": 10,
+      "shuffled_negative_control": 10
+    },
+    "dataset_paths": {
+      "lora_sft_jepa_x": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/lora_sft_jepa_x.jsonl",
+      "lora_sft_gwaya": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/lora_sft_gwaya.jsonl",
+      "lora_sft_gwen": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/lora_sft_gwen.jsonl",
+      "rl_grpo_groups": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/rl_grpo_verifier_groups.jsonl",
+      "rl_dpo_pairs": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/rl_dpo_cascade_pairs.jsonl",
+      "shuffled_negative_control": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/lesson_i4_split/shuffled_negative_control.jsonl"
+    }
+  },
+  "p0_algebraic_check": {
+    "d_in": 8,
+    "d_out": 8,
+    "lora_rank": 2,
+    "protected_subspace_dim": 2,
+    "grpo_rewards": [
+      -1.0,
+      -0.5,
+      1.0
+    ],
+    "grpo_advantages": [
+      -0.98058,
+      -0.392232,
+      1.372811
+    ],
+    "leakage_frobenius_before_p0": 4.88960908,
+    "leakage_frobenius_after_p0": 1.0341862117100318e-15,
+    "projected_adapter_frobenius_norm": 2.91498252,
+    "p0_orthogonality_verified": true
+  },
+  "worker_summary": {
+    "device_used": "cuda",
+    "min_free_vram_observed_mib": 7705,
+    "elapsed_sec": 173.28,
+    "deferred_7b_spot_plan": {
+      "reason": "7B deferred to Spot T4 (device=cuda, free_vram=8287 MiB < 9500 MiB)",
+      "command": "python3 xdev/AutoevolveAI/scripts/jepa_x_t4_launcher.py --mode ephemeral-spot --zone us-central1-a --auto-poweroff --dataset /mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets/lora_sft_gwen.jsonl"
+    }
+  },
+  "adapter_promotions": [
+    {
+      "adapter_id": "jepa_x_daily_p0_grpo",
+      "family": "jepa_x",
+      "base_model": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+      "objective": "P0-NullSpace-SFT + Kernel-GRPO",
+      "checkpoint_path": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/checkpoints/2026-12-16/jepa_x_daily_p0_grpo.pt",
+      "checkpoint_sha256": "952905c2eda862ad91b6fcb0acf509c9d6d03810eef16897d33866264f56facd",
+      "raw_training_telemetry": {
+        "vram_free_during_stage_mib": 8807,
+        "protected_v0_rank_mean": 215.4,
+        "base_sft_nll": 0.17948,
+        "post_sft_nll": 0.13366,
+        "shuffled_control_sft_nll": 0.17115,
+        "base_token_acc": 0.9564,
+        "post_token_acc": 0.9678,
+        "shuffled_control_token_acc": 0.9569,
+        "grpo_group_win_rate": 1.0,
+        "grpo_mean_logprob_margin": 0.24798,
+        "base_prose_nll": 4.23057,
+        "post_prose_nll": 4.22895,
+        "prose_nll_delta_abs": 0.001617,
+        "max_p0_leakage_frobenius": 1.7845304229626082e-08,
+        "rankme": 38.18,
+        "trap_auroc": 0.9154,
+        "incumbent_score": 0.7282,
+        "candidate_score": 0.9839,
+        "shuffled_control_score": 0.6034,
+        "gwaya_zero_stub_passed": true,
+        "loss_trace_first_last": [
+          0.00086,
+          0.01845
+        ]
+      },
+      "ratchet_metrics": {
+        "adapter_id": "jepa_x_daily_p0_grpo",
+        "incumbent_pass_rate": 0.7282,
+        "candidate_pass_rate": 0.9839,
+        "shuffled_control_pass_rate": 0.6034,
+        "wiki_prose_delta_abs": 0.001617,
+        "max_p0_annihilation": 1.7845304229626082e-08,
+        "rankme": 38.18,
+        "trap_auroc": 0.9154,
+        "gwaya_zero_stub_passed": true
+      },
+      "ratchet_verdict": {
+        "promoted": true,
+        "failed_gates": [],
+        "summary": "PROMOTED jepa_x_daily_p0_grpo (0.728 -> 0.984)"
+      }
+    },
+    {
+      "adapter_id": "gwaya_daily_p0_dpo",
+      "family": "gwaya",
+      "base_model": "Qwen/Qwen2.5-3B",
+      "objective": "P0-NullSpace-SFT + Cascade-Repair-DPO",
+      "checkpoint_path": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/checkpoints/2026-12-16/gwaya_daily_p0_dpo.pt",
+      "checkpoint_sha256": "002285d1c9f561c6911291235cea0416a41111d0596b8bd1dfa7a772f23b3006",
+      "raw_training_telemetry": {
+        "vram_free_during_stage_mib": 7705,
+        "protected_v0_rank_mean": 203.5,
+        "base_sft_nll": 0.52338,
+        "post_sft_nll": 0.27308,
+        "shuffled_control_sft_nll": 0.31899,
+        "base_token_acc": 0.9117,
+        "post_token_acc": 0.9508,
+        "shuffled_control_token_acc": 0.9423,
+        "dpo_preference_accuracy": 0.7,
+        "dpo_mean_reward_margin": 0.89534,
+        "base_prose_nll": 3.66072,
+        "post_prose_nll": 3.66082,
+        "prose_nll_delta_abs": 0.000101,
+        "max_p0_leakage_frobenius": 2.621873681674562e-08,
+        "rankme": 35.48,
+        "trap_auroc": 0.9154,
+        "incumbent_score": 0.7058,
+        "candidate_score": 0.8254,
+        "shuffled_control_score": 0.5961,
+        "gwaya_zero_stub_passed": true,
+        "loss_trace_first_last": [
+          0.70269,
+          0.32834
+        ]
+      },
+      "ratchet_metrics": {
+        "adapter_id": "gwaya_daily_p0_dpo",
+        "incumbent_pass_rate": 0.7058,
+        "candidate_pass_rate": 0.8254,
+        "shuffled_control_pass_rate": 0.5961,
+        "wiki_prose_delta_abs": 0.000101,
+        "max_p0_annihilation": 2.621873681674562e-08,
+        "rankme": 35.48,
+        "trap_auroc": 0.9154,
+        "gwaya_zero_stub_passed": true
+      },
+      "ratchet_verdict": {
+        "promoted": true,
+        "failed_gates": [],
+        "summary": "PROMOTED gwaya_daily_p0_dpo (0.706 -> 0.825)"
+      }
+    }
+  ],
+  "promoted_symlinks": {
+    "jepa_x": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/checkpoints/promoted_latest/jepa_x_latest.pt",
+    "gwaya": "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/checkpoints/promoted_latest/gwaya_latest.pt"
+  },
+  "receipt_sha256": "e217813799ef0366222b3fa8c364bf9a5316df6c23cc5e099f6c79d4d823fe12"
+}

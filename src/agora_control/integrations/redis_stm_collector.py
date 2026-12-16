@@ -131,5 +131,32 @@ class RedisCliClient:
     def xlen(self, stream_key: str) -> int:
         return int(self._run("XLEN", stream_key))
 
+    def xrange_payloads(self, stream_key: str, *, count: int = 500) -> list[dict[str, Any]]:
+        """Read up to `count` structured JSON turn payloads from `stream_key` losslessly via Lua cjson."""
+        lua = "return cjson.encode(redis.call('XRANGE', KEYS[1], '-', '+', 'COUNT', ARGV[1]))"
+        raw = self._run("--raw", "EVAL", lua, "1", stream_key, str(max(1, int(count))))
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in parsed:
+            if not (isinstance(item, list) and len(item) >= 2 and isinstance(item[1], list)):
+                continue
+            entry_id = str(item[0])
+            fields = item[1]
+            field_map = {str(fields[i]): str(fields[i + 1]) for i in range(0, len(fields) - 1, 2)}
+            payload_raw = field_map.get("payload", "")
+            if not payload_raw:
+                continue
+            try:
+                obj = json.loads(payload_raw)
+                if isinstance(obj, dict):
+                    out.append({"entry_id": entry_id, **obj})
+            except json.JSONDecodeError:
+                continue
+        return out
+
     def delete_key(self, key: str) -> int:
         return int(self._run("DEL", key))
