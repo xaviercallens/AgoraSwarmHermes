@@ -11,6 +11,7 @@ from typing import Any
 from agora_control.config import AgoraPaths
 from agora_control.elenchus_gate import run_gate_on_files
 from agora_control.goals import load_goal_register
+from agora_control.integrations.lean4_certificate import verification_to_dict, verify_lean4_certificate
 from agora_control.integrations.lean4_oracle import verify_lean_file
 from agora_control.ratchet import run_ratchet
 from agora_control.routing import route_task
@@ -91,6 +92,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "required": ["file"],
         },
     },
+    {
+        "name": "brain_lean_cert_verify",
+        "description": "Independently verify AGORA_SPEC_CERTIFICATE.json against on-disk .lean sources, .olean binaries, and axioms.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 
@@ -138,6 +144,9 @@ def dispatch_tool(name: str, arguments: dict[str, Any], *, paths: AgoraPaths | N
     if name == "brain_lean_verify":
         res = verify_lean_file(Path(str(arguments["file"])), constructive_only=bool(arguments.get("constructive_only", False)))
         return asdict(res)
+    if name == "brain_lean_cert_verify":
+        lean_dir = resolved.repo_root / "lean4"
+        return verification_to_dict(verify_lean4_certificate(lean_dir / "AGORA_SPEC_CERTIFICATE.json", lean_dir))
     raise ValueError(f"Unknown MCP tool '{name}'")
 
 

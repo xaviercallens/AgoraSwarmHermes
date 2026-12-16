@@ -14,6 +14,11 @@ from agora_control.elenchus_gate import run_gate_on_files
 from agora_control.goals import load_goal_register
 from agora_control.integrations.amcp_kafka_bridge import check_kafka_broker_ready
 from agora_control.integrations.jepa_leanlm_client import JepaLeanLMClient
+from agora_control.integrations.lean4_certificate import (
+    generate_lean4_certificate,
+    verification_to_dict,
+    verify_lean4_certificate,
+)
 from agora_control.integrations.lean4_oracle import verify_lean_file
 from agora_control.integrations.redis_stm_collector import RedisCliClient
 from agora_control.loops.nightly_distillation_loop import run_nightly_cycle
@@ -69,6 +74,13 @@ def main(argv: list[str] | None = None) -> int:
     p_lean = sub.add_parser("lean-verify", help="Verify a Lean 4 file via real lean kernel + #print axioms + Elenchus")
     p_lean.add_argument("file", type=Path)
     p_lean.add_argument("--constructive", action="store_true", help="Forbid Classical.choice (CryptoShield mode)")
+
+    p_cert = sub.add_parser("lean-certify", help="Build Lake spec, audit all axioms, and emit cryptographic SHA-256 certificate")
+    p_cert.add_argument("--out", type=Path, default=None, help="Output certificate JSON path")
+    p_cert.add_argument("--skip-build", action="store_true", help="Skip `lake build` and certify existing .olean artifacts")
+
+    p_cver = sub.add_parser("lean-cert-verify", help="Independently verify a Lean 4 certificate against on-disk sources & .olean binaries")
+    p_cver.add_argument("--cert", type=Path, default=None, help="Certificate JSON path")
 
     sub.add_parser("live-check", help="Run zero-VRAM live integration checks against local JEPA, Redis, Kafka, Ollama")
 
@@ -155,6 +167,20 @@ def main(argv: list[str] | None = None) -> int:
         res = verify_lean_file(args.file, constructive_only=bool(args.constructive))
         _print_json(asdict(res))
         return res.exit_code
+
+    if args.cmd == "lean-certify":
+        lean_dir = paths.repo_root / "lean4"
+        out_path = args.out or (lean_dir / "AGORA_SPEC_CERTIFICATE.json")
+        cert = generate_lean4_certificate(lean_dir, output_path=out_path, run_lake_build=not bool(args.skip_build))
+        _print_json(cert)
+        return 0 if cert["epistemic_tier"] == "A" else 1
+
+    if args.cmd == "lean-cert-verify":
+        lean_dir = paths.repo_root / "lean4"
+        cert_path = args.cert or (lean_dir / "AGORA_SPEC_CERTIFICATE.json")
+        vres = verify_lean4_certificate(cert_path, lean_dir)
+        _print_json(verification_to_dict(vres))
+        return 0 if vres.valid else 1
 
     if args.cmd == "live-check":
         client = JepaLeanLMClient()

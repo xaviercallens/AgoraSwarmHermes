@@ -1,0 +1,60 @@
+/-
+  AgoraSpec — Root Umbrella Specification & Complete Kernel Axiom Audit
+  =====================================================================
+  Imports all 5 formal specification modules of the Agora-Hermes Control Center
+  and prints the exact Lean 4 kernel axiom footprint of every single theorem.
+  Zero `sorry`, zero custom axioms.
+-/
+
+import AgoraSpec.EpistemicElenchus
+import AgoraSpec.Routing4060
+import AgoraSpec.SecondBrainWiki
+import AgoraSpec.GovernanceAmcp
+import AgoraSpec.HardwareFinOpsNightly
+
+-- Module 1: EpistemicElenchus (8 theorems)
+#print axioms AgoraSpec.EpistemicElenchus.tier_chain_strict
+#print axioms AgoraSpec.EpistemicElenchus.tier_le_trans
+#print axioms AgoraSpec.EpistemicElenchus.llm_output_capped_at_X
+#print axioms AgoraSpec.EpistemicElenchus.tierA_requires_kernel_and_axioms_clean
+#print axioms AgoraSpec.EpistemicElenchus.constructive_crypto_forbids_classical_choice
+#print axioms AgoraSpec.EpistemicElenchus.tierB_requires_negative_control_failure
+#print axioms AgoraSpec.EpistemicElenchus.absence_check_e5_refuses_zero_subjects
+#print axioms AgoraSpec.EpistemicElenchus.absence_check_e5_refuses_missing_tool
+#print axioms AgoraSpec.EpistemicElenchus.gate_pass_guarantees_evidence
+#print axioms AgoraSpec.EpistemicElenchus.ledger_transitive_tier_cap
+
+-- Module 2: Routing4060 (7 theorems)
+#print axioms AgoraSpec.Routing4060.local_ratio_40pct_bound
+#print axioms AgoraSpec.Routing4060.local_40pct_iff_3_to_2
+#print axioms AgoraSpec.Routing4060.ten_scenarios_baseline_meets_40pct
+#print axioms AgoraSpec.Routing4060.producer_neq_verifier_strict
+#print axioms AgoraSpec.Routing4060.lesson_i4_strict_adapter_disjointness
+#print axioms AgoraSpec.Routing4060.tsv_m_required_above_six_specialists
+#print axioms AgoraSpec.Routing4060.repair_loop_bounded_termination
+
+-- Module 3: SecondBrainWiki (5 theorems)
+#print axioms AgoraSpec.SecondBrainWiki.raw_source_immutability
+#print axioms AgoraSpec.SecondBrainWiki.raw_source_immutability_batch
+#print axioms AgoraSpec.SecondBrainWiki.tierAB_wiki_page_requires_receipt
+#print axioms AgoraSpec.SecondBrainWiki.wiki_lint_implies_zero_defects
+#print axioms AgoraSpec.SecondBrainWiki.scrubber_blocks_remaining_secrets
+
+-- Module 4: GovernanceAmcp (8 theorems)
+#print axioms AgoraSpec.GovernanceAmcp.human_only_decision_sovereignty
+#print axioms AgoraSpec.GovernanceAmcp.amcp_accepts_implies_full_security
+#print axioms AgoraSpec.GovernanceAmcp.amcp_rejects_forged_signature
+#print axioms AgoraSpec.GovernanceAmcp.rule_r82_protected_paths_immutable
+#print axioms AgoraSpec.GovernanceAmcp.manifest_append_only_monotone
+#print axioms AgoraSpec.GovernanceAmcp.pr_tierA_always_requires_human_merge
+#print axioms AgoraSpec.GovernanceAmcp.pr_github_workflow_requires_human_merge
+#print axioms AgoraSpec.GovernanceAmcp.goal_requires_kill_criterion
+
+-- Module 5: HardwareFinOpsNightly (7 theorems)
+#print axioms AgoraSpec.HardwareFinOpsNightly.t4_vram_headroom_preserved
+#print axioms AgoraSpec.HardwareFinOpsNightly.cellgemma_lock_prevents_t4_preemption
+#print axioms AgoraSpec.HardwareFinOpsNightly.t4_local_training_requires_unlock_and_headroom
+#print axioms AgoraSpec.HardwareFinOpsNightly.nightly_ratchet_5gate_sound
+#print axioms AgoraSpec.HardwareFinOpsNightly.reachy_cbf_non_clamping_safety
+#print axioms AgoraSpec.HardwareFinOpsNightly.gcp_finops_compliance_sound
+#print axioms AgoraSpec.HardwareFinOpsNightly.audited_fleet_finops_verified

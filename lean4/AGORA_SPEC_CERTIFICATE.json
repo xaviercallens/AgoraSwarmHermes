@@ -1,0 +1,149 @@
+{
+  "schema": "agora.lean4.certificate/1.0",
+  "generated_utc": "2026-12-16T19:50:51+00:00",
+  "lean_version": "Lean (version 4.34.0-rc2, x86_64-unknown-linux-gnu, commit 6a10ac8c22beadecabdbb0919c2b50214762f91d, Release)",
+  "root_module": "AgoraSpec.lean",
+  "epistemic_tier": "A",
+  "theorem_count": 37,
+  "all_zero_sorry": true,
+  "all_standard_axioms_only": true,
+  "elenchus_gate_passed": true,
+  "allowed_axioms": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+  ],
+  "theorems": {
+    "AgoraSpec.EpistemicElenchus.absence_check_e5_refuses_missing_tool": [
+      "propext"
+    ],
+    "AgoraSpec.EpistemicElenchus.absence_check_e5_refuses_zero_subjects": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.EpistemicElenchus.constructive_crypto_forbids_classical_choice": [
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.EpistemicElenchus.gate_pass_guarantees_evidence": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.EpistemicElenchus.ledger_transitive_tier_cap": [
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.EpistemicElenchus.llm_output_capped_at_X": [],
+    "AgoraSpec.EpistemicElenchus.tierA_requires_kernel_and_axioms_clean": [
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.EpistemicElenchus.tierB_requires_negative_control_failure": [
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.EpistemicElenchus.tier_chain_strict": [
+      "propext"
+    ],
+    "AgoraSpec.EpistemicElenchus.tier_le_trans": [
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.GovernanceAmcp.amcp_accepts_implies_full_security": [
+      "propext"
+    ],
+    "AgoraSpec.GovernanceAmcp.amcp_rejects_forged_signature": [
+      "propext"
+    ],
+    "AgoraSpec.GovernanceAmcp.goal_requires_kill_criterion": [
+      "propext"
+    ],
+    "AgoraSpec.GovernanceAmcp.human_only_decision_sovereignty": [
+      "propext"
+    ],
+    "AgoraSpec.GovernanceAmcp.manifest_append_only_monotone": [],
+    "AgoraSpec.GovernanceAmcp.pr_github_workflow_requires_human_merge": [
+      "propext"
+    ],
+    "AgoraSpec.GovernanceAmcp.pr_tierA_always_requires_human_merge": [
+      "propext"
+    ],
+    "AgoraSpec.GovernanceAmcp.rule_r82_protected_paths_immutable": [
+      "propext"
+    ],
+    "AgoraSpec.HardwareFinOpsNightly.audited_fleet_finops_verified": [],
+    "AgoraSpec.HardwareFinOpsNightly.cellgemma_lock_prevents_t4_preemption": [],
+    "AgoraSpec.HardwareFinOpsNightly.gcp_finops_compliance_sound": [
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.HardwareFinOpsNightly.nightly_ratchet_5gate_sound": [
+      "propext"
+    ],
+    "AgoraSpec.HardwareFinOpsNightly.reachy_cbf_non_clamping_safety": [
+      "propext"
+    ],
+    "AgoraSpec.HardwareFinOpsNightly.t4_local_training_requires_unlock_and_headroom": [
+      "propext"
+    ],
+    "AgoraSpec.HardwareFinOpsNightly.t4_vram_headroom_preserved": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.Routing4060.lesson_i4_strict_adapter_disjointness": [],
+    "AgoraSpec.Routing4060.local_40pct_iff_3_to_2": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.Routing4060.local_ratio_40pct_bound": [
+      "propext"
+    ],
+    "AgoraSpec.Routing4060.producer_neq_verifier_strict": [],
+    "AgoraSpec.Routing4060.repair_loop_bounded_termination": [
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.Routing4060.ten_scenarios_baseline_meets_40pct": [],
+    "AgoraSpec.Routing4060.tsv_m_required_above_six_specialists": [
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.SecondBrainWiki.raw_source_immutability": [],
+    "AgoraSpec.SecondBrainWiki.raw_source_immutability_batch": [],
+    "AgoraSpec.SecondBrainWiki.scrubber_blocks_remaining_secrets": [
+      "Quot.sound",
+      "propext"
+    ],
+    "AgoraSpec.SecondBrainWiki.tierAB_wiki_page_requires_receipt": [
+      "propext"
+    ],
+    "AgoraSpec.SecondBrainWiki.wiki_lint_implies_zero_defects": [
+      "Quot.sound",
+      "propext"
+    ]
+  },
+  "source_sha256": {
+    "AgoraControlSpec.lean": "a3a03331fed31fa85174d7fd52addc1ef1dd4f9ebda3c9755dd91ab48898f5a9",
+    "AgoraSpec.lean": "4dd926d6be31653cea9005508fa3bbe9eda8d584321ad795f2a3e692ed41ddcd",
+    "AgoraSpec/EpistemicElenchus.lean": "37be6638373eaa29ce6c03c35963f3fac6ad5bfe691bd39109b57d2c694bc0de",
+    "AgoraSpec/GovernanceAmcp.lean": "af3daa9c18a73b450b5304d2bf406c3d4f6afca1b03104a2c360647318249d28",
+    "AgoraSpec/HardwareFinOpsNightly.lean": "29dd45597e87836f0d2c85d588450e8a25fd724fe901023a38d8dd970e1ef4f7",
+    "AgoraSpec/Routing4060.lean": "c2cb82b9a5614a60712334135c95df6cc66ff972af585cbea85461103fd7c200",
+    "AgoraSpec/SecondBrainWiki.lean": "a1eb863561c1cf652aa92cbce5be82b0992a424289659facd8a52b212c3b911c",
+    "lakefile.lean": "25182e3ca3de309925905d46d62b512859b0c76f0e98d800bdea8ccd913aef2b",
+    "lean-toolchain": "8190e75a201741065fe508b28955dd64dd72d090babe5f70ce6848879d68ae88"
+  },
+  "olean_sha256": {
+    ".lake/build/lib/lean/AgoraSpec.olean": "d4fc8d4e2221959ab06265d321ca0cb0d68115f7b1ad3e24b5a045a289413b3e",
+    ".lake/build/lib/lean/AgoraSpec/EpistemicElenchus.olean": "2973a11cd581b10d70e2060b586673082b05e5f33be97a06bf72c26422c71053",
+    ".lake/build/lib/lean/AgoraSpec/GovernanceAmcp.olean": "24c727b604d72e63dbf825880fec0e75ed983434e2b5ea9b9a0fe6dcfc6006a3",
+    ".lake/build/lib/lean/AgoraSpec/HardwareFinOpsNightly.olean": "f0665bc5d76f7dcc73656aaabe45d41150f8f5984d1b7504a90aa2bd2ffcd735",
+    ".lake/build/lib/lean/AgoraSpec/Routing4060.olean": "b3d678267e573e843f498ac02c6069081981a092f80b9ff7c6b68a2a39751b64",
+    ".lake/build/lib/lean/AgoraSpec/SecondBrainWiki.olean": "2776e79f5472bf741c3f7385a15787c5b3ee608088e3782181cb026a24709091"
+  },
+  "certificate_sha256": "0e6a465993b67d567ce4205b8a9c436d329c25a7015a164643176b547dbb229e"
+}
