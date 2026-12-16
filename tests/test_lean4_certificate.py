@@ -39,7 +39,7 @@ def test_live_certificate_generation_verification_and_all_tamper_controls(tmp_pa
     # 1. Generate live certificate (uses Lake build + #print axioms + Elenchus gate + .olean hashes)
     cert = generate_lean4_certificate(lean4_dir, output_path=cert_path, run_lake_build=True)
     assert cert["epistemic_tier"] == "A"
-    assert cert["theorem_count"] == 37
+    assert cert["theorem_count"] == 40
     assert cert["all_zero_sorry"] is True
     assert cert["all_standard_axioms_only"] is True
     assert cert["elenchus_gate_passed"] is True
@@ -49,13 +49,13 @@ def test_live_certificate_generation_verification_and_all_tamper_controls(tmp_pa
     vres = verify_lean4_certificate(cert_path, lean4_dir)
     assert vres.valid is True
     assert vres.errors == ()
-    assert vres.theorems_verified == 37
+    assert vres.theorems_verified == 40
     assert vres.olean_files_verified >= 6
 
     # 3. Verify via CLI and MCP tool
     assert cli_main(["--control-root", str(repo_root.parent), "lean-cert-verify", "--cert", str(cert_path)]) == 0
     mcp_res = dispatch_tool("brain_lean_cert_verify", {})
-    assert mcp_res["valid"] is True and mcp_res["theorems_verified"] == 37
+    assert mcp_res["valid"] is True and mcp_res["theorems_verified"] == 40
 
     # 4. NEGATIVE CONTROL A: Missing certificate -> fails closed
     assert verify_lean4_certificate(tmp_path / "missing.json", lean4_dir).valid is False

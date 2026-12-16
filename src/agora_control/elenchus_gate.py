@@ -70,9 +70,45 @@ def _line_of_offset(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
-def check_lean_source(source: str, *, filename: str = "<memory>") -> list[GateFinding]:
-    """Audit Lean 4 source for wind-eggs, sorry/admit, unsafe/native_decide/custom axiom, and secrets."""
+def _normalize_lean_header(text: str) -> str:
+    """Extract and canonicalize a Lean theorem/lemma signature up to `:=` (comments stripped, whitespace collapsed)."""
+    stripped = _strip_lean_comments(text)
+    m = re.search(r"\b(?:theorem|lemma)\s+.+?(?::=)", stripped, flags=re.DOTALL)
+    header = m.group(0) if m else stripped
+    header = header.removesuffix(":=").strip()
+    return re.sub(r"\s+", " ", header)
+
+
+def verify_lean_statement_lock(expected_signature: str, candidate_source: str, *, filename: str = "<memory>") -> list[GateFinding]:
+    """Block Type-I Statement Substitution Smuggling (e.g. prover proving a different theorem and claiming 'audit passed')."""
+    exp_norm = _normalize_lean_header(expected_signature)
+    cand_norm = _normalize_lean_header(candidate_source)
+    if not exp_norm or cand_norm != exp_norm:
+        return [
+            GateFinding(
+                code="ELENCHUS_STATEMENT_SUBSTITUTION",
+                severity="block",
+                file=filename,
+                line=1,
+                message=(
+                    f"Statement-lock violation: candidate header '{cand_norm[:120]}' "
+                    f"does not match requested signature '{exp_norm[:120]}'."
+                ),
+            )
+        ]
+    return []
+
+
+def check_lean_source(
+    source: str,
+    *,
+    filename: str = "<memory>",
+    expected_signature: str | None = None,
+) -> list[GateFinding]:
+    """Audit Lean 4 source for statement substitution, wind-eggs, sorry/admit, unsafe/custom axiom, and secrets."""
     findings: list[GateFinding] = []
+    if expected_signature is not None:
+        findings.extend(verify_lean_statement_lock(expected_signature, source, filename=filename))
     cleaned = _strip_lean_comments(source)
 
     for m in _WIND_EGG_PROP_TRUE_RE.finditer(cleaned):

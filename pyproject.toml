@@ -3,14 +3,23 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "agora-hermes-control"
+name = "agora-swarm-hermes"
 version = "0.1.0"
-description = "Agora-Hermes Scientific Agent Control Center: 40/60 Local JEPA-X/GWEN/GWAYA Swarm, Elenchus Fail-Closed Guardrails, Quad-Store LLM Wiki Second Brain, and Nightly Distillation."
+description = "AgoraSwarmHermes: Neuro-Symbolic Multi-Agent Swarm Control Center (Hermes, Claude Code, agy, OpenCode, CAS, Claude Squad) with 40-Theorem Lean 4 Certified Elenchus Guardrails, Quad-Store LLM Wiki Second Brain, and Progressive Open-Weight Distillation."
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+authors = [
+    { name = "Xavier Callens" },
+]
 dependencies = [
     "pyyaml>=6.0.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/xaviercallens/AgoraSwarmHermes"
+Repository = "https://github.com/xaviercallens/AgoraSwarmHermes"
+Issues = "https://github.com/xaviercallens/AgoraSwarmHermes/issues"
 
 [project.optional-dependencies]
 dev = [

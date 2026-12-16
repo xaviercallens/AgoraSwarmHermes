@@ -1,0 +1,256 @@
+"""SocrateHermes 10% -> 40% Progressive Open-Weight Ramp Loop, T4 Wait/Spot Fallback & Live Ollama Evaluator."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import shutil
+import subprocess
+import time
+from typing import Any, Literal
+import urllib.request
+
+from agora_control.integrations.jepa_leanlm_client import validate_endpoint_url
+
+
+RampStage = Literal["stage1_10pct", "stage2_25pct", "stage3_40pct"]
+STAGE_TARGET_PCT: dict[RampStage, int] = {
+    "stage1_10pct": 10,
+    "stage2_25pct": 25,
+    "stage3_40pct": 40,
+}
+
+
+@dataclass(frozen=True)
+class GpuAvailabilityStatus:
+    """Result of waiting for local Tesla T4 headroom or selecting Spot inference VM fallback."""
+
+    backend: Literal["local_t4", "spot_vm_fallback"]
+    free_vram_mib: int
+    lease_free: bool
+    waited_seconds: float
+    spot_fallback_cmd: str
+    note: str
+
+
+@dataclass(frozen=True)
+class ModelEvalRecord:
+    """Empirical evaluation record comparing an open-weight model on T4 against Frontier (Carbon)."""
+
+    scenario_id: str
+    repo_name: str
+    model_tag: str
+    model_family: Literal["gwen", "gwaya", "jepa_x", "jepa_x2", "frontier_carbon"]
+    latency_sec: float
+    output_chars: int
+    elenchus_gate_passed: bool
+    domain_oracle_passed: bool
+    post_call_free_vram_mib: int
+    notes: str
+
+
+class SocrateHermesRampScheduler:
+    """Deterministic 10% -> 25% -> 40% open-weight generation scheduler with automatic Elenchus promotion/freeze."""
+
+    def __init__(self, *, stage: RampStage = "stage1_10pct") -> None:
+        self.stage: RampStage = stage
+        self.local_generated: int = 0
+        self.frontier_generated: int = 0
+
+    @property
+    def target_pct(self) -> int:
+        return STAGE_TARGET_PCT[self.stage]
+
+    @property
+    def total(self) -> int:
+        return self.local_generated + self.frontier_generated
+
+    @property
+    def current_local_pct(self) -> float:
+        if self.total == 0:
+            return 0.0
+        return (self.local_generated * 100.0) / self.total
+
+    def select_generator_tier(self, step_index: int) -> Literal["local_t4_openweight", "frontier_carbon"]:
+        """Deterministically allocate >= target_pct (start: 10% = 1 of every 10 tasks) to T4 open-weight models."""
+        pct = self.target_pct
+        if pct == 10:
+            return "local_t4_openweight" if (step_index >= 0 and step_index % 10 == 0) else "frontier_carbon"
+        if pct == 25:
+            return "local_t4_openweight" if (step_index >= 0 and step_index % 4 == 0) else "frontier_carbon"
+        slot = step_index % 100
+        if step_index >= 0 and slot < pct:
+            return "local_t4_openweight"
+        return "frontier_carbon"
+
+    def record_outcome(self, tier: Literal["local_t4_openweight", "frontier_carbon"]) -> None:
+        if tier == "local_t4_openweight":
+            self.local_generated += 1
+        else:
+            self.frontier_generated += 1
+
+    def evaluate_stage_transition(self, *, verified_pass_rate: float, sample_size: int) -> RampStage:
+        """Promote 10% -> 25% -> 40% ONLY if Elenchus oracle pass rate >= 0.70 on >= 5 tasks; freeze if < 0.50."""
+        if sample_size < 5:
+            return self.stage
+        if verified_pass_rate < 0.50:
+            self.stage = "stage1_10pct"
+            return self.stage
+        if verified_pass_rate >= 0.70:
+            if self.stage == "stage1_10pct":
+                self.stage = "stage2_25pct"
+            elif self.stage == "stage2_25pct":
+                self.stage = "stage3_40pct"
+        return self.stage
+
+
+def query_t4_free_vram_mib() -> int:
+    """Return current free VRAM in MiB on local GPU, or 0 if nvidia-smi is unavailable."""
+    if not shutil.which("nvidia-smi"):
+        return 0
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+        ).strip()
+        return int(float(out.splitlines()[0].strip()))
+    except Exception:
+        return 0
+
+
+def check_gpu_lease_free(lease_script: str = "/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py") -> bool:
+    """Inspect shared `gpu_lease.py status` JSON without blocking."""
+    try:
+        proc = subprocess.run(
+            ["python3", lease_script, "status"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            return bool(data.get("free", True))
+    except Exception:
+        return True
+    return True
+
+
+def wait_for_t4_or_spot_fallback(
+    *,
+    required_free_mib: int = 6200,
+    max_wait_s: float = 30.0,
+    poll_interval_s: float = 2.0,
+    vram_probe_fn: Any = None,
+    lease_probe_fn: Any = None,
+) -> GpuAvailabilityStatus:
+    """Wait until local T4 has sufficient VRAM headroom (>= 4,300 MiB guard + model budget) & free lease, else return Spot VM fallback."""
+    probe_vram = vram_probe_fn or query_t4_free_vram_mib
+    probe_lease = lease_probe_fn or check_gpu_lease_free
+    spot_cmd = (
+        "python3 xdev/AutoevolveAI/scripts/jepa_x_t4_launcher.py "
+        "--mode ephemeral-spot --zone us-central1-a --auto-poweroff"
+    )
+
+    start = time.monotonic()
+    while True:
+        free_mib = int(probe_vram())
+        lease_ok = bool(probe_lease())
+        elapsed = round(time.monotonic() - start, 2)
+        if lease_ok and free_mib >= required_free_mib:
+            return GpuAvailabilityStatus(
+                backend="local_t4",
+                free_vram_mib=free_mib,
+                lease_free=True,
+                waited_seconds=elapsed,
+                spot_fallback_cmd="",
+                note=f"Local T4 available ({free_mib} MiB free >= {required_free_mib} MiB required; >= 4,300 MiB guard respected).",
+            )
+        if elapsed >= max_wait_s:
+            return GpuAvailabilityStatus(
+                backend="spot_vm_fallback",
+                free_vram_mib=free_mib,
+                lease_free=lease_ok,
+                waited_seconds=elapsed,
+                spot_fallback_cmd=spot_cmd,
+                note=(
+                    f"Local T4 busy after {elapsed}s (free={free_mib} MiB, lease_free={lease_ok}); "
+                    "routing to low-cost Spot T4 inference VM (~$0.16/h with auto-poweroff)."
+                ),
+            )
+        time.sleep(min(poll_interval_s, max(0.05, max_wait_s - elapsed)))
+
+
+def ollama_generate_guarded(
+    *,
+    model: str,
+    prompt: str,
+    ollama_base_url: str = "http://127.0.0.1:11434",
+    raw: bool = False,
+    num_gpu: int = 24,
+    num_ctx: int = 2048,
+    num_predict: int = 220,
+    temperature: float = 0.05,
+    stop: list[str] | None = None,
+    timeout_s: float = 120.0,
+    unload_after: bool = True,
+) -> dict[str, Any]:
+    """Run guarded Ollama inference on T4 and immediately unload (`keep_alive: 0`) to preserve >= 4,300 MiB free VRAM."""
+    url = validate_endpoint_url(f"{ollama_base_url}/api/generate")
+    options: dict[str, Any] = {
+        "temperature": temperature,
+        "num_ctx": num_ctx,
+        "num_gpu": num_gpu,
+        "num_predict": num_predict,
+    }
+    if stop:
+        options["stop"] = stop
+
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "raw": raw,
+        "stream": False,
+        "keep_alive": "2m",
+        "options": options,
+    }
+    t0 = time.monotonic()
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+    finally:
+        if unload_after:
+            unload_ollama_model(model, ollama_base_url=ollama_base_url)
+
+    latency = round(time.monotonic() - t0, 2)
+    post_free = query_t4_free_vram_mib()
+    return {
+        "model": model,
+        "response": str(result.get("response", "")),
+        "latency_sec": latency,
+        "eval_count": int(result.get("eval_count", 0)),
+        "post_free_vram_mib": post_free,
+    }
+
+
+def unload_ollama_model(model: str, *, ollama_base_url: str = "http://127.0.0.1:11434") -> None:
+    """Release Ollama model VRAM immediately (`keep_alive: 0`)."""
+    url = validate_endpoint_url(f"{ollama_base_url}/api/generate")
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"model": model, "keep_alive": 0}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            resp.read()
+    except Exception:
+        return

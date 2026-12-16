@@ -105,4 +105,31 @@ theorem repair_loop_bounded_termination (maxLocalTurns localTurnsUsed : Nat)
   · simp
   · simp; omega
 
+/-- SocrateHermes Progressive Open-Weight Ramp Stages: Stage 1 (10%), Stage 2 (25%), Stage 3 (40%). -/
+def meetsRampPct (pct localCalls frontierCalls : Nat) : Bool :=
+  decide (localCalls + frontierCalls > 0 ∧ localCalls * 100 ≥ (localCalls + frontierCalls) * pct)
+
+def meetsStage1_10Pct (localCalls frontierCalls : Nat) : Bool :=
+  meetsRampPct 10 localCalls frontierCalls
+
+/-- Theorem 2.7: Stage-1 SocrateHermes start rule guarantees >= 10% open-weight generation (`9 * local >= frontier`). -/
+theorem stage1_10pct_start_sound (localCalls frontierCalls : Nat)
+    (h : meetsStage1_10Pct localCalls frontierCalls = true) :
+    localCalls + frontierCalls > 0 ∧
+    localCalls * 100 ≥ (localCalls + frontierCalls) * 10 ∧
+    9 * localCalls ≥ frontierCalls := by
+  unfold meetsStage1_10Pct meetsRampPct at h
+  simp only [decide_eq_true_eq] at h
+  refine ⟨h.1, h.2, ?_⟩
+  omega
+
+/-- Theorem 2.8: Monotone ramp implication — meeting Stage 3 (40%) implies Stage 2 (25%), which implies Stage 1 (10%). -/
+theorem progressive_ramp_10_25_40_monotone (localCalls frontierCalls : Nat)
+    (h40 : meetsRampPct 40 localCalls frontierCalls = true) :
+    meetsRampPct 25 localCalls frontierCalls = true ∧
+    meetsStage1_10Pct localCalls frontierCalls = true := by
+  unfold meetsStage1_10Pct meetsRampPct at *
+  simp only [decide_eq_true_eq] at *
+  refine ⟨⟨h40.1, ?_⟩, ⟨h40.1, ?_⟩⟩ <;> omega
+
 end AgoraSpec.Routing4060

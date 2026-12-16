@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use AgoraSwarmHermes in scientific or neuro-symbolic software engineering work, please cite it using this metadata."
+title: "AgoraSwarmHermes: Neuro-Symbolic Multi-Agent Swarm Control Center with Lean 4 Certified Elenchus Guardrails"
+type: software
+version: "0.1.0"
+date-released: "2026-12-16"
+license: "MIT"
+repository-code: "https://github.com/xaviercallens/AgoraSwarmHermes"
+url: "https://github.com/xaviercallens/AgoraSwarmHermes"
+authors:
+  - family-names: "Callens"
+    given-names: "Xavier"
+    affiliation: "Socrate AI Lab"
+keywords:
+  - "neuro-symbolic-ai"
+  - "lean4"
+  - "formal-verification"
+  - "multi-agent-systems"
+  - "elenchus"
+  - "jepa"
+  - "hermes-agent"
+  - "second-brain"

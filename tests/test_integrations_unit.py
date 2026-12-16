@@ -205,3 +205,56 @@ def test_real_git_worktree_lifecycle(tmp_path: Path) -> None:
     remove_worktree(repo_dir=repo, wt_path=info.path, delete_branch=info.branch)
     assert not info.path.exists()
     assert not any(w.branch == "agora/cas/AGORA-42" for w in list_worktrees(repo))
+
+
+def test_redis_cli_client_and_http_json_unit(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import shutil
+    import urllib.request
+    from agora_control.integrations.redis_stm_collector import NormalizedTurn, RedisCliClient
+
+    # 1. _http_json GET + POST unit coverage
+    class _Resp:
+        def read(self) -> bytes:
+            return b'{"ok": true}'
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *_a: object) -> bool:
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=10.0: _Resp())
+    assert jlc._http_json("http://127.0.0.1:8094/v2/health") == {"ok": True}
+    assert jlc._http_json("http://127.0.0.1:8094/v2/jepa/retrieve", payload={"query": "x"}) == {"ok": True}
+
+    # 2. RedisCliClient unit coverage (with and without redis-cli)
+    rc = RedisCliClient()
+    monkeypatch.setattr(shutil, "which", lambda _c: None)
+    assert rc.ping() is False
+
+    monkeypatch.setattr(shutil, "which", lambda _c: "/usr/bin/redis-cli")
+
+    def _fake_redis_run(cmd: list[str], **_kw: object) -> object:
+        class _P:
+            stdout = ""
+
+        op = cmd[5]
+        p = _P()
+        if op == "PING":
+            p.stdout = "PONG\n"
+        elif op == "INFO":
+            p.stdout = "# Keyspace\ndb0:keys=42,expires=1\n"
+        elif op == "XADD":
+            p.stdout = "1700000000-0\n"
+        elif op in ("XLEN", "DEL"):
+            p.stdout = "1\n"
+        return p
+
+    monkeypatch.setattr(subprocess, "run", _fake_redis_run)
+    assert rc.ping() is True
+    assert rc.keyspace_summary()["keyspace"]["db0"].startswith("keys=42")
+    turn = NormalizedTurn(harness="agy_cli", session_id="s1", role="user", content="hi", secret_hits=())
+    assert rc.xadd_turn("agora:test", turn) == "1700000000-0"
+    assert rc.xlen("agora:test") == 1
+    assert rc.delete_key("agora:test") == 1

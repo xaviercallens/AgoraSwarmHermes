@@ -27,6 +27,16 @@ def test_elenchus_wind_egg_and_comment_stripping() -> None:
     clean = "/- no sorry here -/\n-- also not a sorry\ntheorem z (n : Nat) : n = n := rfl\n"
     assert check_lean_source(clean) == []
 
+    # Leech M4 incident: prover emits a valid 0-sorry proof of a DIFFERENT theorem -> BLOCKED by statement-lock!
+    target_sig = "theorem leech_dirichlet_zero_bound (s : Nat) (h : s > 13) : s ≥ 14"
+    substituted = "theorem other_easy_lemma (a : Nat) : a + 0 = a := by exact Nat.add_zero a"
+    sub_codes = {f.code for f in check_lean_source(substituted, expected_signature=target_sig)}
+    assert "ELENCHUS_STATEMENT_SUBSTITUTION" in sub_codes
+
+    # Exact matching header (even with different whitespace/comments) -> ALLOWED
+    honest = "-- prover output\ntheorem  leech_dirichlet_zero_bound  (s : Nat) (h : s > 13) :\n    s ≥ 14 := by omega"
+    assert check_lean_source(honest, expected_signature=target_sig) == []
+
 
 def test_gwaya_python_and_rust_stubs_and_syntax() -> None:
     assert any(f.code == "GWAYA_AST_ZERO_STUB" for f in check_python_source("def f():\n    '''doc'''\n    ...\n"))

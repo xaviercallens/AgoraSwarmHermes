@@ -1,0 +1,44 @@
+name: "leech_m4_nocturnal_coordination_workflow"
+version: "1.0"
+goal_ids: ["G0", "G2", "G4"]
+repo: "xaviercallens/SocrateAI-Scientific-FrustratedOptimality"
+description: "Nocturnal Leech M4 schedule (Dirichlet series zeros beyond abscissa of convergence) with strict T4 prover reservation until 06:30, local lean4checker at 22:00, mandatory statement-lock anti-substitution check on hosted provers, and independent post-M4 verification."
+t4_reservation_window:
+  active_until_local: "06:30"
+  yield_background_distillation: true
+  hosted_provers_reserved:
+    - "hivemind/deepseek-lean"
+    - "hivemind/goedel-lean"
+    - "hivemind/jepa-leanlm-v3"
+phases:
+  - id: "phase1_exploration_scout"
+    output_artifact: "LEECH_M4_SCOUT.md"
+    scope:
+      literature:
+        - "Bohr (zeros of Dirichlet series beyond convergence abscissa)"
+        - "Davenport-Heilbronn"
+        - "Cassels"
+        - "Nakamura-Pankowski (explicit constants)"
+        - "Saias-Weingartner"
+        - "Bombieri-Ghosh"
+      lean_inventory:
+        - "Mathlib & TauCeti exact declaration names: simultaneous Dirichlet approximation, pigeonhole, bounds on |n^(-i*tau) - 1|"
+      prover_micro_probes:
+        count: "3-4 subgoals of M4"
+        mandatory_guard: "verify_lean_statement_lock + local lean compilation (NEVER trust remote 'audit passed' without exact signature match & local kernel rc=0)"
+  - id: "phase2_22h_kernel_reread"
+    schedule: "22:00"
+    action: "lean4checker full replay of all Leech & TauCeti modules + update tracking ledgers"
+  - id: "phase3_m4_production"
+    hard_stop: "06:30"
+    inputs: ["LEECH_M4_SCOUT.md"]
+    guards:
+      - "statement_lock_exact_signature_match"
+      - "local_lean_kernel_compile_mandatory"
+      - "zero_sorry_and_standard_axioms_only"
+  - id: "phase4_independent_verification"
+    rule: "verifier_session_and_model_family != producer"
+    checks:
+      - "fresh_rebuild_rc_0"
+      - "4_of_4_planted_mutants_fail"
+      - "closure_axiom_footprint_audit"

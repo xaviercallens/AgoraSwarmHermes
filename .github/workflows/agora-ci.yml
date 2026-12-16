@@ -1,0 +1,77 @@
+name: AgoraSwarmHermes CI
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-elenchus-lean4-and-pytest:
+    name: Lean 4 Tier-A Spec + Elenchus Ratchet + Pytest (>=95% cov)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Lean 4 toolchain (elan)
+        run: |
+          TOOLCHAIN="$(tr -d '[:space:]' < lean4/lean-toolchain)"
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Verify Lean 4 compilation & 40-theorem axiom footprint
+        run: |
+          cd lean4
+          lake build
+          lake env lean AgoraSpec.lean
+
+      - name: Verify Elenchus Goal Register & Defect Ratchet
+        run: |
+          agora-ctl goals
+          agora-ctl ratchet --all
+
+      - name: Run Fail-Closed Elenchus & Secret Gate on tracked source files
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from agora_control.elenchus_gate import run_gate_on_files
+
+          root = Path(".")
+          targets = [
+              p for p in sorted(root.rglob("*"))
+              if p.is_file()
+              and ".git" not in p.parts
+              and "corpus" not in p.parts
+              and ".lake" not in p.parts
+              and p.suffix in {".py", ".lean", ".md", ".yaml", ".yml", ".json", ".toml", ".cff"}
+          ]
+          res = run_gate_on_files(targets)
+          print(f"Scanned {res.subjects_scanned} files -> status={res.status}, findings={len(res.findings)}")
+          if res.exit_code != 0:
+              for f in res.findings:
+                  print(f"  [{f.code}] {f.subject}: {f.message}")
+              raise SystemExit(res.exit_code)
+          PY
+
+      - name: Run Pytest suite with >=95% coverage requirement
+        run: |
+          pytest -v --cov=agora_control --cov-fail-under=95
+          rm -f .coverage
