@@ -24,6 +24,11 @@ from agora_control.integrations.redis_stm_collector import RedisCliClient
 from agora_control.loops.dream_lora_rl_pipeline import verify_p0_nullspace_lora_and_grpo_step
 from agora_control.loops.nightly_distillation_loop import run_nightly_cycle
 from agora_control.loops.socrate_hermes_eval_loop import FOUR_STAGE_LADDER, OPENWEIGHT_CASCADE_ORDER
+from agora_control.loops.t4_gpu_execution import (
+    build_free_t4_execution_plan,
+    execute_free_t4_training,
+    probe_t4_device,
+)
 from agora_control.ratchet import run_ratchet
 from agora_control.routing import route_task
 from agora_control.second_brain.mcp_server import serve_stdio
@@ -86,6 +91,14 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("live-check", help="Run zero-VRAM live integration checks against local JEPA, Redis, Kafka, Ollama")
     sub.add_parser("dream-verify", help="Verify P0 Null-Space LoRA + GRPO math invariants and 10->20->30->40% cascade config")
+
+    p_t4 = sub.add_parser("t4-exec", help="Check, plan, or execute P0 Null-Space LoRA + GRPO/DPO jobs on a free GCP Tesla T4")
+    p_t4.add_argument("--mode", choices=("check", "plan", "execute"), default="check")
+    p_t4.add_argument("--job", choices=("all", "jepa_x", "gwaya", "gwen", "quantumlm"), default="all")
+    p_t4.add_argument("--dream-dir", type=Path, default=None, help="Override Dream datasets directory")
+    p_t4.add_argument("--quantum-repo", type=Path, default=None, help="Path to SocrateAI-Scientific-QuantumComputing checkout")
+    p_t4.add_argument("--steps", type=int, default=24, help="Optimization steps per adapter job")
+    p_t4.add_argument("--allow-cpu-fallback", action="store_true", help="Allow deterministic CPU fallback when CUDA is absent")
 
     sub.add_parser("mcp", help="Start unified agora-brain-mcp JSON-RPC 2.0 stdio server")
 
@@ -220,6 +233,31 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         return 0 if p0["p0_orthogonality_verified"] else 1
+
+    if args.cmd == "t4-exec":
+        if args.mode == "check":
+            snap = probe_t4_device()
+            _print_json(asdict(snap))
+            return 0 if snap.admission_ok else 2
+        if args.mode == "plan":
+            specs = build_free_t4_execution_plan(
+                paths=paths,
+                dream_dir=args.dream_dir,
+                quantum_repo=args.quantum_repo,
+                job_filter=args.job,
+            )
+            _print_json({"control_root": str(paths.control_root), "jobs": [asdict(s) for s in specs]})
+            return 0 if specs else 2
+        rep_t4 = execute_free_t4_training(
+            paths=paths,
+            dream_dir=args.dream_dir,
+            quantum_repo=args.quantum_repo,
+            job_filter=args.job,
+            steps=args.steps,
+            require_cuda=not bool(args.allow_cpu_fallback),
+        )
+        _print_json(asdict(rep_t4))
+        return rep_t4.exit_code
 
     if args.cmd == "mcp":
         serve_stdio(paths=paths)

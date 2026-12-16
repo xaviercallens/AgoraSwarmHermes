@@ -1,0 +1,46 @@
+name: "gcp_t4_gpu_execution_workflow"
+version: "1.0"
+goal_ids: ["G0", "G2", "G3", "G4", "G5"]
+
+hardware_contract:
+  target_gpu: "NVIDIA Tesla T4 (15,360 MiB, Compute Capability 7.5 Turing)"
+  min_free_headroom_mib: 4300
+  default_admission_free_mib: 6200
+  precision_policy: "NF4 4-bit + FP16 GradScaler (BF16 strictly disabled on SM 7.5)"
+  exclusive_lease: "/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py + atomic Disk-2 lockfile"
+  storage_offload_root: "/mnt/disks/disk-socrateai-local-1/agora_control"
+  finops_monthly_cap_usd: 150.0
+
+jobs:
+  - job_id: "dream-job-1-jepa-x-p0-grpo"
+    target_family: "jepa_x"
+    base_model: "Qwen/Qwen2.5-Coder-1.5B-Instruct"
+    quantization: "fp16_lora"
+    rl_objective: "kernel_grpo"
+    required_free_vram_mib: 5800
+  - job_id: "dream-job-2-gwaya-3b-repair-lora-dpo"
+    target_family: "gwaya"
+    base_model: "Qwen/Qwen2.5-Coder-3B-Instruct"
+    quantization: "nf4_fp16_qlora"
+    rl_objective: "cascade_dpo"
+    required_free_vram_mib: 6200
+  - job_id: "dream-job-3-gwen-7b-last-resort-lora"
+    target_family: "gwen"
+    base_model: "Qwen/Qwen2.5-Coder-7B-Instruct"
+    quantization: "nf4_fp16_qlora"
+    rl_objective: "kernel_grpo"
+    required_free_vram_mib: 7800
+  - job_id: "dream-job-4-jepa-quantumlm-7b-ker-v0"
+    target_family: "quantumlm"
+    base_model: "Qwen/Qwen2.5-Coder-7B-Instruct"
+    quantization: "nf4_fp16_qlora"
+    rl_objective: "ker_v0_quantum_dpo"
+    required_free_vram_mib: 7800
+    sister_repository: "xaviercallens/SocrateAI-Scientific-QuantumComputing"
+
+promotion_ratchet:
+  gate_1_monotone_improvement: "candidate_pass_rate > incumbent_pass_rate"
+  gate_2_shuffled_control_margin: "candidate_pass_rate - shuffled_control_pass_rate >= 0.08"
+  gate_3_p0_nullspace_orthogonality: "||B A_proj V_0^T||_F < 1e-5 and wiki_prose_delta <= 0.002"
+  gate_4_latent_non_collapse: "RankMe >= 20.0 and length-deconfounded trap/oracle AUROC >= 0.80"
+  gate_5_gwaya_zero_stub: "0 stub AST findings across generated artifacts"

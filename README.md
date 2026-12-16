@@ -115,6 +115,24 @@ During evaluation, a concurrent nocturnal Lean 4 proving job (**Leech M4**) held
 - **Progressive Ramp Transitions:** Automatically promoted `10% -> 20% -> 30% -> 40%` across curriculum checkpoints.
 - **Redis STM & Dream LoRA/RL Consolidation:** Scrubbed turns & RL traces recorded to `agora:stm:conversations` and `agora:stm:cascade_traces`; compiled **10 Tier-A/B Wiki pages**, **`P0` Null-Space QLoRA SFT datasets** (`||B A_proj V_0^T||_F = 1.03e-15`), **10 `Kernel-GRPO` rollout groups**, and **8 `Cascade-DPO` preference pairs** (`agora-ctl dream-verify`, [`scripts/launch_dream_lora_rl_training.py`](scripts/launch_dream_lora_rl_training.py)).
 
+### 4. Live GPU Execution When GCP Tesla T4 Is Free (`agora-ctl t4-exec`)
+
+Once nocturnal proving jobs release the GCP Tesla T4 (`free_vram_mib >= 6,200 MiB`, preserving the `>= 4,300 MiB` VRAM headroom invariant of [`AgoraSpec/HardwareFinOpsNightly.lean`](lean4/AgoraSpec/HardwareFinOpsNightly.lean)), [`src/agora_control/loops/t4_gpu_execution.py`](src/agora_control/loops/t4_gpu_execution.py) and [`scripts/run_gcp_t4_gpu_execution.sh`](scripts/run_gcp_t4_gpu_execution.sh) execute the Disk-2-offloaded `P0 = I - V_0^T V_0` Null-Space QLoRA + `Kernel-GRPO` / `Cascade-DPO` training across **`JEPA-X` (1.5B)**, **`GWAYA` (3B)**, **`Gwen` (7B NF4+FP16)**, and **`JEPA-QuantumLM` (7B `ker(V_0)` quantum shards from `SocrateAI-Scientific-QuantumComputing`)** under exclusive `gpu_lease`:
+
+```bash
+# 1. Verify live Tesla T4 free VRAM, Turing SM 7.5 FP16 policy, and safe PyTorch memory cap:
+agora-ctl t4-exec --mode check
+
+# 2. Inspect the Disk-2 execution plan across all 4 open-weight families:
+agora-ctl t4-exec --mode plan --job all
+
+# 3. Execute all 4 P0 Null-Space GPU jobs under exclusive gpu_lease + 5-Gate Monotone Ratchet:
+./scripts/run_gcp_t4_gpu_execution.sh --job all --steps 32
+
+# 4. (Optional) Chain full 7B NF4+FP16 JEPA-QuantumLM ker(V_0) training + honest AUROC gate:
+./scripts/run_gcp_t4_gpu_execution.sh --job quantumlm --with-full-quantumlm-7b
+```
+
 ---
 
 ## Repository Structure
