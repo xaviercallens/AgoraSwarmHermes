@@ -1,0 +1,81 @@
+# Executable GCP Tesla T4 campaign workflow for Oncology NBI (Phase 0 -> Phase 1 Option A -> deferred Phase 2 Option B)
+# Written 2026-12-17 by Antigravity / Gemini. Not human-checked. Feedback read: REV-2026-12-14-07.
+# Research only; no clinical, diagnostic, prognostic, or therapeutic claim.
+name: "oncology_t4_2phase_campaign_workflow"
+version: "1.0"
+schema_version: "agora.oncology_t4_campaign.v1"
+research_only: true
+human_checked: false
+goal_ids: ["G0", "G1", "G2", "G4", "G5"]
+description: "Turnkey GCP Tesla T4 execution workflow for Oncology NBI: JEPA-BioLM B2 first, then CellGemma 16-bit Option A (1,000 MiB owner waiver, $0 incremental), keeping Option B (>= 24 GiB Spot) deferred until Phase 0+1 receipts and an escalation trigger."
+
+source_repositories:
+  oncology: "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics"
+  hivemind: "xaviercallens/HiveMind"
+  control_center: "xaviercallens/AgoraSwarmHermes"
+
+references:
+  demand_manifest: "workflows/oncology_t4_gpu_demand_manifest.yaml"
+  requirements_doc: "docs/ONCOLOGY_T4_GPU_REQUIREMENTS_2026_12_17.md"
+  runbook_doc: "docs/T4_ONCOLOGY_2PHASE_CAMPAIGN.md"
+  python_runner: "scripts/run_t4_oncology_2phase_campaign.py"
+  shell_launcher: "scripts/run_t4_oncology_2phase_campaign.sh"
+  pr_task_workflow: "workflows/agora_pr_task_workflow.yaml"
+
+hardware_contract:
+  target_gpu: "NVIDIA Tesla T4 (15,360 MiB, SM 7.5 Turing)"
+  default_headroom_floor_mib: 4300
+  phase1_waiver_floor_mib: 1000
+  bf16_enabled: false
+  exclusive_lease: "/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py"
+  work_dir: "/mnt/disks/disk-socrateai-local-1/agora_control/oncology_t4_campaign"
+  protected_prefixes:
+    - "/opt/hivemind/t4/"
+  finops_monthly_cap_usd: 150.0
+  incremental_cost_usd_phase0_phase1: 0.0
+
+pinned_digests:
+  biolm_b2_tasks_sha256: "c3d6ea49770c994c1d6215a44e1ccf27958436c5dce22a94b5c420d0b6fcc3eb"
+  leanlm_oncology_168_sha256: "a6331eff9e1cf535cda9cb5cb60fc908346b6128dee71a6653d880614de6c0c2"
+  cellgemma_v2_probe_sha256: "f04c8de2d042b9fbfe0f41bbb73d9cd6bb156329685843134c76906c5eab250b"
+
+stages:
+  - stage_id: "phase0_gpu"
+    name: "JEPA-BioLM Amendment B2 T4 Training & 5-Seed Rescore"
+    requires_gpu: true
+    min_start_free_mib: 11800
+    min_headroom_mib: 4300
+    floor_4300_mib_compliant: true
+    command: "bash scripts/run_t4_oncology_2phase_campaign.sh --mode execute --phase phase0_gpu --biolm-hours 4.0"
+    kill_criterion: "Reject checkpoint if 5-seed composite <= 85.48, length-deconfounded AUROC < 0.80 (N >= 48), or free T4 VRAM drops below 4,300 MiB."
+
+  - stage_id: "phase0_cpu"
+    name: "JEPA-LeanLM 41-Task CPU Bench & Oncology NBI Audit"
+    requires_gpu: false
+    min_start_free_mib: 0
+    min_headroom_mib: 0
+    floor_4300_mib_compliant: true
+    command: "CUDA_VISIBLE_DEVICES='' bash scripts/run_t4_oncology_2phase_campaign.sh --mode execute --phase phase0_cpu --leanlm-hours 2.0"
+    kill_criterion: "Emit INCONCLUSIVE (exit 2) if lake is absent or reference compilation < 80%; promote only if b - c >= 5 and exact one-sided McNemar p < 0.05."
+
+  - stage_id: "phase1_option_a"
+    name: "CellGemma 16-Bit Option A (T4 Exclusive 1,000 MiB Waiver)"
+    requires_gpu: true
+    depends_on: ["phase0_gpu"]
+    min_start_free_mib: 14360
+    min_headroom_mib: 1000
+    floor_4300_mib_compliant: false
+    sets_cellgemma_lock: true
+    command: "bash scripts/run_t4_oncology_2phase_campaign.sh --mode execute --phase phase1 --approve-phase1-waiver --prior-receipt /mnt/disks/disk-socrateai-local-1/agora_control/oncology_t4_campaign/oncology_t4_campaign_receipt.json"
+    kill_criterion: "Abort if free T4 VRAM drops below 1,000 MiB; keep CellGemma blend weight at 0 if validation guard fails; retain 0.094 text baseline if latent rho fails to beat it."
+
+  - stage_id: "phase2_option_b_deferred"
+    name: "CellGemma Option B (>= 24 GiB Spot GPU, e.g., L4)"
+    status: "PAUSED_OWNER_GATED"
+    requires_gpu: true
+    t4_eligible: false
+    depends_on: ["phase0_gpu", "phase1_option_a"]
+    min_start_free_mib: 20000
+    min_headroom_mib: 4300
+    command: "bash scripts/run_t4_oncology_2phase_campaign.sh --mode execute --phase phase2 --approve-phase2-spot --prior-receipt /mnt/disks/disk-socrateai-local-1/agora_control/oncology_t4_campaign/oncology_t4_campaign_receipt.json"
+    kill_criterion: "Do not launch unless Phase 0+1 receipts are reviewed, d1_cost_estimate.py clears <= $150/mo, >= 1 escalation trigger fires, and a >= 24 GiB GPU is attached."
