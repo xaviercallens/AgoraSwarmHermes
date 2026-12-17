@@ -15,7 +15,7 @@ MANIFEST_PATH = REPO_ROOT / "workflows" / "oncology_t4_gpu_demand_manifest.yaml"
 DOC_PATH = REPO_ROOT / "docs" / "ONCOLOGY_T4_GPU_REQUIREMENTS_2026_12_17.md"
 
 VALID_GOALS = {"G0", "G1", "G2", "G3", "G4", "G5"}
-VALID_STATUSES = {"READY", "PAUSED_OWNER_GATED", "NOT_READY"}
+VALID_STATUSES = {"READY", "QUEUED_PHASE1_OPTION_A", "PAUSED_OWNER_GATED", "NOT_READY"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 EXPECTED_DIGESTS = {
@@ -70,7 +70,7 @@ def test_workloads_vram_safety_goals_and_protected_paths() -> None:
     protected = tuple(env["protected_read_only_prefixes"])
 
     workloads = data["workloads"]
-    assert len(workloads) == 8
+    assert len(workloads) == 9
     seen_ids: set[str] = set()
     doc_text = DOC_PATH.read_text(encoding="utf-8")
 
@@ -103,20 +103,42 @@ def test_workloads_vram_safety_goals_and_protected_paths() -> None:
 
         if not w["floor_4300_mib_compliant"]:
             assert w["owner_approval_required"] is True
-            assert w["status"] == "PAUSED_OWNER_GATED"
+            assert w["status"] in {"PAUSED_OWNER_GATED", "QUEUED_PHASE1_OPTION_A"}
 
 
-def test_cellgemma_vram_conflict_and_lean_targets_explicit() -> None:
+def test_cellgemma_two_phase_policy_and_lean_targets() -> None:
     data = _load_manifest()
     by_id = {w["workload_id"]: w for w in data["workloads"]}
 
-    for cg_id in ("onco-p3-cellgemma-16bit-v2", "onco-p3-cellgemma-latent-probe"):
+    for cg_id in ("onco-p3-cellgemma-latent-probe", "onco-p3-cellgemma-16bit-v2"):
         cg = by_id[cg_id]
+        assert cg["status"] == "QUEUED_PHASE1_OPTION_A"
+        assert cg["execution_phase"] == "phase_1_option_a"
+        assert "onco-p1-biolm-b2-t4" in cg["depends_on"]
+        assert cg["phase1_option_a_waiver_approved"] is True
+        assert cg["phase2_option_b_approved"] is False
         assert cg["floor_4300_mib_compliant"] is False
+        assert cg["waiver_floor_mib"] == 1000
         assert cg["min_observed_free_vram_mib"] == 2973
         assert cg["peak_vram_mib"] == 15360 - 2973
+        assert cg["batch_size_max"] == 1
         assert cg["sets_cellgemma_lock"] is True
         assert cg["four_bit_fidelity_r"] < cg["four_bit_fidelity_gate"]
+
+    opt_b = by_id["onco-p3b-cellgemma-option-b-24gib"]
+    assert opt_b["status"] == "PAUSED_OWNER_GATED"
+    assert opt_b["execution_phase"] == "phase_2_option_b"
+    assert opt_b["t4_eligible"] is False
+    assert opt_b["phase2_option_b_approved"] is False
+    assert opt_b["owner_approval_required"] is True
+    assert opt_b["target_spot_gpu_mib"] - opt_b["peak_vram_mib"] == opt_b["spot_24gib_free_vram_mib"]
+    assert opt_b["spot_24gib_free_vram_mib"] == 12189
+    assert set(opt_b["depends_on"]) == {
+        "onco-p1-biolm-b2-t4",
+        "onco-p3-cellgemma-latent-probe",
+        "onco-p3-cellgemma-16bit-v2",
+    }
+    assert len(opt_b["escalation_triggers"]) == 4
 
     lean_job = by_id["onco-p2-lean4-gates-cpu"]
     assert lean_job["target_files"]["stale_reverify"] == ["lean/VerdictArithmetic.lean"]
