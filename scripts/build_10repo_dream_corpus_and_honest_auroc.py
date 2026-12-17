@@ -790,9 +790,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "artifacts" / "overnight_10repo_honest_auroc_report.json")
     parser.add_argument("--skip-gpu-eval", action="store_true")
+    parser.add_argument("--eval-only", action="store_true", help="Re-evaluate promoted adapter AUROC without appending to Redis/Dream JSONL")
     args = parser.parse_args(argv)
 
-    harvest = expand_dream_datasets_and_record_redis()
+    if args.eval_only and args.out.exists():
+        prev = json.loads(args.out.read_text(encoding="utf-8"))
+        harvest = prev.get("dream_expansion", {})
+    else:
+        harvest = expand_dream_datasets_and_record_redis()
     auroc_eval = {} if args.skip_gpu_eval else evaluate_multidomain_honest_auroc_on_t4()
     report = {
         "schema": "agora.overnight_10repo_dream_auroc/1.0",
