@@ -106,6 +106,7 @@ repositories_10_older_roadmap:
 
 quantum_t4_partner:
   repo: xaviercallens/SocrateAI-Scientific-QuantumComputing
-  pr: 11
-  title: "Wave 8 (QC2-P6): 7 Classic Alice & Bob SDK Tutorial Baselines + AgoraSwarmHermes T4 GPU Runner (<= 4,800 MiB)"
-  honest_auroc_protocol: "Dual-path exact Mann-Whitney U == ROC-trapezoid (< 1e-12), length-deconfounded |AUROC_len - 0.50| <= 0.08, 1,000-resample 95% CI, shuffled-label control"
+  waves_covered: "Waves 8-10 (PRs #11-#13: 9/9 Felis samples + Boson 4 + Qrisp Shor + ETH Hackathon 2026 + Devoxx 2026 + anb-estimator secp256k1)"
+  title: "15-Pair Quantum Examples Catalog + 4-Shard Lesson-I4 Dream Harvest (75 verified pairs) + Coexistence-Safe T4 GPU Runner (<= 4,800 MiB)"
+  quantum_catalog_builder: "scripts/build_quantum_15pair_dream_and_auroc.py"
+  honest_auroc_protocol: "Dual-path exact Mann-Whitney U == ROC-trapezoid (< 1e-12), length-deconfounded |AUROC_len - 0.50| <= 0.08, reference-anchored LLR delta, 1,000-resample 95% CI, shuffled-label control"
