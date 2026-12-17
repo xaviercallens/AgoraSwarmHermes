@@ -1,0 +1,44 @@
+name: "oncology_nbi_cpu_bench_workflow"
+version: "1.0"
+goal_ids: ["G0", "G2", "G3", "G4"]
+description: "CPU-only (0 MiB VRAM) NBI-1 JEPA-LeanLM benchmark on 41 held-out deduplicated Oncology Lean 4 theorems, paired with T4 dream-job-5-jepa-biolm-7b-ker-v0."
+
+nbi_contract:
+  schema_version: "socrate.nbi.architecture.v1"
+  source_repository: "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics"
+  preregistration: "protocol/JEPA-LEANLM-ONCOLOGY-BENCH-PREREG.md"
+  heldout_registry: "protocol/JEPA-LEANLM-HELDOUT-LIST-2026-12-17.md"
+  biolm_b2_tasks_sha256: "c3d6ea49770c994c1d6215a44e1ccf27958436c5dce22a94b5c420d0b6fcc3eb"
+  leanlm_oncology_168_sha256: "a6331eff9e1cf535cda9cb5cb60fc908346b6128dee71a6653d880614de6c0c2"
+  firewall_rules: ["F1", "F2", "F3", "F4", "F5", "F6", "F7"]
+
+hardware_contract:
+  gpu_vram_required_mib: 0
+  cuda_visible_devices: ""
+  ollama_num_gpu: 0
+  cloud_run_min_instances: 0
+  t4_lease_required: false
+
+jobs:
+  - job_id: "nbi-cpu-1-verify-oncology-leanlm-bank"
+    stage: "cpu_preflight"
+    runner: "HiveMind/scripts/run_jepa_leanlm_oncology_bench.py --check-only"
+    requires_gpu: false
+  - job_id: "nbi-cpu-2-baseline-trivial-test-ext"
+    stage: "cpu_eval"
+    arm: "baseline_trivial"
+    split: "test_ext"
+    tasks_count: 41
+    requires_gpu: false
+  - job_id: "nbi-cpu-3-jepa-leanlm-1p5b-test-ext"
+    stage: "cpu_eval"
+    arm: "jepa-leanlm:v3"
+    split: "test_ext"
+    tasks_count: 41
+    requires_gpu: false
+  - job_id: "nbi-cpu-4-jepa-leanlm-7b-test-ext"
+    stage: "cpu_eval"
+    arm: "jepa-leanlm-7b:v3"
+    split: "test_ext"
+    tasks_count: 41
+    requires_gpu: false
