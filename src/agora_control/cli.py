@@ -102,9 +102,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_t4 = sub.add_parser("t4-exec", help="Check, plan, or execute P0 Null-Space LoRA + GRPO/DPO jobs on a free GCP Tesla T4")
     p_t4.add_argument("--mode", choices=("check", "plan", "execute"), default="check")
-    p_t4.add_argument("--job", choices=("all", "jepa_x", "gwaya", "gwen", "quantumlm"), default="all")
+    p_t4.add_argument("--job", choices=("all", "jepa_x", "gwaya", "gwen", "quantumlm", "biolm"), default="all")
     p_t4.add_argument("--dream-dir", type=Path, default=None, help="Override Dream datasets directory")
     p_t4.add_argument("--quantum-repo", type=Path, default=None, help="Path to SocrateAI-Scientific-QuantumComputing checkout")
+    p_t4.add_argument("--oncology-repo", type=Path, default=None, help="Path to SocrateAI-Scientific-Oncology-Epigenetics checkout")
     p_t4.add_argument("--steps", type=int, default=24, help="Optimization steps per adapter job")
     p_t4.add_argument("--allow-cpu-fallback", action="store_true", help="Allow deterministic CPU fallback when CUDA is absent")
 
@@ -266,6 +267,7 @@ def main(argv: list[str] | None = None) -> int:
                 paths=paths,
                 dream_dir=args.dream_dir,
                 quantum_repo=args.quantum_repo,
+                oncology_repo=args.oncology_repo,
                 job_filter=args.job,
             )
             _print_json({"control_root": str(paths.control_root), "jobs": [asdict(s) for s in specs]})
@@ -274,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
             paths=paths,
             dream_dir=args.dream_dir,
             quantum_repo=args.quantum_repo,
+            oncology_repo=args.oncology_repo,
             job_filter=args.job,
             steps=args.steps,
             require_cuda=not bool(args.allow_cpu_fallback),

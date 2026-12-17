@@ -43,7 +43,7 @@ T4_MIN_FREE_HEADROOM_MIB = 4300
 T4_DEFAULT_REQUIRED_FREE_MIB = 6200
 T4_NOMINAL_TOTAL_MIB = 15360
 
-GpuJobTarget = Literal["all", "jepa_x", "gwaya", "gwen", "quantumlm"]
+GpuJobTarget = Literal["all", "jepa_x", "gwaya", "gwen", "quantumlm", "biolm"]
 
 
 @dataclass(frozen=True)
@@ -67,12 +67,12 @@ class T4TrainingJobSpec:
     """Specification of a Disk-2-offloaded `P0` Null-Space GPU training job on Tesla T4."""
 
     job_id: str
-    target_family: Literal["jepa_x", "gwaya", "gwen", "quantumlm"]
+    target_family: Literal["jepa_x", "gwaya", "gwen", "quantumlm", "biolm"]
     base_model: str
     lora_rank: int
     lora_alpha: int
     quantization: Literal["fp16_lora", "nf4_fp16_qlora"]
-    rl_objective: Literal["kernel_grpo", "cascade_dpo", "ker_v0_quantum_dpo"]
+    rl_objective: Literal["kernel_grpo", "cascade_dpo", "ker_v0_quantum_dpo", "ker_v0_biolm_dpo"]
     sft_dataset_path: str
     rl_dataset_path: str
     checkpoint_dir: str
@@ -295,14 +295,30 @@ def _discover_quantumlm_shards(quantum_repo: Path | None) -> tuple[str, str]:
     return "", ""
 
 
+def _discover_biolm_shards(oncology_repo: Path | None, dream_dir: Path) -> tuple[str, str]:
+    """Locate split-isolated Oncology `JEPA-BioLM` SFT/DPO JSONL shards when present."""
+    if oncology_repo is not None:
+        s_dir = oncology_repo / "results" / "jepa_biolm"
+        sft = s_dir / "lora_sft_biolm.jsonl"
+        dpo = s_dir / "rl_dpo_biolm_pairs.jsonl"
+        if sft.is_file():
+            return str(sft), str(dpo if dpo.is_file() else sft)
+    d_sft = dream_dir / "lora_sft_biolm.jsonl"
+    d_dpo = dream_dir / "rl_dpo_biolm_pairs.jsonl"
+    if d_sft.is_file():
+        return str(d_sft), str(d_dpo if d_dpo.is_file() else d_sft)
+    return "", ""
+
+
 def build_free_t4_execution_plan(
     *,
     paths: AgoraPaths,
     dream_dir: Path | None = None,
     quantum_repo: Path | None = None,
+    oncology_repo: Path | None = None,
     job_filter: GpuJobTarget = "all",
 ) -> list[T4TrainingJobSpec]:
-    """Build Disk-2-offloaded Tesla T4 GPU execution specs for Agora Dream + JEPA-QuantumLM adapters."""
+    """Build Disk-2-offloaded Tesla T4 GPU execution specs for Agora Dream + JEPA-QuantumLM/BioLM adapters."""
     resolved_dream = dream_dir or (paths.nightly_root / "dream_datasets")
     ckpt_root = paths.nightly_root / "t4_checkpoints"
     _assert_safe_writable_path(resolved_dream)
@@ -375,6 +391,25 @@ def build_free_t4_execution_plan(
             bf16=False,
         ),
     ]
+    b_sft, b_rl = _discover_biolm_shards(oncology_repo, resolved_dream)
+    if job_filter == "biolm" or oncology_repo is not None or bool(b_sft):
+        all_specs.append(
+            T4TrainingJobSpec(
+                job_id="dream-job-5-jepa-biolm-7b-ker-v0",
+                target_family="biolm",
+                base_model="Qwen/Qwen2.5-Coder-7B-Instruct",
+                lora_rank=16,
+                lora_alpha=32,
+                quantization="nf4_fp16_qlora",
+                rl_objective="ker_v0_biolm_dpo",
+                sft_dataset_path=b_sft or str(resolved_dream / "lora_sft_biolm.jsonl"),
+                rl_dataset_path=b_rl or str(resolved_dream / "rl_dpo_biolm_pairs.jsonl"),
+                checkpoint_dir=str(ckpt_root / "jepa_biolm_7b_ker_v0"),
+                required_free_vram_mib=7800,
+                fp16=True,
+                bf16=False,
+            )
+        )
     if job_filter == "all":
         return all_specs
     return [spec for spec in all_specs if spec.target_family == job_filter]
@@ -555,6 +590,7 @@ def execute_free_t4_training(
     paths: AgoraPaths,
     dream_dir: Path | None = None,
     quantum_repo: Path | None = None,
+    oncology_repo: Path | None = None,
     job_filter: GpuJobTarget = "all",
     steps: int = 24,
     require_cuda: bool = True,
@@ -566,6 +602,7 @@ def execute_free_t4_training(
         paths=paths,
         dream_dir=dream_dir,
         quantum_repo=quantum_repo,
+        oncology_repo=oncology_repo,
         job_filter=job_filter,
     )
     if not specs:

@@ -37,6 +37,15 @@ jobs:
     rl_objective: "ker_v0_quantum_dpo"
     required_free_vram_mib: 7800
     sister_repository: "xaviercallens/SocrateAI-Scientific-QuantumComputing"
+  - job_id: "dream-job-5-jepa-biolm-7b-ker-v0"
+    target_family: "biolm"
+    base_model: "Qwen/Qwen2.5-Coder-7B-Instruct"
+    quantization: "nf4_fp16_qlora"
+    rl_objective: "ker_v0_biolm_dpo"
+    required_free_vram_mib: 7800
+    sister_repository: "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics"
+    contamination_cutoff_commit: "d3e0aeb"
+    note: "Bioinformatics code model (not a biological predictor); real 7B Amendment B2 training runs via HiveMind T4_biolm_b2_oncology_queue.json (36-task bank, >=12 validation)."
 
 promotion_ratchet:
   gate_1_monotone_improvement: "candidate_pass_rate > incumbent_pass_rate"
