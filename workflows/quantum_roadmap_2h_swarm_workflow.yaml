@@ -1,0 +1,60 @@
+schema: agora.hermes.quantum_roadmap_2h_swarm/1.0
+workflow_id: quantum-roadmap-2h-swarm-orchestrator
+cadence_utc: "0 */2 * * *"
+served_goals:
+  - G0
+  - G1
+  - G2
+  - G3
+  - G4
+  - G5
+
+hardware_and_finops_guards:
+  gpu_target: "Tesla T4 (15,360 MiB)"
+  min_free_vram_mib: 4300
+  coexistence_cap_mib: 4800
+  cpu_affinity: "2-7"
+  protected_core_0: "AutoevolveAI SandierSerfatyL1"
+  protected_r82_paths:
+    - "/opt/hivemind/t4"
+    - ".claude/settings.json"
+    - "agora-wiki/raw"
+    - "corpus/manifest.json"
+  disk2_worktree_root: "/mnt/disks/disk-socrateai-local-1/agora_control/worktrees/quantum_roadmap_2h"
+  spot_t4_budget_cap_usd: 3.00
+
+human_gates_never_crossed_autonomously:
+  - H-TIER
+  - H-GCP
+  - H-EXT
+  - H-PUB
+  - H-DEL
+
+quantum_repositories_federated:
+  primary_roadmap_queue:
+    repo: xaviercallens/SocrateAI-Scientific-QuantumComputing
+    queue_file: program/ROADMAP_QUEUE_2H.json
+    completed_waves:
+      - "Waves 1-3: Lean 4 DelayedMBU (schar-code), Rust Dual-Scale Minimax (anb-estimator), Julia DiSLOU Schur/Arb, 6D Symplectic GKP Arb, QC1 Riesz-6/Gated Envelope"
+      - "Waves 4-5: Astrolabe-QEC E8 (83/83 Lean 4 theorems, 0-DSP Lattice ECP5 45.79ns & Xilinx Artix-7, Felis 40Q + GUDHI A2 5-7, Frustration Bridge 24 Niemeier & Certified Pruning)"
+      - "Waves 6-7: 0-Multiplier 2D LDPC-Cat BP (AUROC 0.9713), Length-Deconfounded OOD_W5 Honest AUROC (0.7422), Dyadic Quantics-MPO Krylov-Schur & 256-Bit Arb A2 Defects"
+      - "Waves 8-9: Complete 9/9 Official Alice-Bob-SW/felis/samples Baselines (Lescanne 2020, Boson 4 5-Protocol Twin + Dynamiqs, Qrisp Shor N=15, PyMatching, Grover, Teleportation, SWAP, Helium 18Q QIR)"
+      - "Wave 10: ETH Quantum Hackathon 2026 Online Drift Pulse & 75D 2-Mode Buffer-Memory Cat Challenge, Devoxx 2026 4-Corner Map, anb-estimator secp256k1 & Wave 10 12-Task 2-Turn Shard"
+  companion_repos:
+    - xaviercallens/SocrateAI-Scientific-QuantumFluids
+    - xaviercallens/SocrateAI-Scientific-FrustratedOptimality
+    - xaviercallens/SocrateAI-Scientific-CryptoShield
+
+stages:
+  - step: 1
+    name: fail_closed_roadmap_audit
+    command: "python3 scripts/run_quantum_roadmap_hermes_wave.py --mode audit"
+    elenchus_e5_check: "slices_scanned > 0 and prereg_verified_count > 0"
+  - step: 2
+    name: coexistence_dispatch_plan
+    command: "python3 scripts/run_quantum_roadmap_hermes_wave.py --mode plan"
+    vram_policy: "live T4 under gpu_lease when free_vram_mib >= 6,700 MiB else zero-VRAM CPU + Spot T4 fallback"
+  - step: 3
+    name: second_brain_wiki_ingest_and_lint
+    command: "python3 scripts/run_quantum_roadmap_hermes_wave.py --mode sync-wiki"
+    gate: "wiki_lint_passed == true"
