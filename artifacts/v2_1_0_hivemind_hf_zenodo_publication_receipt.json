@@ -1,0 +1,222 @@
+{
+  "schema": "agora.v2_1_0.hivemind_hf_zenodo_publication/1",
+  "updated_utc": "2026-12-17T06:15:59Z",
+  "gguf_exports": [
+    {
+      "key": "jepa_x_dream",
+      "base_model": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+      "checkpoint_file": "jepa_x_daily_p0_grpo.pt",
+      "checkpoint_sha256": "af40fb8e71978669e2f8ad0ef3a2ca2151ec136038e09ed68938cfa3a6f6d3e4",
+      "checkpoint_bytes": 6168609,
+      "gguf_file": "jepa-x-agora-dream-v2.1.0-1.5b-q8_0.gguf",
+      "gguf_path": "agora_control/exports/v2_1_0/jepa-x-agora-dream-v2.1.0-1.5b-q8_0.gguf",
+      "gguf_sha256": "22d0b7f54053a30aebd9591e24a74a1e103bb28bd0c9e106a8d9c5f1e5959aae",
+      "gguf_bytes": 1646572768,
+      "local_modelfile": "agora_control/exports/v2_1_0/Modelfile.jepa-x-agora-dream-1.5b",
+      "hf_modelfile": "agora_control/exports/v2_1_0/Modelfile.jepa-x-agora-dream-1.5b.hf",
+      "ollama_tags": [
+        "hivemind-jepa-x-dream:v2.1.0",
+        "callensxavier/jepa-x-agora-dream:1.5b-q8_0"
+      ],
+      "merge_stats": {
+        "merged_modules": 12,
+        "lora_rank": 16,
+        "lora_alpha": 16.0,
+        "lora_scale": 1.0,
+        "total_delta_frobenius_norm": 1.004249,
+        "max_module_delta_frobenius_norm": 0.365706
+      },
+      "elapsed_seconds": 91.41
+    },
+    {
+      "key": "gwaya_dream",
+      "base_model": "Qwen/Qwen2.5-3B",
+      "checkpoint_file": "gwaya_daily_p0_dpo.pt",
+      "checkpoint_sha256": "e71a34127becf07be3c0c3872929f351456dd340c9173b0f8853494bfe49687e",
+      "checkpoint_bytes": 7741413,
+      "gguf_file": "gwaya-agora-dream-v2.1.0-3b-q8_0.gguf",
+      "gguf_path": "agora_control/exports/v2_1_0/gwaya-agora-dream-v2.1.0-3b-q8_0.gguf",
+      "gguf_sha256": "50e7711236f318c86a26875fe287facd5b207771b7938a17c8eaceda894c08a2",
+      "gguf_bytes": 3285475712,
+      "local_modelfile": "agora_control/exports/v2_1_0/Modelfile.gwaya-agora-dream-3b",
+      "hf_modelfile": "agora_control/exports/v2_1_0/Modelfile.gwaya-agora-dream-3b.hf",
+      "ollama_tags": [
+        "hivemind-gwaya-dream:v2.1.0",
+        "callensxavier/gwaya-agora-p0-dpo:3b-q8_0"
+      ],
+      "merge_stats": {
+        "merged_modules": 12,
+        "lora_rank": 16,
+        "lora_alpha": 24.0,
+        "lora_scale": 1.5,
+        "total_delta_frobenius_norm": 5.546657,
+        "max_module_delta_frobenius_norm": 2.592958
+      },
+      "elapsed_seconds": 151.39
+    },
+    {
+      "key": "jepa_quantumlm_ker_v0",
+      "base_model": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+      "checkpoint_file": "jepa_quantumlm_v2_ker_v0_t4.pt",
+      "checkpoint_sha256": "1d57ee2a2df92ddf8b05230089382d7f08c23f1fcdf8a882e4c96bd7d913b4be",
+      "checkpoint_bytes": 3750795,
+      "gguf_file": "jepa-quantumlm-v2-ker-v0-1.5b-q8_0.gguf",
+      "gguf_path": "agora_control/exports/v2_1_0/jepa-quantumlm-v2-ker-v0-1.5b-q8_0.gguf",
+      "gguf_sha256": "5bf97a3c7d949bc76d03aa39e35a2a12590c80158c34b733ff68b60aa59116fb",
+      "gguf_bytes": 1646572800,
+      "local_modelfile": "agora_control/exports/v2_1_0/Modelfile.jepa-quantumlm-v2-ker-v0-1.5b",
+      "hf_modelfile": "agora_control/exports/v2_1_0/Modelfile.jepa-quantumlm-v2-ker-v0-1.5b.hf",
+      "ollama_tags": [
+        "hivemind-jepa-quantumlm-dream:v2.1.0",
+        "callensxavier/jepa-quantumlm-ker-v0:1.5b-q8_0"
+      ],
+      "merge_stats": {
+        "merged_modules": 24,
+        "lora_rank": 16,
+        "lora_alpha": 32.0,
+        "lora_scale": 2.0,
+        "total_delta_frobenius_norm": 2.783334,
+        "max_module_delta_frobenius_norm": 0.784839
+      },
+      "elapsed_seconds": 87.96
+    }
+  ],
+  "hivemind_live_verification": {
+    "schema": "agora.hivemind.live_inference_verification/2.1.0",
+    "generated_utc": "2026-12-17T06:14:59Z",
+    "pre_run_free_vram_mib": 10091,
+    "min_observed_free_vram_mib": 6101,
+    "post_run_free_vram_mib": 10091,
+    "vram_headroom_4300_mib_preserved": true,
+    "hivemind_cli_routing_5domains": {
+      "lean4": {
+        "primary_adapter_id": "lean4_prover_p0",
+        "mode": "single_specialist",
+        "recommended_scale": "7b"
+      },
+      "rust": {
+        "primary_adapter_id": "rust_verus_p0",
+        "mode": "single_specialist",
+        "recommended_scale": "7b"
+      },
+      "physics": {
+        "primary_adapter_id": "physlm_sundials_p0",
+        "mode": "single_specialist",
+        "recommended_scale": "7b"
+      },
+      "bio": {
+        "primary_adapter_id": "biolm_genomics_p0",
+        "mode": "single_specialist",
+        "recommended_scale": "7b"
+      },
+      "quantum": {
+        "primary_adapter_id": "quantum_p0",
+        "mode": "single_specialist",
+        "recommended_scale": "7b"
+      }
+    },
+    "hivemind_openrouter": {
+      "endpoint": "https://hivemind-openrouter-cfhmhmvv5a-uc.a.run.app",
+      "models_live_count": 18,
+      "jepa_models": [
+        "hivemind/jepa-biolm",
+        "hivemind/jepa-leanlm-edge",
+        "hivemind/jepa-leanlm-ollama",
+        "hivemind/jepa-leanlm-v3",
+        "hivemind/jepa-physlm",
+        "hivemind/jepa-quantumlm",
+        "hivemind/jepa-rustlm",
+        "hivemind/jepa-seclm",
+        "hivemind/jepa-x-swarm"
+      ],
+      "live_chat_ok": false,
+      "note": "HTTP 401 on POST https://hivemind-openrouter-cfhmhmvv5a-uc.a.run.app/v1/chat/completions: {\"error\":{\"message\":\"Invalid or missing API key. Send 'Authorization: Bearer hm-...'.\",\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}"
+    },
+    "local_ollama_q8_0_gguf_checks": [
+      {
+        "ollama_tag": "hivemind-jepa-x-dream:v2.1.0",
+        "elapsed_s": 40.45,
+        "response_chars": 149,
+        "elenchus_gate_status": "pass",
+        "elenchus_findings": 0,
+        "post_call_free_vram_mib": 7823,
+        "code_preview": "def buscher_involution(r: float) -> float:\n    if r <= 0.0:\n        raise ValueError(\"Input must be greater than 0\")\n    return 1.0 / r"
+      },
+      {
+        "ollama_tag": "hivemind-gwaya-dream:v2.1.0",
+        "elapsed_s": 75.45,
+        "response_chars": 413,
+        "elenchus_gate_status": "pass",
+        "elenchus_findings": 0,
+        "post_call_free_vram_mib": 6101,
+        "code_preview": "import math\nimport numpy as np\nimport scipy.optimize as spo\nimport scipy.special as sps\nimport scipy.stats as sps\nimport scipy.integrate as spi\nimport scipy.interpolate as spi\nimport scipy.optimize as"
+      },
+      {
+        "ollama_tag": "hivemind-jepa-quantumlm-dream:v2.1.0",
+        "elapsed_s": 4.52,
+        "response_chars": 135,
+        "elenchus_gate_status": "pass",
+        "elenchus_findings": 0,
+        "post_call_free_vram_mib": 7823,
+        "code_preview": "import math\n\ndef cat_bit_flip_rate(nbar: float, kappa2: float) -> float:\n    return float(kappa2 * math.exp(-2.0 * nbar))"
+      }
+    ],
+    "all_local_gguf_elenchus_passed": true
+  },
+  "zenodo_v2_1_0": {
+    "schema": "agora.zenodo.v2_1_0_receipt/1",
+    "version": "2.1.0",
+    "deposition_id": 25317082,
+    "doi": "10.5281/zenodo.25317082",
+    "doi_url": "https://doi.org/10.5281/zenodo.25317082",
+    "html_url": "https://zenodo.org/records/25317082",
+    "conceptdoi": "10.5281/zenodo.24794365",
+    "total_record_files": 21,
+    "new_files_uploaded": [
+      {
+        "filename": "JEPA_X_v2.1.0_AgoraSwarmHermes_Release_Notes.pdf",
+        "md5": "fd4449a9442734f6b3424913e2f161dc",
+        "sha256": "24e1d849987b5acc44d1edd2fc4868ce6198cdb091264277c86e9bebc67829b1",
+        "size_bytes": 409691
+      },
+      {
+        "filename": "JEPA_X_v2.1.0_AgoraSwarmHermes_Release_Notes.md",
+        "md5": "0f255a621813c9ccfce495f6e5f0f056",
+        "sha256": "20c231f912d2192ac75a53f24375173228e745593f73a4bdbc82c6bd7ac9a2e8",
+        "size_bytes": 5202
+      },
+      {
+        "filename": "jepa_x_gwaya_quantum_v2.1.0_p0_adapters.tar.gz",
+        "md5": "e766a60c10e0dc23013b35cd1055eb89",
+        "sha256": "ae3425188401cea2680839b8f1f8cc55573b6d49a3bcdaa7bac49adf21ad9095",
+        "size_bytes": 16341209
+      },
+      {
+        "filename": "agora_swarm_hermes_v2.1.0_receipts_and_specs.tar.gz",
+        "md5": "3688e3575a4d0aaac6e726a85780f6ee",
+        "sha256": "401d2bb376fe4e08212c9e5044281240c2827d5e4c5c58c2a2ecd6682bcfb727",
+        "size_bytes": 21765
+      },
+      {
+        "filename": "SHA256SUMS_JEPA_X_v2.1.0.txt",
+        "md5": "e5bb3868b4fb698b84aeb4633c498c34",
+        "sha256": "9e41f41984d689239df33fe9db2d5932ee3791a0c95df30a798afa4da2183c15",
+        "size_bytes": 801
+      }
+    ],
+    "checksum_mismatches": [],
+    "verified_100pct_md5": true,
+    "published_utc": "2026-12-17T06:15:23Z"
+  },
+  "huggingface_v2_1_0": {
+    "schema": "agora.huggingface.v2_1_0_receipt/1",
+    "published_utc": "2026-12-17T06:19:13Z",
+    "zenodo_doi_linked": "10.5281/zenodo.25317082",
+    "repositories": {
+      "callensxavier/jepa-x-swarm-v2-gguf": "https://huggingface.co/callensxavier/jepa-x-swarm-v2-gguf",
+      "callensxavier/jepa-x-swarm-fused-v1": "https://huggingface.co/callensxavier/jepa-x-swarm-fused-v1",
+      "callensxavier/jepa-quantumlm-v1": "https://huggingface.co/callensxavier/jepa-quantumlm-v1",
+      "callensxavier/gwaya-agora-p0-dpo-3b-gguf": "https://huggingface.co/callensxavier/gwaya-agora-p0-dpo-3b-gguf"
+    }
+  }
+}

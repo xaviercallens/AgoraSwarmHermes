@@ -152,6 +152,7 @@ def test_fail_closed_e5_and_full_execution_plan_plus_receipt(tmp_path: Path, mon
     q_repo = tmp_path / "SocrateAI-Scientific-QuantumComputing"
     lock_file = ctrl / "gpu_lease" / "t4.lock"
     monkeypatch.setenv("AGORA_GPU_LEASE_FILE", str(lock_file))
+    monkeypatch.setenv("AGORA_GPU_LEASE_SCRIPT", "")
     paths = AgoraPaths.resolve(control_root=ctrl)
 
     # Negative Control 3 (Elenchus E5): require_cuda=True when no T4 is available -> status='not_run', exit_code=2
