@@ -53,12 +53,32 @@ D0_CALIB_TEXTS: tuple[str, ...] = (
     "Plate tectonics explains continental drift via mantle convection currents and seafloor spreading along mid-oceanic ridges.",
     "Enzymatic catalysis lowers the activation energy barrier of biochemical reactions by stabilizing transient transition states.",
     "Classical philology reconstructs stemmatic relationships among medieval manuscripts by cataloging shared scribal innovations.",
-    "Radiocarbon dating measures the decay of cosmogenic carbon-14 isotopes relative to stable carbonisotopic standards.",
+    "Radiocarbon dating measures the decay of cosmogenic carbon-14 isotopes relative to stable carbon isotopic standards.",
     "Photosynthetic reaction centers harvest solar photons via chlorophyll pigments embedded within thylakoid lipid bilayers.",
     "Urban hydrology models stormwater runoff across impervious surfaces to mitigate flash flooding in metropolitan watersheds.",
     "Paleomagnetic stripes preserved in basaltic crust provide an archival record of geomagnetic polarity reversals.",
     "Acoustic resonance inside orchestral string instruments depends on wood anisotropy, arch geometry, and varnish damping.",
     "Ecological succession after boreal wildfire progresses from pioneer herbaceous species toward mature coniferous canopy.",
+    "Sedimentary stratigraphy interprets layered rock formations to reconstruct ancient marine transgressions and basin subsidence.",
+    "Architectural vaults in Romanesque cathedrals distribute lateral masonry thrust downward into thick stone piers and buttresses.",
+    "Comparative linguistics traces systematic phonological shifts across Indo-European languages to infer shared ancestral roots.",
+    "Marine phytoplankton drive global carbon sequestration by fixing dissolved inorganic carbon into sinking organic detritus.",
+    "Historical cartography evolved from portolan compass charts toward conformal projections suited for transoceanic navigation.",
+    "Alluvial floodplains accumulate fertile silt during seasonal river overbank flows, sustaining intensive agrarian settlements.",
+    "Volcanic tephra layers serve as precise chronostratigraphic markers across distant lacustrine and peatland sediment cores.",
+    "Neuroplasticity enables cortical circuits to reorganize synaptic weights in response to sensory deprivation or motor training.",
+    "Metallurgical smelting in Bronze Age workshops combined copper ores with tin cassiterite to produce durable cast implements.",
+    "Agricultural crop rotation alternates nitrogen-fixing legumes with cereal grains to maintain soil structure and microbial health.",
+    "Seismology infers the depth of the core-mantle boundary by tracking shadow zones of refracted shear and compressional waves.",
+    "Classical rhetoric organized persuasive discourse into invention, arrangement, style, memory, and public delivery.",
+    "Tropical coral reefs rely on mutualistic dinoflagellate symbionts to precipitate aragonite skeletons in nutrient-poor waters.",
+    "Medieval guild charters regulated artisanal apprenticeship standards, workshop quality audits, and municipal market pricing.",
+    "Cryospheric mass balance compares winter snow accumulation against summer surface ablation across alpine valley glaciers.",
+    "Ethnobotanical surveys document traditional medicinal uses of endemic flora across highland and rainforest communities.",
+    "Hydraulic aqueducts in antiquity relied on gentle gravity gradients and inverted siphons to supply urban cisterns.",
+    "Geothermal convection cells beneath rift valleys circulate mineral-rich brines that precipitate polymetallic sulfide vents.",
+    "Baroque chamber music paired basso continuo realization on harpsichord with expressive solo violin ornamentation.",
+    "Soil pedogenesis transforms weathered parent bedrock into distinct horizons through leaching, humification, and bioturbation.",
 )
 
 D0_EVAL_TEXTS: tuple[str, ...] = (
@@ -197,8 +217,8 @@ def calibrate_v0_cpu_gram(
     texts: Sequence[str],
     lora_modules: dict[str, ThinProjectedLoRALinear],
     *,
-    variance_threshold: float = 0.998,
-    max_k: int = 256,
+    variance_threshold: float = 0.999,
+    max_k: int = 384,
 ) -> dict[str, int]:
     """Compute exact orthonormal basis `V_0` on `D0_CALIB_TEXTS` via float64 CPU Gram eigendecomposition."""
     for m in lora_modules.values():
@@ -538,9 +558,9 @@ def train_stage_grpo(
     out_ckpt_path: Path,
     device: str,
     steps: int,
-    lr: float = 1.4e-4,
+    lr: float = 1.0e-4,
     lora_rank: int = 16,
-    lora_alpha: float = 32.0,
+    lora_alpha: float = 16.0,
 ) -> tuple[dict[str, Any], int]:
     """Execute exact `V_0` calibration, Shuffled Negative Control, and Joint `P0-SFT + Kernel-GRPO`."""
     model, tokenizer = load_quantized_or_cpu_backbone(snapshot_dir, device=device)
@@ -592,8 +612,8 @@ def train_stage_grpo(
                 m.project_in_place()
         ctrl_nll, ctrl_acc = eval_sft_suite(model, tokenizer, sft_rows)
 
-        # 3. Reset & Train Candidate Joint `P0-SFT + Margin-Anchored Kernel-GRPO` Adapter (2 full epochs over GRPO groups!)
-        eff_steps = max(steps, min(72, 2 * len(grpo_groups))) if device == "cuda" else steps
+        # 3. Reset & Train Candidate Joint `P0-SFT + Reference-Anchored Kernel-GRPO` Adapter (3 epochs over GRPO groups)
+        eff_steps = max(steps, min(90, 3 * len(grpo_groups))) if device == "cuda" else steps
         for idx, m in enumerate(lora_mods.values()):
             m.reset_parameters(seed=20261217 + idx)
             m.active = True
@@ -610,31 +630,39 @@ def train_stage_grpo(
             g_idx = step_i % len(grpo_groups)
             grp = grpo_groups[g_idx]
             grpo_terms: list[torch.Tensor] = []
-            pos_lps: list[torch.Tensor] = []
-            neg_lps: list[torch.Tensor] = []
+            pos_llrs: list[torch.Tensor] = []
+            neg_llrs: list[torch.Tensor] = []
             for r_idx, ro in enumerate(grp["rollouts"]):
                 _, cur_mlp, _ = forward_completion_stats(model, tokenizer, grp["prompt"], ro["completion"])
                 ref_lp = ref_grpo_lp[g_idx][r_idx]
+                llr = cur_mlp - ref_lp
                 adv = float(ro["advantage"])
-                log_ratio = torch.clamp(cur_mlp - ref_lp, -1.5, 1.5)
+                log_ratio = torch.clamp(llr, -1.5, 1.5)
                 ratio = torch.exp(log_ratio)
                 surr1 = ratio * adv
                 surr2 = torch.clamp(ratio, 0.80, 1.20) * adv
-                kl_pen = 0.04 * (cur_mlp - ref_lp) ** 2
+                kl_pen = 0.04 * (llr ** 2)
                 grpo_terms.append(-torch.minimum(surr1, surr2) + kl_pen)
                 if float(ro["reward"]) > 0.0:
-                    pos_lps.append(cur_mlp)
+                    pos_llrs.append(llr)
                 else:
-                    neg_lps.append(cur_mlp)
+                    neg_llrs.append(llr)
 
             grpo_loss = torch.stack(grpo_terms).mean()
-            # Direct Bradley-Terry contrastive margin on length-deconfounded positive vs trap rollouts inside ker(V_0)
-            if pos_lps and neg_lps:
-                margin_loss = F.softplus(2.5 * (torch.stack(neg_lps).mean() - torch.stack(pos_lps).mean() + 0.35))
+            # Reference-anchored LLR separation inside ker(V_0): aligns the global threshold across all domains
+            if pos_llrs and neg_llrs:
+                pos_llr_mean = torch.stack(pos_llrs).mean()
+                neg_llr_mean = torch.stack(neg_llrs).mean()
+                margin_loss = F.softplus(2.5 * (neg_llr_mean - pos_llr_mean + 0.40))
+                anchor_loss = (
+                    F.softplus(4.0 * (0.18 - pos_llr_mean))
+                    + F.softplus(4.0 * (neg_llr_mean + 0.18))
+                )
             else:
                 margin_loss = torch.tensor(0.0, device=sft_nll.device)
+                anchor_loss = torch.tensor(0.0, device=sft_nll.device)
 
-            total_loss = 0.35 * sft_nll + 0.30 * grpo_loss + 0.65 * margin_loss
+            total_loss = 0.30 * sft_nll + 0.25 * grpo_loss + 0.30 * margin_loss + 0.45 * anchor_loss
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(ctrl_params, 1.0)
             opt.step()
@@ -748,10 +776,10 @@ def train_stage_dpo(
     out_ckpt_path: Path,
     device: str,
     steps: int,
-    lr: float = 2.5e-4,
+    lr: float = 1.6e-4,
     beta_len: float = 2.5,
     lora_rank: int = 16,
-    lora_alpha: float = 32.0,
+    lora_alpha: float = 24.0,
 ) -> tuple[dict[str, Any], int]:
     """Execute exact `V_0` calibration, Shuffled Negative Control, and Joint `P0-SFT + Cascade-Repair DPO`."""
     model, tokenizer = load_quantized_or_cpu_backbone(snapshot_dir, device=device)
@@ -809,8 +837,8 @@ def train_stage_dpo(
                 m.project_in_place()
         ctrl_nll, ctrl_acc = eval_sft_suite(model, tokenizer, sft_rows)
 
-        # 3. Reset & Train Candidate Joint `P0-SFT + Margin-Anchored Cascade-Repair DPO` Adapter
-        eff_steps = max(steps, min(96, len(dpo_pairs))) if device == "cuda" else steps
+        # 3. Reset & Train Candidate Joint `P0-SFT + Reference-Anchored Cascade-Repair DPO` Adapter (2 epochs over DPO pairs)
+        eff_steps = max(steps, min(156, 2 * len(dpo_pairs))) if device == "cuda" else steps
         for idx, m in enumerate(lora_mods.values()):
             m.reset_parameters(seed=20264217 + idx)
             m.active = True
@@ -824,11 +852,17 @@ def train_stage_dpo(
             ref_w, ref_l = ref_dpo_lps[p_idx]
             sft_nll, pi_w, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["chosen"])
             _, pi_l, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["rejected"])
-            dpo_logit = beta_len * ((pi_w - ref_w) - (pi_l - ref_l))
+            llr_w = pi_w - ref_w
+            llr_l = pi_l - ref_l
+            dpo_logit = beta_len * (llr_w - llr_l)
             dpo_loss = -F.logsigmoid(dpo_logit)
-            margin_loss = F.softplus(2.5 * (pi_l - pi_w + 0.35))
+            # Symmetric reference-anchored LLR hinge prevents DPO likelihood displacement and aligns global AUROC
+            anchor_loss = (
+                F.softplus(4.0 * (0.18 - llr_w))
+                + F.softplus(4.0 * (llr_l + 0.18))
+            )
 
-            total_loss = 0.30 * sft_nll + 0.45 * dpo_loss + 0.45 * margin_loss
+            total_loss = 0.35 * sft_nll + 0.35 * dpo_loss + 0.50 * anchor_loss
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
