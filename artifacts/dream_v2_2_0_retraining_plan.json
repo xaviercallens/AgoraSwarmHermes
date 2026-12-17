@@ -1,0 +1,133 @@
+{
+  "schema": "agora.dream.v2_2_0_retraining_plan/1.0",
+  "generated_utc": "2026-12-17T06:39:28+00:00",
+  "scheduled_dream_window_utc": "05:00 UTC (cron: run_cron_agora_dream_posttrain.sh)",
+  "campaign_empirical_split": {
+    "total_complex_subtasks": 18,
+    "open_weight_turn1_passed": 1,
+    "open_weight_turn2_repaired": 5,
+    "open_weight_total_passed": 6,
+    "frontier_escalated": 12,
+    "open_weight_pct": 33.33,
+    "turn1_pct": 5.56,
+    "turn2_lift_pct": 27.78,
+    "frontier_pct": 66.67
+  },
+  "campaign_by_domain": {
+    "physics": {
+      "total": 3,
+      "open_weight_t1": 0,
+      "open_weight_t2": 0,
+      "frontier": 3
+    },
+    "security": {
+      "total": 1,
+      "open_weight_t1": 0,
+      "open_weight_t2": 1,
+      "frontier": 0
+    },
+    "bio": {
+      "total": 2,
+      "open_weight_t1": 0,
+      "open_weight_t2": 2,
+      "frontier": 0
+    },
+    "math": {
+      "total": 3,
+      "open_weight_t1": 0,
+      "open_weight_t2": 0,
+      "frontier": 3
+    },
+    "rust": {
+      "total": 3,
+      "open_weight_t1": 1,
+      "open_weight_t2": 2,
+      "frontier": 0
+    },
+    "ai": {
+      "total": 3,
+      "open_weight_t1": 0,
+      "open_weight_t2": 0,
+      "frontier": 3
+    },
+    "lean4": {
+      "total": 3,
+      "open_weight_t1": 0,
+      "open_weight_t2": 0,
+      "frontier": 3
+    }
+  },
+  "campaign_by_wave": {
+    "1": {
+      "total": 6,
+      "t1": 0,
+      "t2": 3,
+      "frontier": 3
+    },
+    "2": {
+      "total": 6,
+      "t1": 1,
+      "t2": 2,
+      "frontier": 3
+    },
+    "3": {
+      "total": 6,
+      "t1": 0,
+      "t2": 0,
+      "frontier": 6
+    }
+  },
+  "observed_failure_taxonomy": {
+    "math_or_assertion_fail": 19,
+    "import_or_api_hallucination": 3,
+    "timeout_or_truncation": 3,
+    "lean_tactic_or_type_fail": 2,
+    "rust_borrow_or_trait_fail": 1,
+    "syntax_or_parse_error": 1
+  },
+  "recommended_retraining_sampling_weights": {
+    "math_or_assertion_fail": 0.6552,
+    "import_or_api_hallucination": 0.1034,
+    "timeout_or_truncation": 0.1034,
+    "lean_tactic_or_type_fail": 0.069,
+    "rust_borrow_or_trait_fail": 0.0345,
+    "syntax_or_parse_error": 0.0345
+  },
+  "redis_stm_sync": {
+    "reachable": true,
+    "traces_added": 18
+  },
+  "new_v2_2_0_trajectories_harvested": {
+    "from_live_cascade_failures": 29,
+    "from_targeted_drills": 8,
+    "new_sft_rows": 26,
+    "new_dpo_pairs": 37,
+    "new_grpo_groups": 25
+  },
+  "expanded_dream_dataset_totals": {
+    "lora_sft_jepa_x": 104,
+    "lora_sft_gwaya": 102,
+    "lora_sft_gwen": 83,
+    "rl_dpo_cascade_pairs": 115,
+    "rl_grpo_verifier_groups": 55,
+    "dream_combined_stream": 114,
+    "shuffled_negative_control": 104
+  },
+  "architectural_upgrades_for_tonight_v2_2_0": [
+    {
+      "target": "GWAYA Generation Backbone",
+      "root_cause": "Base Qwen/Qwen2.5-3B exhibited ChatML import-loop degeneration on free-form generation despite 0.8434 DPO AUROC.",
+      "action": "Migrate GWAYA generator adapter to locally cached Instruct backbone (Qwen/Qwen3-4B-Instruct-2507 or Qwen/Qwen2.5-1.5B-Instruct) while retaining Qwen2.5-3B P0-DPO as verifier/reranker."
+    },
+    {
+      "target": "JEPA-X 1.5B Turn-1 Multi-Function Reasoning",
+      "root_cause": "1.5B succeeded on focused Rust Turn-1 (CS_2B) but failed multi-function Python/math specs on Turn-1 before 7B repaired them on Turn-2.",
+      "action": "Train JEPA-X v2.2.0 on full multi-function Turn-1 failure -> Turn-2/Frontier verified repair DPO + Reference-Anchored GRPO inside ker(V_0) (max_k=384, prose_delta <= 0.002)."
+    },
+    {
+      "target": "Constructive Lean 4 & Exact Rational Algebra (7B Spot T4 / Gwen)",
+      "root_cause": "Lean 4.34/4.36 core constructive proofs (no Mathlib, no Classical.choice) and exact Fraction/SNF algebra had the highest Frontier escalation rate.",
+      "action": "Run Stage-3 7B NF4 P0-GRPO (`Qwen/Qwen2.5-Coder-7B-Instruct` via Spot T4 auto-poweroff) specifically upweighting `lean_tactic_or_type_fail` and `math_or_assertion_fail` buckets."
+    }
+  ]
+}

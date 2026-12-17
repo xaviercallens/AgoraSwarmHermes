@@ -196,18 +196,29 @@ def acquire_t4_gpu_lease(
     *,
     owner: str,
     lock_path: Path,
-    lease_script: Path = Path("/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py"),
+    lease_script: Path | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Acquire exclusive T4 lease via shared `gpu_lease.py` (if installed) + atomic Disk-2 PID lockfile."""
     _assert_safe_writable_path(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
 
+    if lease_script is None:
+        env_script = os.environ.get("AGORA_GPU_LEASE_SCRIPT")
+        if env_script is None:
+            resolved_script: Path | None = Path("/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py")
+        elif env_script.strip():
+            resolved_script = Path(env_script.strip())
+        else:
+            resolved_script = None
+    else:
+        resolved_script = lease_script
+
     used_script = False
-    if lease_script.is_file():
+    if resolved_script is not None and resolved_script.is_file():
         proc = subprocess.run(
             [
                 "python3",
-                str(lease_script),
+                str(resolved_script),
                 "acquire",
                 "--holder",
                 owner,
@@ -232,8 +243,8 @@ def acquire_t4_gpu_lease(
     try:
         fd = os.open(str(pid_lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError as exc:
-        if used_script:
-            subprocess.run(["python3", str(lease_script), "release", "--holder", owner], check=False, timeout=5)
+        if used_script and resolved_script is not None:
+            subprocess.run(["python3", str(resolved_script), "release", "--holder", owner], check=False, timeout=5)
         raise RuntimeError(f"GPU lease lockfile already held at {pid_lock_path}") from exc
 
     meta = {
@@ -252,9 +263,9 @@ def acquire_t4_gpu_lease(
             if pid_lock_path.exists():
                 pid_lock_path.unlink()
         finally:
-            if used_script:
+            if used_script and resolved_script is not None:
                 subprocess.run(
-                    ["python3", str(lease_script), "release", "--holder", owner],
+                    ["python3", str(resolved_script), "release", "--holder", owner],
                     capture_output=True,
                     text=True,
                     timeout=5,
