@@ -1,0 +1,270 @@
+# Oncology NBI — Tesla T4 GPU & CPU/Mathlib Resource Demand Manifest (2026-12-17)
+# Written by Antigravity / Gemini. Not human-checked. Feedback read: REV-2026-12-14-07.
+# Research only; no clinical, diagnostic, prognostic, or therapeutic claim.
+name: "oncology_t4_gpu_demand_manifest"
+schema_version: "agora.resource_demand.v1"
+date: "2026-12-17"
+research_only: true
+human_checked: false
+source_repository: "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics"
+companion_repositories:
+  - "xaviercallens/HiveMind"
+  - "xaviercallens/AgoraSwarmHermes"
+companion_doc: "docs/ONCOLOGY_T4_GPU_REQUIREMENTS_2026_12_17.md"
+goal_ids: ["G0", "G1", "G2", "G4", "G5"]
+
+pinned_digests:
+  biolm_b2_tasks_sha256: "c3d6ea49770c994c1d6215a44e1ccf27958436c5dce22a94b5c420d0b6fcc3eb"
+  leanlm_oncology_168_sha256: "a6331eff9e1cf535cda9cb5cb60fc908346b6128dee71a6653d880614de6c0c2"
+  cellgemma_v2_probe_sha256: "f04c8de2d042b9fbfe0f41bbb73d9cd6bb156329685843134c76906c5eab250b"
+  verdict_arithmetic_lean_sha256: "0bbb53c3f1720142679702ea34b83808f976d50e106a1090d761d919111c28ff"
+
+hardware_envelope:
+  target_gpu: "NVIDIA Tesla T4 (SM 7.5 Turing)"
+  t4_total_vram_mib: 15360
+  t4_min_free_headroom_mib: 4300
+  t4_max_admitted_mib: 11060
+  bf16_allowed: false
+  cloud_run_min_instances: 0
+  finops_monthly_cap_usd: 150.0
+  incremental_monthly_cost_usd_p1_p2: 0.0
+  exclusive_lease_tool: "/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py"
+  storage_root: "/mnt/disks/disk-socrateai-local-1/agora_control"
+  protected_read_only_prefixes:
+    - "/opt/hivemind/t4/"
+  lean_spec_references:
+    - "AgoraSpec.HardwareFinOpsNightly.vramAdmit"
+    - "AgoraSpec.HardwareFinOpsNightly.t4_vram_headroom_preserved"
+    - "AgoraSpec.HardwareFinOpsNightly.cellgemma_lock_prevents_t4_preemption"
+    - "AgoraSpec.HardwareFinOpsNightly.t4_local_training_requires_unlock_and_headroom"
+
+workloads:
+  - workload_id: "onco-p1-biolm-b2-t4"
+    priority: "P1"
+    status: "READY"
+    owner_approval_required: false
+    requires_gpu: true
+    hardware_class: "tesla_t4_15360"
+    requires_gpu_lease: true
+    sets_cellgemma_lock: false
+    bf16_enabled: false
+    precision: "nf4_4bit_fp16_amp"
+    start_free_vram_mib: 11800
+    peak_vram_mib: 11060
+    floor_4300_mib_compliant: true
+    min_observed_free_vram_mib: 4300
+    max_wall_seconds: 9000
+    outer_queue_hours: 4.0
+    disk_gb_estimate: 10
+    goal_ids: ["G0", "G1", "G4", "G5"]
+    entrypoint: "HiveMind/artifacts/experiments/T4_biolm_b2_oncology_queue.json"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/hivemind_lean4_jepa/"
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/receipts/"
+    dependencies:
+      - "HiveMind#1183 merged (2295a2f5)"
+      - "Oncology#491 merged (e0c876f)"
+      - "AgoraSwarmHermes#11 merged (8097d6b)"
+    kill_criterion: "Reject and do not promote if 5-seed composite <= 85.48, length-deconfounded AUROC < 0.80 (N >= 48), or free T4 VRAM drops below 4,300 MiB."
+    note: "Engineering code model (Qwen2.5-Coder-7B, NBI Plane C); NOT a biological predictor."
+
+  - workload_id: "onco-p1-leanlm-bench-cpu"
+    priority: "P1"
+    status: "READY"
+    owner_approval_required: false
+    requires_gpu: false
+    hardware_class: "cpu_only"
+    requires_gpu_lease: false
+    sets_cellgemma_lock: false
+    bf16_enabled: false
+    precision: "gguf_cpu_num_gpu_0"
+    start_free_vram_mib: 0
+    peak_vram_mib: 0
+    floor_4300_mib_compliant: true
+    min_observed_free_vram_mib: 15360
+    max_wall_seconds: 3600
+    disk_gb_estimate: 8
+    goal_ids: ["G0", "G2", "G4"]
+    entrypoint: "HiveMind/artifacts/experiments/CPU_jepa_leanlm_oncology_bench_queue.json"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/receipts/"
+    dependencies:
+      - "Ollama CPU endpoint :11434 (num_gpu=0)"
+      - "Lake/Mathlib leanprover/lean4:v4.34.1 or v4.34.0-rc2 workspace on Disk 2"
+      - "HiveMind#1192 (41 test_ext of 168 deduplicated tasks)"
+    kill_criterion: "Emit INCONCLUSIVE (never PASS) if reference compilation rate < 80% or lake is absent (exit 2 per E5); keep as Turn-1 drafter only unless b - c >= 5 and exact one-sided McNemar p < 0.05."
+    note: "Lean 4 tactic proposer (NBI Plane C); NOT a proof verifier or biological predictor."
+
+  - workload_id: "onco-p2-biolm-dream-job-5"
+    priority: "P2"
+    status: "READY"
+    owner_approval_required: false
+    requires_gpu: true
+    hardware_class: "tesla_t4_15360_nightly"
+    requires_gpu_lease: true
+    sets_cellgemma_lock: false
+    bf16_enabled: false
+    precision: "nf4_fp16_qlora"
+    start_free_vram_mib: 7800
+    peak_vram_mib: 11060
+    floor_4300_mib_compliant: true
+    min_observed_free_vram_mib: 4300
+    max_wall_seconds: 7200
+    schedule_window_utc: "01:00-06:00"
+    disk_gb_estimate: 8
+    goal_ids: ["G0", "G4", "G5"]
+    entrypoint: "workflows/gcp_t4_gpu_execution_workflow.yaml#dream-job-5-jepa-biolm-7b-ker-v0"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/dream/"
+    dependencies:
+      - "cellGemmaLocked == false (Theorem 5.2)"
+      - "AgoraSwarmHermes#11 merged (8097d6b)"
+    kill_criterion: "Defer immediately if CellGemma lock is active or free VRAM < 4,300 MiB; reject checkpoint failing any of the 5 nightly ratchet gates (||B_i A_i V_0^T||_F >= 1e-6 or shuffled-control margin < 0.08)."
+    note: "Strictly train-only Lesson-I4 pairs (36-pair catalog, post-d3e0aeb)."
+
+  - workload_id: "onco-p2-lean4-gates-cpu"
+    priority: "P2"
+    status: "READY"
+    owner_approval_required: false
+    requires_gpu: false
+    hardware_class: "cpu_only"
+    requires_gpu_lease: false
+    sets_cellgemma_lock: false
+    bf16_enabled: false
+    precision: "lean4_kernel"
+    start_free_vram_mib: 0
+    peak_vram_mib: 0
+    floor_4300_mib_compliant: true
+    min_observed_free_vram_mib: 15360
+    max_wall_seconds: 1800
+    disk_gb_estimate: 4
+    goal_ids: ["G0", "G2"]
+    entrypoint: "Oncology/sim/lean_gate_file.py"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/lean_gates/"
+    dependencies:
+      - "Producer leanprover/lean4:v4.34.1"
+      - "Examiner leanprover/lean4:v4.34.0-rc2 (matches AgoraSwarmHermes/lean4/lean-toolchain)"
+    target_files:
+      stale_reverify:
+        - "lean/VerdictArithmetic.lean"
+      uncovered_initial_gate:
+        - "lean/MethylationInvariance.lean"
+        - "lean/OncoDSL/Core.lean"
+        - "lean/OncoDSL/Data.lean"
+        - "lean/OncoDSL/Examples.lean"
+        - "lean/Geometry/DiscreteRicciAndHodgePrimitives.lean"
+        - "lean/compat_v4341/PersistentHomologyAndPACBayes.lean"
+        - "lean/compat_v4341/RademacherHoeffdingAndStability.lean"
+    kill_criterion: "Exit 2 (not_run) if producer or examiner toolchain is absent; reject any module failing 1 positive + 3 negative controls (N1 sorry, N2 axiom, N3 missing axioms line)."
+    note: "Closes 1 stale gate log (VerdictArithmetic v6 -> v7) and 7 uncovered .lean files."
+
+  - workload_id: "onco-p2-cvode-rebuild-cpu"
+    priority: "P2"
+    status: "READY"
+    owner_approval_required: false
+    requires_gpu: false
+    hardware_class: "cpu_only"
+    requires_gpu_lease: false
+    sets_cellgemma_lock: false
+    bf16_enabled: false
+    precision: "fp64_and_exact_rational"
+    start_free_vram_mib: 0
+    peak_vram_mib: 0
+    floor_4300_mib_compliant: true
+    min_observed_free_vram_mib: 15360
+    max_wall_seconds: 3600
+    disk_gb_estimate: 2
+    goal_ids: ["G0", "G2"]
+    entrypoint: "Oncology/numerics/cvode_switch_dynamics + Oncology/sim/enclosure.py"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/cvode/"
+    dependencies:
+      - "Rust cargo toolchain"
+      - "Offline export of rusty-sundials @ 122b6e8 on Disk 2"
+      - "Python numpy (for optional 1,822 s sim/enclosure.py rerun)"
+    kill_criterion: "Abort and mark NOT_ESTABLISHED if any of the 4 Lean-backed runtime checks (C1-C4) fails or if solver error/tolerance ratio exceeds 10.0."
+    note: "Model equations only; last recorded max error/tol ratio = 7.824 (Tier C prose lemma)."
+
+  - workload_id: "onco-p3-cellgemma-16bit-v2"
+    priority: "P3"
+    status: "PAUSED_OWNER_GATED"
+    owner_approval_required: true
+    requires_gpu: true
+    hardware_class: "tesla_t4_waiver_or_24gib_spot"
+    requires_gpu_lease: true
+    sets_cellgemma_lock: true
+    bf16_enabled: false
+    precision: "fp16_only_4bit_failed"
+    start_free_vram_mib: 14360
+    peak_vram_mib: 12387
+    floor_4300_mib_compliant: false
+    min_observed_free_vram_mib: 2973
+    waiver_floor_mib: 1000
+    four_bit_fidelity_r: 0.359
+    four_bit_fidelity_gate: 0.95
+    max_wall_seconds: 3600
+    disk_gb_estimate: 20
+    goal_ids: ["G0", "G4"]
+    entrypoint: "Oncology/orgacell/t4_handoff/cellgemma_v2_t4_blend_gating_probe.py"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/cellgemma/"
+    dependencies:
+      - "Explicit owner approval: either T4 floor waiver (4,300 -> 1,000 MiB) or >= 24 GiB Spot GPU + d1_cost_estimate.py"
+      - "google/cellgemma-e4b (commit 6212145e, 16-bit weights)"
+    kill_criterion: "Abort if free T4 VRAM drops below 1,000 MiB (under Option A waiver); keep CellGemma blend weight at 0 wherever the nested 5-fold validation guard fails."
+    note: "Covers T4-Exp 1-3 (shrinkage blend, zero-label gating, temperature sweep + 1-pass Ridge). 4-bit FAILED fidelity (r=0.359 < 0.95)."
+
+  - workload_id: "onco-p3-cellgemma-latent-probe"
+    priority: "P3"
+    status: "PAUSED_OWNER_GATED"
+    owner_approval_required: true
+    requires_gpu: true
+    hardware_class: "tesla_t4_waiver_or_24gib_spot"
+    requires_gpu_lease: true
+    sets_cellgemma_lock: true
+    bf16_enabled: false
+    precision: "fp16_only_4bit_failed"
+    start_free_vram_mib: 14360
+    peak_vram_mib: 12387
+    floor_4300_mib_compliant: false
+    min_observed_free_vram_mib: 2973
+    waiver_floor_mib: 1000
+    four_bit_fidelity_r: 0.359
+    four_bit_fidelity_gate: 0.95
+    max_wall_seconds: 900
+    disk_gb_estimate: 5
+    goal_ids: ["G0", "G4"]
+    entrypoint: "Oncology/sim/cellgemma_latent_probe.py"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/cellgemma/"
+    dependencies:
+      - "Explicit owner approval (same Option A waiver or >= 24 GiB Spot GPU as onco-p3-cellgemma-16bit-v2)"
+    kill_criterion: "Retain hashed char 3-gram text baseline (rho = 0.094) and close latent branch if Spearman rho fails to beat 0.094 with 95% CI > 0."
+    note: "Prior run reached rho = +0.046 (PASS vs chance, below 0.094 text-only rival)."
+
+  - workload_id: "onco-p4-orgacell-gpu-phase2"
+    priority: "P4"
+    status: "NOT_READY"
+    owner_approval_required: true
+    requires_gpu: true
+    hardware_class: "tesla_t4_15360_future"
+    requires_gpu_lease: true
+    sets_cellgemma_lock: false
+    bf16_enabled: false
+    precision: "fp32_fp64_no_bf16"
+    start_free_vram_mib: 8000
+    peak_vram_mib: 8000
+    floor_4300_mib_compliant: true
+    min_observed_free_vram_mib: 4300
+    max_wall_seconds: 1800
+    disk_gb_estimate: 4
+    goal_ids: ["G0", "G4"]
+    entrypoint: "Oncology/orgacell/gpu_backend.py"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/orgacell/"
+    dependencies:
+      - "orgacell/gpu_backend.py merged to Oncology origin/main (not yet present)"
+      - "CPU/GPU parity max_abs_diff < 1e-5 on 7x7 reference complex"
+    kill_criterion: "Block PR/run if orgacell/gpu_backend.py is not merged on main or if deterministic CPU/GPU parity max_abs_diff >= 1e-5."
+    note: "Estimated VRAM only; not eligible for dispatch until Phase 2 handoff gate clears."
