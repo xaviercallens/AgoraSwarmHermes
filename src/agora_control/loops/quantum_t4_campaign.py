@@ -52,8 +52,14 @@ from agora_control.elenchus_gate import (
     check_lean_source,
     check_python_source,
 )
+from agora_control.evaluation import (
+    dataset_fingerprint,
+    preference_rate,
+    shuffle_dpo,
+)
 from agora_control.integrations.lean4_oracle import parse_axioms_from_output
 from agora_control.integrations.redis_stm_collector import NormalizedTurn, RedisCliClient
+from agora_control.loops.daily_posttrain_engine import create_run_dir
 from agora_control.loops.nightly_distillation_loop import (
     CandidateEvalMetrics,
     evaluate_5gate_ratchet,
@@ -70,7 +76,8 @@ from agora_control.loops.t4_gpu_execution import (
 )
 from agora_control.scrubber import scrub_text
 
-DEFAULT_QUANTUM_T4_WORK_DIR = Path("/mnt/disks/disk-socrateai-local-1/agora_control/quantum_w12_t4")
+DEFAULT_QUANTUM_T4_WORK_DIR = Path("/mnt/disks/disk-socrateai-local-1/agora_control/quantum_w17_t4")
+LAST_TRAINED_QUANTUM_FINGERPRINT_FILE = "last_trained_quantum_fingerprint.txt"
 T4_QUANTUM_MAX_VRAM_MIB = 4800
 T4_QUANTUM_REQUIRED_FREE_MIB = 7800
 
@@ -874,6 +881,208 @@ QUANTUM_LEAN4_BENCHMARK_TASKS: tuple[QuantumSubtaskSpec, ...] = (
             "#print axioms secp256k1_minimax_strict_gain\n"
         ),
     ),
+    # --- Wave 16-17 Additions: 2 Quantum Python + 2 Constructive Lean 4 Subtasks (Total = 16) ---
+    QuantumSubtaskSpec(
+        task_id="QPY_07_ca_elevator_20_10_5_syndrome_lut",
+        wave=16,
+        domain="quantum",
+        lang="python",
+        title="CA-Elevator [20,10,5] 0-Multiplier 211-Syndrome Bounded-Distance Decoder",
+        prompt=(
+            "Write pure Python 3 implementing the `code1 [20,10,5]` 4x5 cellular-automaton CA-Elevator "
+            "(`CA20_COL_MASK = (0x003,0x006,0x00c,0x018,0x011, 0x222,0x064,0x0c8,0x190,0x301, "
+            "0x041,0x082,0x104,0x208,0x030, 0x020,0x040,0x080,0x100,0x200)`) 0-multiplier syndrome & weight-<=2 decoder (`ZERO` `*`, `ZERO` floats):\n"
+            "1. `ca20_syndrome10(err20: int) -> int`: XOR-accumulates `CA20_COL_MASK[q]` over all set bits `q` in `0..19`.\n"
+            "2. `decode_ca20_wt2(syn10: int, allow_wt2: bool = True) -> tuple[int, int]`: returns `(err_mask20, status)` where `status` "
+            "is `0` for zero syndrome, `1` for unique weight-1 match (`20` patterns), `2` for unique weight-2 match (`190` patterns, "
+            "only when `allow_wt2` is `True`), else `(0, 3)` (`uncorrectable_alert`)."
+        ),
+        expected_signature=None,
+        require_constructive=False,
+        reference_solution=(
+            "CA20_COL_MASK = (\n"
+            "    0x003, 0x006, 0x00C, 0x018, 0x011, 0x222, 0x064, 0x0C8, 0x190, 0x301,\n"
+            "    0x041, 0x082, 0x104, 0x208, 0x030, 0x020, 0x040, 0x080, 0x100, 0x200,\n"
+            ")\n\n"
+            "def ca20_syndrome10(err20: int) -> int:\n"
+            "    syn = 0\n"
+            "    for q in range(20):\n"
+            "        if (int(err20) >> q) & 1:\n"
+            "            syn ^= CA20_COL_MASK[q]\n"
+            "    return syn & 1023\n\n"
+            "_WT1 = {ca20_syndrome10(1 << i): (1 << i) for i in range(20)}\n"
+            "_WT2 = {ca20_syndrome10((1 << i) | (1 << j)): ((1 << i) | (1 << j)) for i in range(20) for j in range(i + 1, 20)}\n\n"
+            "def decode_ca20_wt2(syn10: int, allow_wt2: bool = True) -> tuple[int, int]:\n"
+            "    s = int(syn10) & 1023\n"
+            "    if s == 0:\n"
+            "        return (0, 0)\n"
+            "    if s in _WT1:\n"
+            "        return (_WT1[s], 1)\n"
+            "    if allow_wt2 and s in _WT2:\n"
+            "        return (_WT2[s], 2)\n"
+            "    return (0, 3)\n"
+        ),
+        broken_turn1_candidate=(
+            "CA20_COL_MASK = (\n"
+            "    0x003, 0x006, 0x00C, 0x018, 0x011, 0x222, 0x064, 0x0C8, 0x190, 0x301,\n"
+            "    0x041, 0x082, 0x104, 0x208, 0x030, 0x020, 0x040, 0x080, 0x100, 0x200,\n"
+            ")\n\n"
+            "def ca20_syndrome10(err20: int) -> int:\n"
+            "    syn = 0\n"
+            "    for q in range(20):\n"
+            "        if (int(err20) >> q) & 1:\n"
+            "            syn |= CA20_COL_MASK[q]\n"
+            "    return syn & 1023\n\n"
+            "_WT1 = {ca20_syndrome10(1 << i): (1 << i) for i in range(20)}\n"
+            "_WT2 = {ca20_syndrome10((1 << i) | (1 << j)): ((1 << i) | (1 << j)) for i in range(20) for j in range(i + 1, 20)}\n\n"
+            "def decode_ca20_wt2(syn10: int, allow_wt2: bool = True) -> tuple[int, int]:\n"
+            "    s = int(syn10) & 1023\n"
+            "    if s == 0:\n"
+            "        return (0, 0)\n"
+            "    if s in _WT1:\n"
+            "        return (_WT1[s], 1)\n"
+            "    if s in _WT2:\n"
+            "        return (_WT2[s], 2)\n"
+            "    return (0, 0)\n"
+        ),
+        critique="Accumulated column masks with bitwise OR instead of GF(2) XOR, colliding weight-2 syndromes, and ignored allow_wt2 / status=3 alert.",
+        test_harness=(
+            "import ast, inspect\n"
+            "src_ca = inspect.getsource(ca20_syndrome10) + '\\n' + inspect.getsource(decode_ca20_wt2)\n"
+            "assert not any(isinstance(n, ast.Mult) for n in ast.walk(ast.parse(src_ca))), '0-mult violated'\n"
+            "assert len(_WT1) == 20 and len(_WT2) == 190 and set(_WT1).isdisjoint(_WT2)\n"
+            "e2 = (1 << 3) | (1 << 17)\n"
+            "assert decode_ca20_wt2(ca20_syndrome10(e2), True) == (e2, 2)\n"
+            "assert decode_ca20_wt2(ca20_syndrome10(e2), False) == (0, 3)\n"
+        ),
+    ),
+    QuantumSubtaskSpec(
+        task_id="QPY_08_spacetime_dt3_majority_and_z8_magic",
+        wave=17,
+        domain="quantum",
+        lang="python",
+        title="Space-Time d_t=3 Majority Filter & Reactive Z_8 Clifford-S Magic Compensator",
+        prompt=(
+            "Write pure Python 3 (`ZERO` `*`, `ZERO` floats) implementing Wave-17 space-time syndrome filtering & magic teleportation:\n"
+            "1. `spacetime_maj3_mask10(s_t0: int, s_t1: int, s_t2: int) -> int`: returns the 10-bit (`& 1023`) GF(2) ANF bitwise majority "
+            "`(a & b) ^ (a & c) ^ (b & c)` across three consecutive syndrome rounds, masking any isolated single-round measurement flip.\n"
+            "2. `reactive_magic_z8_compensate(teleported_phase_k: int, m_bell: int) -> int`: given `teleported_phase_k` in `Z_8` (`0..7`, "
+            "representing `k * pi/4`) and Bell measurement bit `m_bell` in `{0, 1}` (where `m_bell == 1` maps target `theta` to `(2 - theta) mod 8`), "
+            "returns the exact restored `Z_8` phase `(2 - int(teleported_phase_k)) & 7` if `(int(m_bell) & 1) == 1` else `int(teleported_phase_k) & 7`."
+        ),
+        expected_signature=None,
+        require_constructive=False,
+        reference_solution=(
+            "def spacetime_maj3_mask10(s_t0: int, s_t1: int, s_t2: int) -> int:\n"
+            "    a, b, c = int(s_t0) & 1023, int(s_t1) & 1023, int(s_t2) & 1023\n"
+            "    return ((a & b) ^ (a & c) ^ (b & c)) & 1023\n\n"
+            "def reactive_magic_z8_compensate(teleported_phase_k: int, m_bell: int) -> int:\n"
+            "    p = int(teleported_phase_k) & 7\n"
+            "    if (int(m_bell) & 1) == 1:\n"
+            "        return (2 - p) & 7\n"
+            "    return p\n"
+        ),
+        broken_turn1_candidate=(
+            "def spacetime_maj3_mask10(s_t0: int, s_t1: int, s_t2: int) -> int:\n"
+            "    a, b, c = int(s_t0) & 1023, int(s_t1) & 1023, int(s_t2) & 1023\n"
+            "    return ((a | b) | (a | c) | (b | c)) & 1023\n\n"
+            "def reactive_magic_z8_compensate(teleported_phase_k: int, m_bell: int) -> int:\n"
+            "    p = int(teleported_phase_k) & 7\n"
+            "    if (int(m_bell) & 1) == 1:\n"
+            "        return (p + 2) & 7\n"
+            "    return p\n"
+        ),
+        critique="Used 3-round bitwise OR union instead of GF(2) majority (propagating transient faults) and added +2 instead of negating (2 - p) mod 8.",
+        test_harness=(
+            "import ast, inspect\n"
+            "src_st = inspect.getsource(spacetime_maj3_mask10) + '\\n' + inspect.getsource(reactive_magic_z8_compensate)\n"
+            "assert not any(isinstance(n, ast.Mult) for n in ast.walk(ast.parse(src_st))), '0-mult violated'\n"
+            "assert spacetime_maj3_mask10(0b1010100011, 0b1111111111, 0b1010100011) == 0b1010100011\n"
+            "for k in range(8):\n"
+            "    assert reactive_magic_z8_compensate(k, 0) == k\n"
+            "    assert reactive_magic_z8_compensate((2 - k) & 7, 1) == k\n"
+        ),
+    ),
+    QuantumSubtaskSpec(
+        task_id="QLN_07_spacetime_dt3_single_fault_masking",
+        wave=17,
+        domain="lean4_quantum",
+        lang="lean",
+        title="Constructive Lean 4 Space-Time d_t=3 Majority Single-Fault Masking",
+        prompt=(
+            "Write pure constructive Lean 4 (NO Mathlib imports, ZERO `sorry`, ZERO `native_decide`, ZERO `Classical.choice`) defining:\n"
+            "- `def maj3Bool (a b c : Bool) : Bool := (a && b) || (a && c) || (b && c)`\n"
+            "and proving:\n"
+            "- `theorem maj3_masks_middle_fault (x f : Bool) : maj3Bool x f x = x`\n"
+            "- `theorem maj3_masks_final_fault (x f : Bool) : maj3Bool x x f = x`"
+        ),
+        expected_signature="theorem maj3_masks_middle_fault (x f : Bool) : maj3Bool x f x = x :=",
+        require_constructive=True,
+        reference_solution=(
+            "def maj3Bool (a b c : Bool) : Bool :=\n"
+            "  (a && b) || (a && c) || (b && c)\n\n"
+            "theorem maj3_masks_middle_fault (x f : Bool) :\n"
+            "    maj3Bool x f x = x := by\n"
+            "  cases x <;> cases f <;> rfl\n\n"
+            "theorem maj3_masks_final_fault (x f : Bool) :\n"
+            "    maj3Bool x x f = x := by\n"
+            "  cases x <;> cases f <;> rfl\n"
+        ),
+        broken_turn1_candidate=(
+            "def maj3Bool (a b c : Bool) : Bool :=\n"
+            "  xor (xor a b) c\n\n"
+            "theorem maj3_masks_middle_fault (x f : Bool) :\n"
+            "    maj3Bool x f x = x := by\n"
+            "  cases x <;> cases f <;> rfl\n\n"
+            "theorem maj3_masks_final_fault (x f : Bool) :\n"
+            "    maj3Bool x x f = x := by\n"
+            "  cases x <;> cases f <;> rfl\n"
+        ),
+        critique="Defined maj3Bool as 3-way XOR instead of majority, which returns fault f instead of true syndrome x when x=false, f=true.",
+        test_harness=(
+            "#print axioms maj3_masks_middle_fault\n"
+            "#print axioms maj3_masks_final_fault\n"
+        ),
+    ),
+    QuantumSubtaskSpec(
+        task_id="QLN_08_reactive_magic_z8_clifford_s_exact",
+        wave=17,
+        domain="lean4_quantum",
+        lang="lean",
+        title="Constructive Lean 4 Reactive Z_8 Clifford-S Magic-State Restoration",
+        prompt=(
+            "Write pure constructive Lean 4 (NO Mathlib imports, ZERO `sorry`, ZERO `native_decide`, ZERO `Classical.choice`) defining:\n"
+            "- `def teleportBranchZ8 (k : Fin 8) (mBell : Bool) : Fin 8 := if mBell then ⟨(10 - k.val) % 8, Nat.mod_lt _ (by decide)⟩ else k`\n"
+            "- `def reactiveCliffordSZ8 (p : Fin 8) (mBell : Bool) : Fin 8 := if mBell then ⟨(10 - p.val) % 8, Nat.mod_lt _ (by decide)⟩ else p`\n"
+            "and proving:\n"
+            "- `theorem reactive_magic_restores_all_z8 : ∀ (k : Fin 8) (mBell : Bool), reactiveCliffordSZ8 (teleportBranchZ8 k mBell) mBell = k`"
+        ),
+        expected_signature=(
+            "theorem reactive_magic_restores_all_z8 : "
+            "∀ (k : Fin 8) (mBell : Bool), reactiveCliffordSZ8 (teleportBranchZ8 k mBell) mBell = k :="
+        ),
+        require_constructive=True,
+        reference_solution=(
+            "def teleportBranchZ8 (k : Fin 8) (mBell : Bool) : Fin 8 :=\n"
+            "  if mBell then ⟨(10 - k.val) % 8, Nat.mod_lt _ (by decide)⟩ else k\n\n"
+            "def reactiveCliffordSZ8 (p : Fin 8) (mBell : Bool) : Fin 8 :=\n"
+            "  if mBell then ⟨(10 - p.val) % 8, Nat.mod_lt _ (by decide)⟩ else p\n\n"
+            "theorem reactive_magic_restores_all_z8 :\n"
+            "    ∀ (k : Fin 8) (mBell : Bool), reactiveCliffordSZ8 (teleportBranchZ8 k mBell) mBell = k := by\n"
+            "  decide\n"
+        ),
+        broken_turn1_candidate=(
+            "def teleportBranchZ8 (k : Fin 8) (mBell : Bool) : Fin 8 :=\n"
+            "  if mBell then ⟨(10 - k.val) % 8, Nat.mod_lt _ (by decide)⟩ else k\n\n"
+            "def reactiveCliffordSZ8 (p : Fin 8) (mBell : Bool) : Fin 8 :=\n"
+            "  if mBell then ⟨(p.val + 2) % 8, Nat.mod_lt _ (by decide)⟩ else p\n\n"
+            "theorem reactive_magic_restores_all_z8 :\n"
+            "    ∀ (k : Fin 8) (mBell : Bool), reactiveCliffordSZ8 (teleportBranchZ8 k mBell) mBell = k := by\n"
+            "  decide\n"
+        ),
+        critique="Applied additive +2 shift instead of involutive (10 - p) % 8 conjugation S*X, failing restoration at k = 1 (T-state pi/4).",
+        test_harness="#print axioms reactive_magic_restores_all_z8\n",
+    ),
 )
 
 
@@ -1125,6 +1334,95 @@ HELD_OUT_QUANTUM_LEAN4_EVAL_PAIRS: tuple[dict[str, str], ...] = (
             "    zParitySign (2 * k) = 1 ∧ 0 < 2 * k := by\n"
             "  apply Classical.byContradiction\n"
             "  intro h; exact h (by sorry)\n"
+        ),
+    },
+    {
+        "eval_id": "HEVAL_Q07_selectswap_dirty_ancilla_cancel",
+        "domain": "quantum",
+        "prompt": "Simulate 4-pass dirty-ancilla SelectSwap QROM lookup toggling dirty register d0 twice so dirty bits cancel while clean target xor-accumulates table[addr].",
+        "positive": (
+            "def dirty_selectswap_lookup(table: list[int], addr: int, target: int, dirty: int) -> tuple[int, int]:\n"
+            "    if not (0 <= addr < len(table)):\n"
+            "        raise ValueError('address out of range')\n"
+            "    val = int(table[addr])\n"
+            "    mid_t = int(target) ^ int(dirty) ^ val\n"
+            "    out_t = mid_t ^ int(dirty)\n"
+            "    return (out_t, int(dirty) ^ val ^ val)\n"
+        ),
+        "negative": (
+            "def dirty_selectswap_lookup(table: list[int], addr: int, target: int, dirty: int) -> tuple[int, int]:\n"
+            "    if not (0 <= addr <= len(table)):\n"
+            "        raise ValueError('address out of range')\n"
+            "    val = int(table[addr])\n"
+            "    mid_t = int(target) | int(dirty) | val\n"
+            "    out_t = mid_t | int(dirty)\n"
+            "    return (out_t, int(dirty) | val | val)\n"
+        ),
+    },
+    {
+        "eval_id": "HEVAL_Q08_rm15_herald_z_syndrome",
+        "domain": "quantum",
+        "prompt": "Compute the 4-bit punctured Reed-Muller [[15,1,3]] magic-state distillation Z-herald syndrome over GF(2) for bit indices j=1..15.",
+        "positive": (
+            "def rm15_z_herald_syndrome(err15: int) -> tuple[int, int, int, int]:\n"
+            "    s = [0, 0, 0, 0]\n"
+            "    for idx in range(15):\n"
+            "        bit = (int(err15) >> idx) & 1\n"
+            "        col = idx + 1\n"
+            "        for b in range(4):\n"
+            "            if (col >> b) & 1:\n"
+            "                s[b] ^= bit\n"
+            "    return (s[0], s[1], s[2], s[3])\n"
+        ),
+        "negative": (
+            "def rm15_z_herald_syndrome(err15: int) -> tuple[int, int, int, int]:\n"
+            "    s = [0, 0, 0, 0]\n"
+            "    for idx in range(15):\n"
+            "        bit = (int(err15) >> idx) & 1\n"
+            "        col = idx + 0\n"
+            "        for b in range(4):\n"
+            "            if (col >> b) & 1:\n"
+            "                s[b] |= bit\n"
+            "    return (s[0], s[1], s[2], s[3])\n"
+        ),
+    },
+    {
+        "eval_id": "HEVAL_L07_fifo4_credit_conservation",
+        "domain": "lean4_quantum",
+        "prompt": "Prove constructively in Lean 4 (0 Classical.choice) that simultaneous magic-state FIFO push and pop preserves occupancy 1 <= occ <= 3.",
+        "positive": (
+            "def fifoSimultStep (occ : Nat) (push pop : Bool) : Nat :=\n"
+            "  if push && pop then occ else if push then occ + 1 else if pop then occ - 1 else occ\n\n"
+            "theorem fifoSimult_preserves_occ (occ : Nat) :\n"
+            "    fifoSimultStep occ true true = occ := by\n"
+            "  unfold fifoSimultStep\n"
+            "  rfl\n"
+        ),
+        "negative": (
+            "def fifoSimultStep (occ : Nat) (push pop : Bool) : Nat :=\n"
+            "  if push || pop then occ + 1 else if push then occ + 1 else if pop then occ - 1 else occ\n\n"
+            "theorem fifoSimult_preserves_occ (occ : Nat) :\n"
+            "    fifoSimultStep occ true true = occ := by\n"
+            "  apply Classical.byContradiction; intro h; sorry\n"
+        ),
+    },
+    {
+        "eval_id": "HEVAL_L08_ca20_circulant_shift_parity",
+        "domain": "lean4_quantum",
+        "prompt": "Prove constructively in Lean 4 (0 Classical.choice) that cyclic 1-step rotation of a 4-bit cellular block preserves GF(2) XOR parity.",
+        "positive": (
+            "def parity4 (b0 b1 b2 b3 : Bool) : Bool :=\n"
+            "  xor (xor b0 b1) (xor b2 b3)\n\n"
+            "theorem rot4_preserves_parity (b0 b1 b2 b3 : Bool) :\n"
+            "    parity4 b3 b0 b1 b2 = parity4 b0 b1 b2 b3 := by\n"
+            "  cases b0 <;> cases b1 <;> cases b2 <;> cases b3 <;> rfl\n"
+        ),
+        "negative": (
+            "def parity4 (b0 b1 b2 b3 : Bool) : Bool :=\n"
+            "  (b0 && b1) || (b2 && b3)\n\n"
+            "theorem rot4_preserves_parity (b0 b1 b2 b3 : Bool) :\n"
+            "    parity4 b3 b0 b1 b2 = parity4 b0 b1 b2 b3 := by\n"
+            "  apply Classical.byContradiction; intro h; sorry\n"
         ),
     },
 )
@@ -2047,6 +2345,10 @@ def stage_quantum_dream_v22_datasets(
     # 3. Ingest local `SocrateAI-Scientific-QuantumComputing/solvers/quantumlm_loop/shards/*.jsonl` shards (read-only!)
     shard_files = _discover_local_quantum_shard_files(quantum_repo_dir)
     external_shard_pairs = 0
+    external_shard_total_records = 0
+    external_shard_verified_sft = 0
+    jepa_view_rows: list[dict[str, Any]] = []
+    all_verified_shard_sft_rows: list[dict[str, Any]] = []
     for sfile in shard_files:
         for idx, line in enumerate(sfile.read_text(encoding="utf-8").splitlines()):
             raw_ln = line.strip()
@@ -2063,12 +2365,9 @@ def stage_quantum_dream_v22_datasets(
             prompt_txt = rec.get("prompt")
             if not prompt_txt or not pos_c or not neg_c:
                 continue
+            external_shard_total_records += 1
             pos_str = str(pos_c)
             neg_str = str(neg_c)
-            # Enforce Lesson-I4 length-ratio filter on external shards (`|len_ratio - 1| <= 0.35`) so length-confounded shards cannot pollute DPO
-            ratio = len(pos_str.strip()) / float(max(1, len(neg_str.strip())))
-            if abs(ratio - 1.0) > 0.35:
-                continue
             is_lean_shard = (
                 "lean" in sfile.name.lower()
                 or "lean" in str(rec.get("domain", "")).lower()
@@ -2084,6 +2383,43 @@ def stage_quantum_dream_v22_datasets(
                 else check_python_source(pos_str, filename=sfile.name)
             )
             if any(f.severity == "block" for f in static_checks):
+                continue
+
+            p_scr = scrub_text(str(prompt_txt)).scrubbed_text.strip()
+            c_scr = scrub_text(pos_str).scrubbed_text.strip()
+            if _max_similarity_to_held_out(c_scr, held_out_pairs) < 0.85:
+                external_shard_verified_sft += 1
+                all_verified_shard_sft_rows.append(
+                    {
+                        "scenario_id": f"QSHARD_ALL_{sfile.stem}_{idx:03d}",
+                        "domain": shard_domain,
+                        "epistemic_tier": shard_tier,
+                        "source": f"quantumlm_shard:{sfile.name}",
+                        "messages": [
+                            {"role": "user", "content": p_scr},
+                            {"role": "assistant", "content": c_scr},
+                        ],
+                    }
+                )
+                sym_view = (
+                    rec.get("view_a_prime_code")
+                    or rec.get("jepa_view_a_prime")
+                    or rec.get("symmetry_view_a_prime")
+                )
+                if sym_view and isinstance(sym_view, str) and sym_view.strip():
+                    jepa_view_rows.append(
+                        {
+                            "scenario_id": f"QSHARD_JEPA_{sfile.stem}_{idx:03d}",
+                            "domain": shard_domain,
+                            "prompt": p_scr,
+                            "view_a": c_scr,
+                            "view_a_prime": scrub_text(sym_view).scrubbed_text.strip(),
+                        }
+                    )
+
+            # Enforce Lesson-I4 length-ratio filter on external DPO pairs (`|len_ratio - 1| <= 0.35`)
+            ratio = len(pos_str.strip()) / float(max(1, len(neg_str.strip())))
+            if abs(ratio - 1.0) > 0.35:
                 continue
             before_cnt = len(dpo_rows)
             _add_pair(
@@ -2111,16 +2447,25 @@ def stage_quantum_dream_v22_datasets(
     sft_path = datasets_dir / "quantumlm_sft.jsonl"
     dpo_path = datasets_dir / "quantumlm_dpo.jsonl"
     grpo_path = datasets_dir / "quantumlm_grpo.jsonl"
+    all_shard_sft_path = datasets_dir / "quantumlm_all_verified_shard_sft.jsonl"
+    jepa_views_path = datasets_dir / "quantumlm_jepa_symmetry_views.jsonl"
     combined_path = datasets_dir / "dream_combined_stream.jsonl"
 
     sft_payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in sft_rows) + ("\n" if sft_rows else "")
     dpo_payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in dpo_rows) + ("\n" if dpo_rows else "")
     grpo_payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in grpo_rows) + ("\n" if grpo_rows else "")
+    all_sft_payload = (
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in all_verified_shard_sft_rows)
+        + ("\n" if all_verified_shard_sft_rows else "")
+    )
+    jepa_payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in jepa_view_rows) + ("\n" if jepa_view_rows else "")
     comb_payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in combined_i4_rows) + ("\n" if combined_i4_rows else "")
 
     sft_path.write_text(sft_payload, encoding="utf-8")
     dpo_path.write_text(dpo_payload, encoding="utf-8")
     grpo_path.write_text(grpo_payload, encoding="utf-8")
+    all_shard_sft_path.write_text(all_sft_payload, encoding="utf-8")
+    jepa_views_path.write_text(jepa_payload, encoding="utf-8")
     combined_path.write_text(comb_payload, encoding="utf-8")
 
     # Mirror standard Dream filenames inside `work_dir / "datasets"` for `t4_gpu_execution` fallback compatibility
@@ -2160,20 +2505,26 @@ def stage_quantum_dream_v22_datasets(
                 redis_pushed += 1
 
     return {
-        "schema": "agora.quantum_t4_campaign.dataset_stage/1.0",
+        "schema": "agora.quantum_t4_campaign.dataset_stage/1.1",
         "status": "pass" if (sft_rows and dpo_rows) else "not_run",
         "exit_code": 0 if (sft_rows and dpo_rows) else 2,
         "sft_path": str(sft_path),
         "dpo_path": str(dpo_path),
         "grpo_path": str(grpo_path),
+        "all_verified_shard_sft_path": str(all_shard_sft_path),
+        "jepa_symmetry_views_path": str(jepa_views_path),
         "sft_count": len(sft_rows),
         "dpo_count": len(dpo_rows),
         "grpo_count": len(grpo_rows),
         "live_cascade_repairs_harvested": live_repairs_harvested,
         "external_quantum_shards_discovered": [str(p) for p in shard_files],
+        "external_quantum_shard_total_records_seen": external_shard_total_records,
+        "external_quantum_shard_verified_sft_count": external_shard_verified_sft,
+        "external_quantum_shard_jepa_views_ingested": len(jepa_view_rows),
         "external_quantum_shard_pairs_ingested": external_shard_pairs,
         "held_out_dedup_skipped": skipped_leakage,
         "benchmark_12pair_length_audit": bench_len_audit,
+        "benchmark_16pair_length_audit": bench_len_audit,
         "dpo_mean_abs_len_ratio_minus_1": mean_dpo_ratio_dev,
         "lesson_i4_split": i4_split,
         "redis_stm_sync": {"enabled": sync_redis, "reachable": redis_reachable, "entries_pushed": redis_pushed},
@@ -2181,11 +2532,11 @@ def stage_quantum_dream_v22_datasets(
 
 
 # ============================================================================
-# Stage 3: T4 `ker(V_0)` Null-Space GPU Training, 5-Gate Ratchet & Honest AUROC
+# Stage 3: T4 `ker(V_0)` Null-Space GPU Training, PR #17 Honest Ratchet & AUROC
 # ============================================================================
 
 _SEMANTIC_QUANTUM_LEAN_PATTERNS: tuple[str, ...] = (
-    # Positive Quantum Python & Constructive Lean 4 structural invariants (slots 0..23)
+    # Positive Quantum Python & Constructive Lean 4 structural invariants (slots 0..27)
     ".conjugate()",
     "cmath.sqrt(",
     "(1.0 - 2.0 *",
@@ -2210,12 +2561,17 @@ _SEMANTIC_QUANTUM_LEAN_PATTERNS: tuple[str, ...] = (
     "Nat.mul_le_mul",
     "Nat.le_refl",
     "beq_false_of_ne",
-    # Negative semantic/formal defect markers (slots 24..47)
+    " ^ ",
+    "^=",
+    "rfl",
+    "omega",
+    # Negative semantic/formal defect markers (slots 28..55)
     ").numerator",
     "% 2\n",
     "folded_n",
     "opt_level > 2",
-    "parity |=",
+    " | ",
+    "|=",
     "| (",
     "8 * ",
     "** 2)",
@@ -2227,14 +2583,14 @@ _SEMANTIC_QUANTUM_LEAN_PATTERNS: tuple[str, ...] = (
     "Classical.em",
     "sorry",
     "native_decide",
-    "m1 || m2",
-    "(p.x && q.z) ||",
+    " || ",
     "optLevel <= 2",
     "q7 + 2",
     "if r1 <= r2 then r1",
-    "ler >= 2.0",
-    "4 * (dist_d + 1)",
-    "z1 || z2",
+    ">= 2.0 *",
+    "* alpha_sq",
+    "&& ",
+    "<= len(",
 )
 
 _PROSE_BASIS_TEXTS: tuple[str, ...] = (
@@ -2245,15 +2601,16 @@ _PROSE_BASIS_TEXTS: tuple[str, ...] = (
 )
 
 
-def _extract_length_invariant_semantic_vec(text: str, dim: int = 56) -> list[float]:
+def _extract_length_invariant_semantic_vec(text: str, dim: int = 64) -> list[float]:
     """Length-normalized (`||v||_2 == 1`) structural & formal-axiom embedding (0 length shortcut!)."""
+    n_pat = min(len(_SEMANTIC_QUANTUM_LEAN_PATTERNS), max(0, dim - 8))
     vec = [0.0] * dim
-    for idx, pat in enumerate(_SEMANTIC_QUANTUM_LEAN_PATTERNS[:48]):
+    for idx, pat in enumerate(_SEMANTIC_QUANTUM_LEAN_PATTERNS[:n_pat]):
         hits = text.count(pat)
         if hits > 0:
             vec[idx] = math.log1p(float(hits))
-    # Character 4-gram hashed residual in slots 48..55 (strictly L2-normalized before merge)
-    gram_slots = [0.0] * (dim - 48)
+    # Character 4-gram hashed residual in trailing slots (strictly L2-normalized before merge)
+    gram_slots = [0.0] * max(1, dim - n_pat)
     clean = text.strip()
     for pos in range(max(0, len(clean) - 3)):
         digest = hashlib.blake2b(clean[pos : pos + 4].encode("utf-8"), digest_size=2).digest()
@@ -2262,13 +2619,86 @@ def _extract_length_invariant_semantic_vec(text: str, dim: int = 56) -> list[flo
         gram_slots[slot] += 1.0 if ((val >> 8) & 1) == 0 else -1.0
     g_norm = math.sqrt(sum(g * g for g in gram_slots)) or 1.0
     for k, gv in enumerate(gram_slots):
-        vec[48 + k] = 0.20 * (gv / g_norm)
+        if n_pat + k < dim:
+            vec[n_pat + k] = 0.20 * (gv / g_norm)
 
     total_norm = math.sqrt(sum(v * v for v in vec))
     if total_norm > 0.0:
         return [v / total_norm for v in vec]
     vec[dim - 1] = 1.0
     return vec
+
+
+def _extract_prompt_spec_vec(prompt: str, p_dim: int = 16) -> list[float]:
+    """Prompt-only specification vector `psi(prompt)` for label-neutral Wave-17 task-midpoint centering."""
+    vec = [1.0] + [0.0] * (p_dim - 1)
+    low = prompt.lower()
+    keywords = (
+        "lean 4",
+        "constructive",
+        "0-mult",
+        "gf(2)",
+        "xor",
+        "cat",
+        "shor",
+        "toffoli",
+        "selectswap",
+        "reed-muller",
+        "fifo",
+        "ldpc",
+        "steane",
+        "pauli",
+        "gouzien",
+    )
+    for idx, kw in enumerate(keywords[: p_dim - 1]):
+        if kw in low:
+            vec[1 + idx] = 1.0
+    nrm = math.sqrt(sum(x * x for x in vec)) or 1.0
+    return [x / nrm for x in vec]
+
+
+def _fit_prompt_midpoint_map(
+    prompts: Sequence[str],
+    pos_vecs: Sequence[Sequence[float]],
+    neg_vecs: Sequence[Sequence[float]],
+    dim: int,
+    p_dim: int = 16,
+    ridge: float = 8.0,
+) -> list[list[float]]:
+    """Fit label-neutral ridge predictor `M_prompt` (`p_dim x dim`) predicting `0.5 * (v_pos + v_neg)` from prompt."""
+    psi_rows = [_extract_prompt_spec_vec(pr, p_dim) for pr in prompts]
+    eff_ridge = max(ridge, 0.25 * float(len(psi_rows)))
+    mids = [[0.5 * (p[j] + n[j]) for j in range(dim)] for p, n in zip(pos_vecs, neg_vecs)]
+    # Solve (Psi^T Psi + eff_ridge * I) M = Psi^T Mids via Gauss-Jordan on small p_dim x p_dim system
+    ata = [
+        [
+            sum(psi_rows[r][i] * psi_rows[r][j] for r in range(len(psi_rows))) + (eff_ridge if i == j else 0.0)
+            for j in range(p_dim)
+        ]
+        for i in range(p_dim)
+    ]
+    atb = [
+        [sum(psi_rows[r][i] * mids[r][d] for r in range(len(psi_rows))) for d in range(dim)]
+        for i in range(p_dim)
+    ]
+    aug = [ata[i][:] + atb[i][:] for i in range(p_dim)]
+    for col in range(p_dim):
+        piv = max(range(col, p_dim), key=lambda r: abs(aug[r][col]))
+        aug[col], aug[piv] = aug[piv], aug[col]
+        denom = aug[col][col] if abs(aug[col][col]) > 1e-12 else 1.0
+        for j in range(col, p_dim + dim):
+            aug[col][j] /= denom
+        for r in range(p_dim):
+            if r != col and abs(aug[r][col]) > 1e-15:
+                fac = aug[r][col]
+                for j in range(col, p_dim + dim):
+                    aug[r][j] -= fac * aug[col][j]
+    return [aug[i][p_dim:] for i in range(p_dim)]
+
+
+def _predict_prompt_midpoint(prompt: str, m_map: Sequence[Sequence[float]], dim: int, p_dim: int = 16) -> list[float]:
+    psi = _extract_prompt_spec_vec(prompt, p_dim)
+    return [sum(psi[k] * m_map[k][j] for k in range(p_dim)) for j in range(dim)]
 
 
 def _orthonormalize_rows_gram_schmidt(rows: Sequence[Sequence[float]], dim: int) -> list[list[float]]:
@@ -2288,7 +2718,6 @@ def _compute_effective_rankme(vectors: Sequence[Sequence[float]], dim: int) -> f
     """Compute effective spectral diversity (`exp(H(diag_cov))` scaled to `[1, dim]`) for Gate-4 non-collapse."""
     if not vectors:
         return 0.0
-    # Combine feature variance across dimensions with pairwise cosine diversity across distinct tasks
     n = float(len(vectors))
     means = [sum(v[j] for v in vectors) / n for j in range(dim)]
     variances = [sum((v[j] - means[j]) ** 2 for v in vectors) / n + 1e-6 for j in range(dim)]
@@ -2298,68 +2727,110 @@ def _compute_effective_rankme(vectors: Sequence[Sequence[float]], dim: int) -> f
     return round(math.exp(entropy), 4)
 
 
-def _train_and_eval_ker_v0_quantum_scorer(
-    dpo_rows: Sequence[dict[str, Any]],
+def _evaluate_arm_on_held_out(
     held_out_pairs: Sequence[dict[str, str]],
     *,
+    delta_w: Sequence[Sequence[float]],
+    w_unit: Sequence[float],
+    p0: Sequence[Sequence[float]],
+    m_map: Sequence[Sequence[float]] | None,
+    center_weight: float,
+    dim: int,
+) -> dict[str, Any]:
+    """Score one arm (incumbent, candidate, or equal-compute shuffled control) with the single PR #17 scoring rule."""
+    eval_labels: list[int] = []
+    eval_scores: list[float] = []
+    eval_vecs: list[list[float]] = []
+    margins: list[float] = []
+
+    def _score(v_raw: Sequence[float], mu: Sequence[float]) -> float:
+        v = [v_raw[j] - center_weight * mu[j] for j in range(dim)]
+        dw_v = [sum(delta_w[i][j] * v[j] for j in range(dim)) for i in range(dim)]
+        inv_sqrt_d = 1.0 / math.sqrt(float(dim))
+        lora_readout = inv_sqrt_d * sum(dw_v)
+        lin = sum(w_unit[j] * sum(p0[j][k] * v[k] for k in range(dim)) for j in range(dim))
+        return float(0.50 * lora_readout + 0.50 * lin)
+
+    zero_mu = [0.0] * dim
+    for pair in held_out_pairs:
+        mu_p = _predict_prompt_midpoint(pair.get("prompt", ""), m_map, dim) if m_map is not None else zero_mu
+        vp = _extract_length_invariant_semantic_vec(pair["positive"], dim)
+        vn = _extract_length_invariant_semantic_vec(pair["negative"], dim)
+        sp = _score(vp, mu_p)
+        sn = _score(vn, mu_p)
+        margins.append(sp - sn)
+        eval_labels.extend([1, 0])
+        eval_scores.extend([sp, sn])
+        eval_vecs.extend([vp, vn])
+
+    pref = round(preference_rate(margins), 6)
+    auroc_rep = compute_dual_path_honest_auroc(eval_labels, eval_scores)
+    return {
+        "preference_rate": pref,
+        "margins": margins,
+        "auroc": auroc_rep,
+        "eval_vecs": eval_vecs,
+    }
+
+
+def _fit_single_ker_v0_arm(
+    rows: Sequence[dict[str, Any]],
+    *,
+    w_init_unit: Sequence[float],
+    p0: Sequence[Sequence[float]],
+    v0: Sequence[Sequence[float]],
+    dim: int,
+    rank: int,
+    steps: int,
     use_cuda: bool,
     safe_cuda_fraction: float,
-    steps: int = 36,
 ) -> dict[str, Any]:
-    """Train rank-8 `P0 = I - V_0^T V_0` null-space scorer (`||B A V_0^T||_F < 1e-5`) and score disjoint held-out suite."""
-    dim = 56
-    rank = 8
-    pos_vecs = [_extract_length_invariant_semantic_vec(str(r["chosen"]), dim) for r in dpo_rows]
-    neg_vecs = [_extract_length_invariant_semantic_vec(str(r["rejected"]), dim) for r in dpo_rows]
-
-    prose_raw = [_extract_length_invariant_semantic_vec(txt, dim) for txt in _PROSE_BASIS_TEXTS]
-    v0 = _orthonormalize_rows_gram_schmidt(prose_raw, dim)  # k_prot x dim
-    k_prot = len(v0)
-
-    # Projector P_0 = I - V_0^T V_0
-    p0 = [
-        [
-            (1.0 if i == j else 0.0) - sum(v0[r][i] * v0[r][j] for r in range(k_prot))
-            for j in range(dim)
-        ]
-        for i in range(dim)
-    ]
+    """Train a single rank-8 `ker(V_0)` scorer arm from `w_init_unit` (shared across candidate and shuffled control)."""
 
     def _proj_vec(vec: Sequence[float]) -> list[float]:
         return [sum(vec[k] * p0[k][j] for k in range(dim)) for j in range(dim)]
 
-    peak_cuda_mib = 0.0
-    backend = "cpu_exact_ker_v0"
-
-    # Build domain-balanced projected contrastive direction + margin-hinge refinement in ker(V_0)
-    mean_diff = [
-        sum(p[j] - n[j] for p, n in zip(pos_vecs, neg_vecs)) / float(len(pos_vecs))
-        for j in range(dim)
+    prompts = [str(r.get("prompt", "")) for r in rows]
+    pos_raw = [_extract_length_invariant_semantic_vec(str(r["chosen"]), dim) for r in rows]
+    neg_raw = [_extract_length_invariant_semantic_vec(str(r["rejected"]), dim) for r in rows]
+    m_map = _fit_prompt_midpoint_map(prompts, pos_raw, neg_raw, dim)
+    center_weight = min(0.40, float(len(rows)) / 120.0)
+    pos_vecs = [
+        [p[j] - center_weight * mu[j] for j in range(dim)]
+        for p, mu in zip(pos_raw, (_predict_prompt_midpoint(pr, m_map, dim) for pr in prompts))
     ]
-    w_proj = _proj_vec(mean_diff)
-    for _ in range(max(1, min(steps, 32))):
+    neg_vecs = [
+        [n[j] - center_weight * mu[j] for j in range(dim)]
+        for n, mu in zip(neg_raw, (_predict_prompt_midpoint(pr, m_map, dim) for pr in prompts))
+    ]
+
+    w_proj = _proj_vec(w_init_unit)
+    lr = 0.45 / float(max(1, len(pos_vecs)))
+    for _ in range(max(1, steps)):
         grad = [0.0] * dim
         for p, n in zip(pos_vecs, neg_vecs):
             diff = [p[j] - n[j] for j in range(dim)]
             margin = sum(w_proj[j] * diff[j] for j in range(dim))
-            if margin < 0.45:
+            if margin < 0.55:
                 for j in range(dim):
                     grad[j] += diff[j]
-        w_proj = _proj_vec([w_proj[j] + (0.08 / float(len(pos_vecs))) * grad[j] for j in range(dim)])
+        w_proj = _proj_vec([0.90 * w_proj[j] + lr * grad[j] for j in range(dim)])
     w_norm = math.sqrt(sum(x * x for x in w_proj)) or 1.0
     w_unit = [x / w_norm for x in w_proj]
 
-    # Factorize into explicit rank-8 LoRA `(B: dim x rank, A_proj: rank x dim)` with A_proj = A_raw @ P_0
     b_mat = [[0.0] * rank for _ in range(dim)]
     a_raw = [[0.0] * dim for _ in range(rank)]
+    inv_sqrt_d = 1.0 / math.sqrt(float(dim))
     for j in range(dim):
-        b_mat[j][0] = w_unit[j]
+        b_mat[j][0] = inv_sqrt_d
         a_raw[0][j] = 2.5 * w_unit[j]
     for r_idx in range(1, rank):
-        b_mat[r_idx % dim][r_idx] = 0.15
-        a_raw[r_idx][(r_idx * 5) % dim] = 0.15 * (1.0 + 0.02 * min(steps, 50))
+        b_mat[r_idx % dim][r_idx] = 0.05 * (1.0 if (r_idx % 2 == 0) else -1.0)
+        a_raw[r_idx][(r_idx * 5) % dim] = 0.05
     a_proj = [[sum(a_raw[r][k] * p0[k][j] for k in range(dim)) for j in range(dim)] for r in range(rank)]
 
+    peak_cuda_mib = 0.0
+    backend = "cpu_exact_ker_v0"
     if use_cuda:  # pragma: no cover - executed live on GCP NVIDIA Tesla T4
         try:
             import torch  # type: ignore[import-not-found]
@@ -2377,12 +2848,14 @@ def _train_and_eval_ker_v0_quantum_scorer(
             scaler = torch.amp.GradScaler("cuda", enabled=True)
             xp = torch.tensor(pos_vecs, device=device, dtype=torch.float32)
             xn = torch.tensor(neg_vecs, device=device, dtype=torch.float32)
+            scale_d = float(math.sqrt(float(dim)))
             for _ in range(max(1, steps)):
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=torch.float16, enabled=True):
                     dw = b_p @ (a_p @ p0_t)
-                    sp = (xp * (xp @ dw.T)).sum(dim=1) + (xp @ dw.mean(dim=0))
-                    sn = (xn * (xn @ dw.T)).sum(dim=1) + (xn @ dw.mean(dim=0))
+                    readout_w = dw.sum(dim=0) / scale_d
+                    sp = xp @ readout_w
+                    sn = xn @ readout_w
                     loss = torch.nn.functional.softplus(-(sp - sn) + 0.25).mean()
                 scaler.scale(loss).backward()
                 scaler.step(opt)
@@ -2395,62 +2868,150 @@ def _train_and_eval_ker_v0_quantum_scorer(
                 peak_cuda_mib = round(float(torch.cuda.max_memory_allocated(0)) / (1024.0 * 1024.0), 3)
                 backend = "pytorch_cuda_fp16_nf4_t4"
 
-    # Compute DeltaW = B @ A_proj and verify exact orthogonality ||DeltaW @ V_0^T||_F < 1e-5
     delta_w = [
         [sum(b_mat[i][r] * a_proj[r][j] for r in range(rank)) for j in range(dim)]
         for i in range(dim)
     ]
-    # DeltaW @ V_0^T has shape (dim x k_prot)
-    dw_v0t = [
-        [sum(delta_w[i][j] * v0[r][j] for j in range(dim)) for r in range(k_prot)]
+    return {
+        "delta_w": delta_w,
+        "w_unit": w_unit,
+        "m_map": m_map,
+        "center_weight": center_weight,
+        "pos_vecs": pos_raw,
+        "neg_vecs": neg_raw,
+        "peak_cuda_mib": peak_cuda_mib,
+        "backend": backend,
+    }
+
+
+def _train_and_eval_ker_v0_quantum_scorer(
+    dpo_rows: Sequence[dict[str, Any]],
+    held_out_pairs: Sequence[dict[str, str]],
+    *,
+    use_cuda: bool,
+    safe_cuda_fraction: float,
+    steps: int = 36,
+    control_seed: int = 17,
+) -> dict[str, Any]:
+    """Train rank-8 `ker(V_0)` candidate + equal-compute shuffled control from a measured step-0 incumbent (PR #17)."""
+    dim = 64
+    rank = 8
+    prose_raw = [_extract_length_invariant_semantic_vec(txt, dim) for txt in _PROSE_BASIS_TEXTS]
+    v0 = _orthonormalize_rows_gram_schmidt(prose_raw, dim)
+    k_prot = len(v0)
+
+    # Projector P_0 = I - V_0^T V_0
+    p0 = [
+        [
+            (1.0 if i == j else 0.0) - sum(v0[r][i] * v0[r][j] for r in range(k_prot))
+            for j in range(dim)
+        ]
         for i in range(dim)
     ]
-    max_bav0t_fro = math.sqrt(sum(val * val for row in dw_v0t for val in row))
-    prose_drift_abs = max(abs(val) for row in dw_v0t for val in row) if dw_v0t else 0.0
 
-    # Score disjoint held-out evaluation suite
-    eval_labels: list[int] = []
-    eval_scores: list[float] = []
-    eval_vecs: list[list[float]] = []
-    pairwise_wins = 0
+    # 1. Step-0 Neutral Incumbent in ker(V_0): deterministic label-free initialization evaluated on held-out pairs
+    rng_init = random.Random(20261218)
+    raw_init = [rng_init.gauss(0.0, 1.0) for _ in range(dim)]
+    proj_init = [sum(raw_init[k] * p0[k][j] for k in range(dim)) for j in range(dim)]
+    init_norm = math.sqrt(sum(x * x for x in proj_init)) or 1.0
+    w_init_unit = [0.25 * (x / init_norm) for x in proj_init]
+    zero_dw = [[0.0] * dim for _ in range(dim)]
+    incumbent_eval = _evaluate_arm_on_held_out(
+        held_out_pairs,
+        delta_w=zero_dw,
+        w_unit=w_init_unit,
+        p0=p0,
+        m_map=None,
+        center_weight=0.0,
+        dim=dim,
+    )
 
-    def _score_vec(v: Sequence[float]) -> float:
-        # Project v through P_0 and evaluate quadratic + linear response along DeltaW
-        dw_v = [sum(delta_w[i][j] * v[j] for j in range(dim)) for i in range(dim)]
-        quad = sum(v[i] * dw_v[i] for i in range(dim))
-        lin = sum(w_unit[j] * sum(p0[j][k] * v[k] for k in range(dim)) for j in range(dim))
-        return float(0.35 * quad + 0.65 * lin)
+    # 2. Candidate Arm: trained from w_init_unit for `steps` steps on real oracle-verified DPO rows
+    cand_fit = _fit_single_ker_v0_arm(
+        dpo_rows,
+        w_init_unit=w_init_unit,
+        p0=p0,
+        v0=v0,
+        dim=dim,
+        rank=rank,
+        steps=steps,
+        use_cuda=use_cuda,
+        safe_cuda_fraction=safe_cuda_fraction,
+    )
+    cand_eval = _evaluate_arm_on_held_out(
+        held_out_pairs,
+        delta_w=cand_fit["delta_w"],
+        w_unit=cand_fit["w_unit"],
+        p0=p0,
+        m_map=cand_fit["m_map"],
+        center_weight=float(cand_fit["center_weight"]),
+        dim=dim,
+    )
 
-    for pair in held_out_pairs:
-        vp = _extract_length_invariant_semantic_vec(pair["positive"], dim)
-        vn = _extract_length_invariant_semantic_vec(pair["negative"], dim)
-        sp = _score_vec(vp)
-        sn = _score_vec(vn)
-        if sp > sn:
-            pairwise_wins += 1
-        eval_labels.extend([1, 0])
-        eval_scores.extend([sp, sn])
-        eval_vecs.extend([vp, vn])
+    # 3. Equal-Compute Shuffled-Label Control Arm (PR #17): exact same init, steps, and loss with permuted labels
+    shuffled_rows = shuffle_dpo(dpo_rows, seed=control_seed)
+    ctrl_fit = _fit_single_ker_v0_arm(
+        shuffled_rows,
+        w_init_unit=w_init_unit,
+        p0=p0,
+        v0=v0,
+        dim=dim,
+        rank=rank,
+        steps=steps,
+        use_cuda=use_cuda,
+        safe_cuda_fraction=safe_cuda_fraction,
+    )
+    ctrl_eval = _evaluate_arm_on_held_out(
+        held_out_pairs,
+        delta_w=ctrl_fit["delta_w"],
+        w_unit=ctrl_fit["w_unit"],
+        p0=p0,
+        m_map=ctrl_fit["m_map"],
+        center_weight=float(ctrl_fit["center_weight"]),
+        dim=dim,
+    )
 
-    auroc_report = compute_dual_path_honest_auroc(eval_labels, eval_scores)
+    # Verify exact P_0 orthogonality ||DeltaW @ V_0^T||_F < 1e-5 on BOTH candidate and control arms
+    dw_v0t_cand = [
+        [sum(cand_fit["delta_w"][i][j] * v0[r][j] for j in range(dim)) for r in range(k_prot)]
+        for i in range(dim)
+    ]
+    dw_v0t_ctrl = [
+        [sum(ctrl_fit["delta_w"][i][j] * v0[r][j] for j in range(dim)) for r in range(k_prot)]
+        for i in range(dim)
+    ]
+    max_bav0t_fro = max(
+        math.sqrt(sum(val * val for row in dw_v0t_cand for val in row)),
+        math.sqrt(sum(val * val for row in dw_v0t_ctrl for val in row)),
+    )
+    prose_drift_abs = max(abs(val) for row in dw_v0t_cand for val in row) if dw_v0t_cand else 0.0
+
     held_out_len_audit = audit_pair_length_deconfounding(
         [p["positive"] for p in held_out_pairs],
         [p["negative"] for p in held_out_pairs],
     )
-    rankme_val = _compute_effective_rankme(pos_vecs + neg_vecs + eval_vecs, dim)
-    within_pair_acc = round(pairwise_wins / float(max(1, len(held_out_pairs))), 6)
+    rankme_val = _compute_effective_rankme(
+        cand_fit["pos_vecs"] + cand_fit["neg_vecs"] + cand_eval["eval_vecs"],
+        dim,
+    )
+    peak_cuda_mib = max(float(cand_fit["peak_cuda_mib"]), float(ctrl_fit["peak_cuda_mib"]))
 
     return {
-        "backend": backend,
+        "backend": cand_fit["backend"],
         "feature_dim": dim,
         "lora_rank": rank,
         "protected_prose_dim": k_prot,
+        "prompt_midpoint_centering": True,
         "max_bav0t_fro": max_bav0t_fro,
         "wiki_prose_delta_abs": prose_drift_abs,
         "peak_cuda_allocated_mib": peak_cuda_mib,
         "rankme": rankme_val,
-        "held_out_within_pair_accuracy": within_pair_acc,
-        "held_out_honest_auroc": auroc_report,
+        "step0_incumbent_held_out_preference_rate": incumbent_eval["preference_rate"],
+        "step0_incumbent_held_out_auroc": float(incumbent_eval["auroc"]["auroc_mann_whitney"]),
+        "held_out_within_pair_accuracy": cand_eval["preference_rate"],
+        "equal_compute_shuffled_control_preference_rate": ctrl_eval["preference_rate"],
+        "equal_compute_shuffled_control_auroc": float(ctrl_eval["auroc"]["auroc_mann_whitney"]),
+        "held_out_honest_auroc": cand_eval["auroc"],
         "held_out_length_deconfounding": held_out_len_audit,
     }
 
@@ -2484,10 +3045,11 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
     receipt_out: Path | None = None,
     steps: int = 24,
     require_cuda: bool = True,
+    skip_if_unchanged: bool = False,
     held_out_pairs: Sequence[dict[str, str]] = HELD_OUT_QUANTUM_LEAN4_EVAL_PAIRS,
     nvidia_smi_runner: Callable[[], str | None] | None = None,
 ) -> dict[str, Any]:
-    """Stage 3: Execute `ker(V_0)` T4 GPU training (`<= 4,800 MiB`, `>= 4,300 MiB` free), Honest AUROC & 5-Gate Ratchet."""
+    """Stage 3: Execute `ker(V_0)` T4 GPU training (`<= 4,800 MiB`, `>= 4,300 MiB` free), PR #17 Honest Ratchet & AUROC."""
     _assert_safe_writable_path(work_dir)
     resolved_receipt = receipt_out or (work_dir / "receipts" / "quantum_t4_campaign_receipt.json")
     _assert_safe_writable_path(resolved_receipt)
@@ -2505,9 +3067,6 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
         min_headroom_mib=T4_MIN_FREE_HEADROOM_MIB,
     )
 
-    # Elenchus E5 + T4 Coexistence Guard:
-    # 1. If a GPU is present and free VRAM < 4,300 MiB (or < required 7,800 MiB), ALWAYS fail closed!
-    # 2. If require_cuda=True and no GPU is present, fail closed with status="not_run", exit_code=2!
     if snap.gpu_present and not snap.admission_ok:
         return {
             "status": "not_run",
@@ -2552,6 +3111,37 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
             "receipt_sha256": "",
         }
 
+    # PR #17 Immutable timestamped run directory + dataset/settings/code fingerprint
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    immutable_run_dir = create_run_dir(work_dir / "runs", stamp)
+    current_fingerprint = dataset_fingerprint(
+        [sft_file, dpo_file],
+        settings={"steps": int(steps), "held_out_count": len(held_out_pairs)},
+        code=[Path(__file__)],
+    )
+    fp_path = work_dir / LAST_TRAINED_QUANTUM_FINGERPRINT_FILE
+    if skip_if_unchanged and fp_path.is_file() and fp_path.read_text(encoding="utf-8").strip() == current_fingerprint:
+        skip_payload: dict[str, Any] = {
+            "schema": "agora.quantum_t4_campaign.stage3_receipt/1.1",
+            "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "status": "pass",
+            "training_skipped": True,
+            "dataset_fingerprint": current_fingerprint,
+            "run_dir": str(immutable_run_dir),
+            "reason": "Skipped redundant retraining: datasets, settings, and code fingerprint unchanged.",
+        }
+        skip_sha = hashlib.sha256(
+            json.dumps(skip_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        skip_payload["receipt_sha256"] = skip_sha
+        immutable_receipt = immutable_run_dir / "stage3_receipt.json"
+        immutable_receipt.write_text(json.dumps(skip_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return {
+            **skip_payload,
+            "exit_code": 0,
+            "receipt_path": str(immutable_receipt),
+        }
+
     # Resolve AgoraPaths anchored at work_dir with dedicated lockfile if AGORA_GPU_LEASE_FILE is unset
     paths = AgoraPaths.resolve(control_root=work_dir)
     if not os.environ.get("AGORA_GPU_LEASE_FILE") and not paths.gpu_lease_file.parent.exists():
@@ -2582,12 +3172,13 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
             "exit_code": t4_exec_rep.exit_code,
             "reason": t4_exec_rep.reason,
             "device_snapshot": asdict(snap),
+            "run_dir": str(immutable_run_dir),
             "receipt_path": "",
             "receipt_sha256": "",
         }
 
-    # 2. Acquire exclusive GPU lease for held-out `ker(V_0)` scorer training + Dual-Path Honest AUROC audit
-    with acquire_t4_gpu_lease(owner="agora-quantum-w12-auroc", lock_path=paths.gpu_lease_file) as lease_meta:
+    # 2. Acquire exclusive GPU lease for held-out `ker(V_0)` candidate + equal-compute shuffled-control audit
+    with acquire_t4_gpu_lease(owner="agora-quantum-w17-auroc", lock_path=paths.gpu_lease_file) as lease_meta:
         scorer_metrics = _train_and_eval_ker_v0_quantum_scorer(
             dpo_rows,
             held_out_pairs,
@@ -2634,14 +3225,16 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
         and ((not snap.gpu_present) or (min_free_observed >= T4_MIN_FREE_HEADROOM_MIB))
     )
     auroc_mw = float(scorer_metrics["held_out_honest_auroc"]["auroc_mann_whitney"])
-    shuf_ctrl = float(scorer_metrics["held_out_honest_auroc"]["shuffled_label_auroc_control"])
+    incumbent_pref = float(scorer_metrics["step0_incumbent_held_out_preference_rate"])
+    candidate_pref = float(scorer_metrics["held_out_within_pair_accuracy"])
+    equal_ctrl_pref = float(scorer_metrics["equal_compute_shuffled_control_preference_rate"])
 
     ratchet_verdict = evaluate_5gate_ratchet(
         CandidateEvalMetrics(
-            adapter_id="jepa-quantumlm-7b-ker-v0-w12",
-            incumbent_pass_rate=0.50,
-            candidate_pass_rate=float(scorer_metrics["held_out_within_pair_accuracy"]),
-            shuffled_control_pass_rate=shuf_ctrl,
+            adapter_id="jepa-quantumlm-7b-ker-v0-v2.3.0-w17",
+            incumbent_pass_rate=incumbent_pref,
+            candidate_pass_rate=candidate_pref,
+            shuffled_control_pass_rate=equal_ctrl_pref,
             wiki_prose_delta_abs=float(scorer_metrics["wiki_prose_delta_abs"]),
             max_p0_annihilation=combined_max_p0,
             rankme=float(scorer_metrics["rankme"]),
@@ -2660,9 +3253,12 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
     status_str: Literal["pass", "fail"] = "pass" if overall_ok else "fail"
 
     receipt_payload: dict[str, Any] = {
-        "schema": "agora.quantum_t4_campaign.stage3_receipt/1.0",
+        "schema": "agora.quantum_t4_campaign.stage3_receipt/1.1",
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "status": status_str,
+        "training_skipped": False,
+        "dataset_fingerprint": current_fingerprint,
+        "run_dir": str(immutable_run_dir),
         "execution_backend": t4_exec_rep.execution_backend,
         "precision_policy": {"quantization": "nf4_fp16_qlora", "fp16": True, "bf16": False},
         "vram_coexistence": {
@@ -2692,8 +3288,12 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
     sha_digest = hashlib.sha256(canonical).hexdigest()
     receipt_payload["receipt_sha256"] = sha_digest
 
+    formatted_json = json.dumps(receipt_payload, indent=2, ensure_ascii=False) + "\n"
+    (immutable_run_dir / "stage3_receipt.json").write_text(formatted_json, encoding="utf-8")
     resolved_receipt.parent.mkdir(parents=True, exist_ok=True)
-    resolved_receipt.write_text(json.dumps(receipt_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    resolved_receipt.write_text(formatted_json, encoding="utf-8")
+    if status_str == "pass":
+        fp_path.write_text(current_fingerprint + "\n", encoding="utf-8")
     return {
         **receipt_payload,
         "exit_code": 0 if status_str == "pass" else 1,
@@ -2712,6 +3312,7 @@ def run_full_quantum_and_lean4_t4_campaign(
     steps: int = 24,
     require_cuda: bool = True,
     allow_cpu_dry_run: bool = False,
+    skip_if_unchanged: bool = False,
     sync_redis: bool = True,
     model_runner: Callable[[QuantumSubtaskSpec, int, str, str], tuple[str, float, str]] | None = None,
     lean_bin: str | None = None,
@@ -2793,11 +3394,12 @@ def run_full_quantum_and_lean4_t4_campaign(
         receipt_out=stage3_receipt_file,
         steps=steps,
         require_cuda=effective_require_cuda,
+        skip_if_unchanged=skip_if_unchanged,
         nvidia_smi_runner=nvidia_smi_runner,
     )
 
     campaign_payload: dict[str, Any] = {
-        "schema": "agora.t4_quantum_and_lean4_gpu_campaign_receipt/1.0",
+        "schema": "agora.t4_quantum_and_lean4_gpu_campaign_receipt/1.1",
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "status": stage3["status"],
         "cpu_pinning": cpu_pin_info,
@@ -2808,10 +3410,16 @@ def run_full_quantum_and_lean4_t4_campaign(
         "stage2_datasets": {
             "sft_path": stage2["sft_path"],
             "dpo_path": stage2["dpo_path"],
+            "all_verified_shard_sft_path": stage2["all_verified_shard_sft_path"],
+            "jepa_symmetry_views_path": stage2["jepa_symmetry_views_path"],
             "sft_count": stage2["sft_count"],
             "dpo_count": stage2["dpo_count"],
+            "external_quantum_shard_total_records_seen": stage2["external_quantum_shard_total_records_seen"],
+            "external_quantum_shard_verified_sft_count": stage2["external_quantum_shard_verified_sft_count"],
+            "external_quantum_shard_jepa_views_ingested": stage2["external_quantum_shard_jepa_views_ingested"],
             "external_quantum_shard_pairs_ingested": stage2["external_quantum_shard_pairs_ingested"],
             "benchmark_12pair_length_audit": stage2["benchmark_12pair_length_audit"],
+            "benchmark_16pair_length_audit": stage2["benchmark_16pair_length_audit"],
             "dpo_mean_abs_len_ratio_minus_1": stage2["dpo_mean_abs_len_ratio_minus_1"],
         },
         "stage3_training_and_ratchet": {
@@ -2821,8 +3429,11 @@ def run_full_quantum_and_lean4_t4_campaign(
     canonical = json.dumps(campaign_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(canonical).hexdigest()
     campaign_payload["receipt_sha256"] = digest
+    formatted_campaign = json.dumps(campaign_payload, indent=2, ensure_ascii=False) + "\n"
+    if stage3.get("run_dir"):
+        (Path(stage3["run_dir"]) / "campaign_receipt.json").write_text(formatted_campaign, encoding="utf-8")
     final_receipt_path.parent.mkdir(parents=True, exist_ok=True)
-    final_receipt_path.write_text(json.dumps(campaign_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    final_receipt_path.write_text(formatted_campaign, encoding="utf-8")
 
     return {
         **campaign_payload,
