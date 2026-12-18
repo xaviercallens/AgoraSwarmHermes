@@ -32,6 +32,7 @@ from typing import Any, Callable, Literal
 
 from agora_control.config import AgoraPaths, is_protected_path
 from agora_control.elenchus_gate import run_gate_on_files
+from agora_control.evaluation import dataset_fingerprint
 from agora_control.integrations.redis_stm_collector import NormalizedTurn, RedisCliClient
 from agora_control.loops.dream_lora_rl_pipeline import (
     REDIS_CONV_STREAM,
@@ -332,6 +333,29 @@ def default_pytorch_worker_runner(
     return json.loads(out_json.read_text(encoding="utf-8"))
 
 
+TRAINING_DATASETS = (
+    "lora_sft_jepa_x.jsonl",
+    "lora_sft_gwaya.jsonl",
+    "lora_sft_gwen.jsonl",
+    "rl_grpo_verifier_groups.jsonl",
+    "rl_dpo_cascade_pairs.jsonl",
+)
+LAST_TRAINED_FILE = "last_trained_fingerprint.txt"
+
+
+def create_run_dir(checkpoints_root: Path, stamp: str) -> Path:
+    """Create a fresh directory for this run; an existing one is never reused or overwritten."""
+    checkpoints_root.mkdir(parents=True, exist_ok=True)
+    for attempt in range(1, 1000):
+        run_dir = checkpoints_root / (stamp if attempt == 1 else f"{stamp}-{attempt}")
+        try:
+            run_dir.mkdir()
+        except FileExistsError:
+            continue
+        return run_dir
+    raise FileExistsError(f"No free run directory for {stamp} under {checkpoints_root}")
+
+
 def run_daily_dream_posttraining_cycle(
     paths: AgoraPaths,
     *,
@@ -373,21 +397,33 @@ def run_daily_dream_posttraining_cycle(
     p0_math_check = verify_p0_nullspace_lora_and_grpo_step()
 
     date_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    ckpt_day_dir = paths.nightly_root / "checkpoints" / date_slug
+    run_stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_dir = create_run_dir(paths.nightly_root / "checkpoints", run_stamp)
     promoted_dir = paths.nightly_root / "checkpoints" / "promoted_latest"
-    ckpt_day_dir.mkdir(parents=True, exist_ok=True)
     promoted_dir.mkdir(parents=True, exist_ok=True)
 
     adapter_decisions: list[dict[str, Any]] = []
     promoted_symlinks: dict[str, str] = {}
     worker_report: dict[str, Any] = {}
 
-    if mode == "full-posttrain":
+    fingerprint_file = paths.nightly_root / LAST_TRAINED_FILE
+    fingerprint = dataset_fingerprint(
+        [paths.nightly_root / "dream_datasets" / name for name in TRAINING_DATASETS],
+        settings={"steps": steps, "include_7b": include_7b, "device": hw_plan.selected_device},
+        code=[
+            paths.repo_root / "scripts" / "pytorch_p0_posttrain_worker.py",
+            Path(__file__).resolve().parents[1] / "evaluation.py",
+        ],
+    )
+    unchanged = fingerprint_file.exists() and fingerprint_file.read_text(encoding="utf-8").strip() == fingerprint
+    training_skipped = mode == "full-posttrain" and unchanged
+
+    if mode == "full-posttrain" and not training_skipped:
         runner = worker_runner_fn or default_pytorch_worker_runner
         worker_report = runner(
             repo_root=paths.repo_root,
             dream_dir=paths.nightly_root / "dream_datasets",
-            checkpoint_dir=ckpt_day_dir,
+            checkpoint_dir=run_dir,
             device=hw_plan.selected_device,
             steps=steps,
             include_7b=include_7b,
@@ -395,11 +431,11 @@ def run_daily_dream_posttraining_cycle(
 
         # Evaluate every trained candidate adapter through the 5-Gate Monotone Ratchet!
         for cand in worker_report.get("adapters", []):
-            sample_code_file = ckpt_day_dir / f"{cand['adapter_id']}_sample.py"
-            sample_text = str(cand.get("decoded_sample", "def verified_sample() -> int:\n    return 1\n"))
+            sample_code_file = run_dir / f"{cand['adapter_id']}_sample.py"
+            sample_text = str(cand.get("decoded_sample", ""))
             sample_code_file.write_text(sample_text, encoding="utf-8")
             gate_res = run_gate_on_files([sample_code_file])
-            zero_stub_ok = bool(cand.get("gwaya_zero_stub_passed", True)) and (gate_res.exit_code == 0)
+            zero_stub_ok = bool(cand.get("gwaya_zero_stub_passed", True)) and bool(sample_text.strip()) and (gate_res.exit_code == 0)
 
             eval_metrics = CandidateEvalMetrics(
                 adapter_id=str(cand["adapter_id"]),
@@ -443,12 +479,16 @@ def run_daily_dream_posttraining_cycle(
                 }
             )
 
+    # Remember what was trained only once every candidate was evaluated, so a crashed night is retried.
+    if mode == "full-posttrain" and not training_skipped and adapter_decisions:
+        fingerprint_file.write_text(fingerprint + "\n", encoding="utf-8")
+
     post_vram_mib = int((vram_probe_fn or query_t4_free_vram_mib)())
     vram_guard_ok = (post_vram_mib >= TESLA_T4_VRAM_GUARD_MIB) or (hw_plan.selected_device == "cpu" and post_vram_mib == 0)
 
     all_promoted = (
         True
-        if mode == "consolidate-only"
+        if mode == "consolidate-only" or training_skipped
         else (len(adapter_decisions) > 0 and all(d["ratchet_verdict"]["promoted"] for d in adapter_decisions))
     )
 
@@ -462,6 +502,9 @@ def run_daily_dream_posttraining_cycle(
         "vram_headroom_guard_4300_mib_respected": vram_guard_ok,
         "dream_harvest": harvest_rep,
         "p0_algebraic_check": p0_math_check,
+        "run_dir": str(run_dir),
+        "dataset_fingerprint": fingerprint,
+        "training_skipped": "no new training data since the last evaluated run" if training_skipped else None,
         "worker_summary": {
             "device_used": worker_report.get("device_used", "none"),
             "min_free_vram_observed_mib": worker_report.get("min_free_vram_observed_mib", post_vram_mib),
@@ -474,7 +517,7 @@ def run_daily_dream_posttraining_cycle(
     receipt_json_bytes = json.dumps(receipt, sort_keys=True, ensure_ascii=False).encode("utf-8")
     receipt["receipt_sha256"] = hashlib.sha256(receipt_json_bytes).hexdigest()
 
-    disk2_receipt = ckpt_day_dir / f"DREAM_POSTTRAIN_RECEIPT_{mode.replace('-', '_')}.json"
+    disk2_receipt = run_dir / f"DREAM_POSTTRAIN_RECEIPT_{mode.replace('-', '_')}.json"
     disk2_receipt.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     append_log(
