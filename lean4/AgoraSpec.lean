@@ -1,7 +1,7 @@
 /-
   AgoraSpec — Root Umbrella Specification & Complete Kernel Axiom Audit
   =====================================================================
-  Imports all 5 formal specification modules of the Agora-Hermes Control Center
+  Imports all 6 formal specification modules of the Agora-Hermes Control Center
   and prints the exact Lean 4 kernel axiom footprint of every single theorem.
   Zero `sorry`, zero custom axioms.
 -/
@@ -11,6 +11,7 @@ import AgoraSpec.Routing4060
 import AgoraSpec.SecondBrainWiki
 import AgoraSpec.GovernanceAmcp
 import AgoraSpec.HardwareFinOpsNightly
+import AgoraSpec.QuantumVerificationGate
 
 -- Module 1: EpistemicElenchus (11 theorems)
 #print axioms AgoraSpec.EpistemicElenchus.tier_chain_strict
@@ -65,3 +66,17 @@ import AgoraSpec.HardwareFinOpsNightly
 #print axioms AgoraSpec.HardwareFinOpsNightly.reachy_cbf_non_clamping_safety
 #print axioms AgoraSpec.HardwareFinOpsNightly.gcp_finops_compliance_sound
 #print axioms AgoraSpec.HardwareFinOpsNightly.audited_fleet_finops_verified
+
+-- Module 6: QuantumVerificationGate (12 theorems)
+#print axioms AgoraSpec.QuantumVerificationGate.quantum_gate_accepts_implies_full_hygiene
+#print axioms AgoraSpec.QuantumVerificationGate.quantum_gate_e5_rejects_empty_benchmark
+#print axioms AgoraSpec.QuantumVerificationGate.quantum_gate_rejects_length_confounded
+#print axioms AgoraSpec.QuantumVerificationGate.quantum_gate_rejects_escaped_negative_control
+#print axioms AgoraSpec.QuantumVerificationGate.transpiler_folding_gate_blocks_opt2_on_noise_bench
+#print axioms AgoraSpec.QuantumVerificationGate.cat_1d_saturation_monotone_in_distance
+#print axioms AgoraSpec.QuantumVerificationGate.cat_1d_saturation_obstruction_forces_2d_code
+#print axioms AgoraSpec.QuantumVerificationGate.dual_scale_minimax_dominates_single_regime
+#print axioms AgoraSpec.QuantumVerificationGate.certified_quantum_pruning_zero_false_rejection
+#print axioms AgoraSpec.QuantumVerificationGate.underestimated_eps_permits_false_rejection
+#print axioms AgoraSpec.QuantumVerificationGate.quantum_swarm_wave_soundness
+#print axioms AgoraSpec.QuantumVerificationGate.lesson_i4_quantum_sft_excludes_turn1_failures
