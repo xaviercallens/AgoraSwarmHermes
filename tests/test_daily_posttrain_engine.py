@@ -251,6 +251,7 @@ def test_full_posttrain_promotion_vs_ratchet_rejection_and_cli(tmp_path: Path) -
                     "rankme": 31.4,
                     "trap_auroc": 0.96,
                     "gwaya_zero_stub_passed": True,
+                    "eval_rows": {"sft": 24},
                     "decoded_sample": "def ok(x: int) -> int:\n    return x + 1\n",
                 }
             ],
@@ -297,6 +298,7 @@ def test_full_posttrain_promotion_vs_ratchet_rejection_and_cli(tmp_path: Path) -
                     "rankme": 5.0,
                     "trap_auroc": 0.50,
                     "gwaya_zero_stub_passed": True,
+                    "eval_rows": {"sft": 24},
                     "decoded_sample": "def bad():\n    pass\n",
                 }
             ],
