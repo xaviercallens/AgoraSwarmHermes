@@ -26,6 +26,23 @@ def verify(task: Task, answer: str, tools: Toolchain) -> tuple[bool, str]:
     return check_sql(code, task.check["reference"], tools.aurelia_db)
 
 
+WRONG_ANSWERS = {"python": "def solve(*a):\n    return -12345", "lean": "sorry", "sql": "select 'wrong'"}
+
+
+def selfcheck(tasks: list[Task], tools: Toolchain) -> list[tuple[str, str]]:
+    """Return (task_id, problem) for every oracle that cannot be trusted."""
+    if not tasks:
+        return [("<bank>", "no tasks: nothing was checked")]
+    bad: list[tuple[str, str]] = []
+    for task in tasks:
+        ok, why = verify(task, reference_answer(task), tools)
+        if not ok:
+            bad.append((task.task_id, f"reference refused: {why}"))
+        if verify(task, WRONG_ANSWERS[task.kind], tools)[0]:
+            bad.append((task.task_id, "wrong answer accepted"))
+    return bad
+
+
 def reference_answer(task: Task) -> str:
     """The known-good answer, used to prove that each oracle accepts what it should."""
     return str(task.check["reference"])

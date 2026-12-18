@@ -121,5 +121,6 @@ def test_unchanged_data_is_not_retrained_and_empty_sample_is_rejected(tmp_path: 
     second = cycle()
     assert len(calls) == 1
     assert first["adapter_promotions"][0]["ratchet_verdict"]["promoted"] is False
+    assert any("held_out_evidence" in g for g in first["adapter_promotions"][0]["ratchet_verdict"]["failed_gates"])
     assert second["training_skipped"] and second["adapter_promotions"] == []
     assert first["run_dir"] != second["run_dir"]

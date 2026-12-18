@@ -20,7 +20,7 @@ Orchestrates the unattended nocturnal / daily continual-learning cycle:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import datetime
 import hashlib
 import json
@@ -32,7 +32,7 @@ from typing import Any, Callable, Literal
 
 from agora_control.config import AgoraPaths, is_protected_path
 from agora_control.elenchus_gate import run_gate_on_files
-from agora_control.evaluation import dataset_fingerprint
+from agora_control.evaluation import MIN_EVAL_ROWS, dataset_fingerprint
 from agora_control.integrations.redis_stm_collector import NormalizedTurn, RedisCliClient
 from agora_control.loops.dream_lora_rl_pipeline import (
     REDIS_CONV_STREAM,
@@ -449,6 +449,14 @@ def run_daily_dream_posttraining_cycle(
                 gwaya_zero_stub_passed=zero_stub_ok,
             )
             verdict = evaluate_5gate_ratchet(eval_metrics)
+            eval_rows = cand.get("eval_rows") or {}
+            if not eval_rows or min(eval_rows.values()) < MIN_EVAL_ROWS:
+                verdict = replace(
+                    verdict,
+                    promoted=False,
+                    failed_gates=(*verdict.failed_gates, f"held_out_evidence: eval_rows={eval_rows}"),
+                    summary=f"REJECTED {cand['adapter_id']}: no held-out evidence",
+                )
             ckpt_path = Path(str(cand["checkpoint_path"]))
             ckpt_sha = _sha256_file(ckpt_path) if ckpt_path.exists() else ""
 

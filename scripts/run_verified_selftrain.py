@@ -24,7 +24,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agora_control.verified.tasks import Task, build_tasks  # noqa: E402
-from agora_control.verified.verify import Toolchain, verify  # noqa: E402
+from agora_control.verified.verify import Toolchain, selfcheck, verify  # noqa: E402
 
 DISK2 = Path("/mnt/disks/disk-socrateai-local-1")
 SYSTEM = "You are a precise engineer. Follow the requested output format exactly."
@@ -208,6 +208,9 @@ def main(argv: list[str] | None = None) -> int:
     train = [t for t in tasks if t.split == "train"]
     evals = [t for t in tasks if t.split == args.eval_split]
     family = {t.task_id: t.family for t in tasks}
+    broken = selfcheck(tasks, tools)
+    if broken:
+        raise SystemExit(f"Rule E5: {len(broken)} untrustworthy oracle checks, first: {broken[:3]}")
     report: dict[str, Any] = {"model": args.model, "args": {k: str(v) for k, v in vars(args).items()}, "n_eval": len(evals), "rounds": []}
     t0 = time.monotonic()
 

@@ -18,3 +18,10 @@
    - Strictly separate generative code/proof LoRA datasets from verbose review/critique DPO datasets (**Lesson I4**).
 6. **Ratchet Before Commit:**
    - Run `agora-ctl ratchet --all` and `CUDA_VISIBLE_DEVICES="" uv run pytest --cov=agora_control --cov-fail-under=95` before any commit.
+
+## Measurement honesty (see `docs/LL.md`)
+
+- No literal constants inside a score; incumbent, candidate and control share one scoring function.
+- No promotion without held-out cases; no experiment before the oracle self-check passes.
+- A run writes only to a new directory; back up anything a manual run can overwrite.
+- Report the gain against the base model and against the control, with a confidence interval.
