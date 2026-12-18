@@ -9,7 +9,7 @@ import hashlib
 import json
 import random
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 HOLDOUT_PERCENT = 20
 MIN_EVAL_ROWS = 5
@@ -120,3 +120,56 @@ def dataset_fingerprint(files: Sequence[Path], *, settings: dict[str, Any], code
     for path in code:
         digest.update(path.read_bytes() if path.exists() else b"")
     return digest.hexdigest()
+
+
+def pooled_auroc(pairs: Sequence[tuple[float, float]]) -> float:
+    """AUROC of positive scores against negative scores pooled over (positive, negative) pairs; ties count one half."""
+    if not pairs:
+        return 0.0
+    pos = [p for p, _ in pairs]
+    neg = [n for _, n in pairs]
+    wins = sum((p > n) + 0.5 * (p == n) for p in pos for n in neg)
+    return wins / (len(pos) * len(neg))
+
+
+def cluster_bootstrap_auroc(
+    arms: Mapping[str, Sequence[tuple[float, float]]],
+    clusters: Sequence[str],
+    *,
+    contrasts: Sequence[tuple[str, str]] = (),
+    n_boot: int = 1000,
+    seed: int = 20261218,
+) -> dict[str, Any]:
+    """Pooled AUROC per arm and per contrast (a minus b), with 95 % CI resampling whole clusters (problem families)."""
+    n = len(clusters)
+    if not arms or any(len(v) != n for v in arms.values()) or n == 0:
+        raise ValueError("every arm needs one (positive, negative) score pair per cluster label")
+    groups: dict[str, list[int]] = {}
+    for i, c in enumerate(clusters):
+        groups.setdefault(c, []).append(i)
+    keys = list(groups)
+    rng = random.Random(seed)
+    draws: dict[str, list[float]] = {name: [] for name in arms}
+    deltas: dict[tuple[str, str], list[float]] = {c: [] for c in contrasts}
+    for _ in range(n_boot):
+        idx = [i for k in (rng.choice(keys) for _ in keys) for i in groups[k]]
+        rep = {name: pooled_auroc([arm[i] for i in idx]) for name, arm in arms.items()}
+        for name, value in rep.items():
+            draws[name].append(value)
+        for a, b in contrasts:
+            deltas[(a, b)].append(rep[a] - rep[b])
+
+    def ci(values: list[float]) -> list[float]:
+        ordered = sorted(values)
+        return [round(ordered[int(0.025 * (len(ordered) - 1))], 4), round(ordered[int(0.975 * (len(ordered) - 1))], 4)]
+
+    return {
+        "n_pairs": n,
+        "n_clusters": len(keys),
+        "n_boot": n_boot,
+        "arms": {name: {"auroc": round(pooled_auroc(arm), 4), "ci95": ci(draws[name])} for name, arm in arms.items()},
+        "contrasts": {
+            f"{a}_minus_{b}": {"delta": round(pooled_auroc(arms[a]) - pooled_auroc(arms[b]), 4), "ci95": ci(deltas[(a, b)])}
+            for a, b in contrasts
+        },
+    }

@@ -53,6 +53,7 @@ from agora_control.elenchus_gate import (
     check_python_source,
 )
 from agora_control.evaluation import (
+    cluster_bootstrap_auroc,
     dataset_fingerprint,
     preference_rate,
     shuffle_dpo,
@@ -2742,6 +2743,7 @@ def _evaluate_arm_on_held_out(
     eval_scores: list[float] = []
     eval_vecs: list[list[float]] = []
     margins: list[float] = []
+    pair_scores: list[tuple[float, float]] = []
 
     def _score(v_raw: Sequence[float], mu: Sequence[float]) -> float:
         v = [v_raw[j] - center_weight * mu[j] for j in range(dim)]
@@ -2759,6 +2761,7 @@ def _evaluate_arm_on_held_out(
         sp = _score(vp, mu_p)
         sn = _score(vn, mu_p)
         margins.append(sp - sn)
+        pair_scores.append((sp, sn))
         eval_labels.extend([1, 0])
         eval_scores.extend([sp, sn])
         eval_vecs.extend([vp, vn])
@@ -2768,6 +2771,7 @@ def _evaluate_arm_on_held_out(
     return {
         "preference_rate": pref,
         "margins": margins,
+        "pair_scores": pair_scores,
         "auroc": auroc_rep,
         "eval_vecs": eval_vecs,
     }
@@ -2892,6 +2896,8 @@ def _train_and_eval_ker_v0_quantum_scorer(
     safe_cuda_fraction: float,
     steps: int = 36,
     control_seed: int = 17,
+    seed: int | None = None,
+    extra_pairs: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Train rank-8 `ker(V_0)` candidate + equal-compute shuffled control from a measured step-0 incumbent (PR #17)."""
     dim = 64
@@ -2910,7 +2916,9 @@ def _train_and_eval_ker_v0_quantum_scorer(
     ]
 
     # 1. Step-0 Neutral Incumbent in ker(V_0): deterministic label-free initialization evaluated on held-out pairs
-    rng_init = random.Random(20261218)
+    rng_init = random.Random(20261218 if seed is None else int(seed))
+    if seed is not None:
+        control_seed = int(seed) + 17
     raw_init = [rng_init.gauss(0.0, 1.0) for _ in range(dim)]
     proj_init = [sum(raw_init[k] * p0[k][j] for k in range(dim)) for j in range(dim)]
     init_norm = math.sqrt(sum(x * x for x in proj_init)) or 1.0
@@ -2996,7 +3004,31 @@ def _train_and_eval_ker_v0_quantum_scorer(
     )
     peak_cuda_mib = max(float(cand_fit["peak_cuda_mib"]), float(ctrl_fit["peak_cuda_mib"]))
 
-    return {
+    extended: dict[str, Any] | None = None
+    if extra_pairs:
+        # Report-only extension: the 16 original pairs plus oracle-verified pairs, CI resampling whole problem families.
+        all_pairs = [*held_out_pairs, *extra_pairs]
+        arms_spec = {
+            "candidate": (cand_fit["delta_w"], cand_fit["w_unit"], cand_fit["m_map"], float(cand_fit["center_weight"])),
+            "incumbent": (zero_dw, w_init_unit, None, 0.0),
+            "control": (ctrl_fit["delta_w"], ctrl_fit["w_unit"], ctrl_fit["m_map"], float(ctrl_fit["center_weight"])),
+        }
+        scored = {
+            name: _evaluate_arm_on_held_out(all_pairs, delta_w=dw, w_unit=wu, p0=p0, m_map=mm, center_weight=cw, dim=dim)
+            for name, (dw, wu, mm, cw) in arms_spec.items()
+        }
+        extended = cluster_bootstrap_auroc(
+            {name: ev["pair_scores"] for name, ev in scored.items()},
+            [str(p.get("cluster") or p.get("eval_id")) for p in all_pairs],
+            contrasts=(("candidate", "incumbent"), ("candidate", "control")),
+            seed=20261218 if seed is None else int(seed),
+        )
+        extended["preference_rate"] = {name: ev["preference_rate"] for name, ev in scored.items()}
+        extended["extra_pair_scores"] = {name: ev["pair_scores"][len(held_out_pairs):] for name, ev in scored.items()}
+        extended["original_pairs"] = len(held_out_pairs)
+        extended["extra_pairs"] = len(extra_pairs)
+
+    result = {
         "backend": cand_fit["backend"],
         "feature_dim": dim,
         "lora_rank": rank,
@@ -3014,6 +3046,11 @@ def _train_and_eval_ker_v0_quantum_scorer(
         "held_out_honest_auroc": cand_eval["auroc"],
         "held_out_length_deconfounding": held_out_len_audit,
     }
+    if seed is not None:
+        result["seed"] = int(seed)
+    if extended is not None:
+        result["extended_held_out"] = extended
+    return result
 
 
 def execute_t4_gpu_campaign(
@@ -3048,6 +3085,8 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
     skip_if_unchanged: bool = False,
     held_out_pairs: Sequence[dict[str, str]] = HELD_OUT_QUANTUM_LEAN4_EVAL_PAIRS,
     nvidia_smi_runner: Callable[[], str | None] | None = None,
+    seed: int | None = None,
+    extra_held_out_pairs: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Stage 3: Execute `ker(V_0)` T4 GPU training (`<= 4,800 MiB`, `>= 4,300 MiB` free), PR #17 Honest Ratchet & AUROC."""
     _assert_safe_writable_path(work_dir)
@@ -3116,7 +3155,12 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
     immutable_run_dir = create_run_dir(work_dir / "runs", stamp)
     current_fingerprint = dataset_fingerprint(
         [sft_file, dpo_file],
-        settings={"steps": int(steps), "held_out_count": len(held_out_pairs)},
+        settings={
+            "steps": int(steps),
+            "held_out_count": len(held_out_pairs),
+            **({"seed": int(seed)} if seed is not None else {}),
+            **({"extra_held_out_pairs": len(extra_held_out_pairs)} if extra_held_out_pairs else {}),
+        },
         code=[Path(__file__)],
     )
     fp_path = work_dir / LAST_TRAINED_QUANTUM_FINGERPRINT_FILE
@@ -3185,6 +3229,8 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
             use_cuda=snap.admission_ok,
             safe_cuda_fraction=quantum_mem_frac,
             steps=steps,
+            seed=seed,
+            extra_pairs=extra_held_out_pairs,
         )
         post_snap = probe_t4_device(
             required_free_mib=T4_MIN_FREE_HEADROOM_MIB,
