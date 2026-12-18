@@ -95,6 +95,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Skip optional Redis STM stream push during Stage 2 dataset staging.",
     )
+    parser.add_argument(
+        "--skip-if-unchanged",
+        action="store_true",
+        default=False,
+        help="Skip Stage-3 retraining when dataset, settings, and code SHA-256 fingerprint matches last passed run (PR #17).",
+    )
     return parser
 
 
@@ -124,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         steps=args.steps,
         require_cuda=bool(args.require_cuda),
         allow_cpu_dry_run=bool(args.allow_cpu_dry_run),
+        skip_if_unchanged=bool(args.skip_if_unchanged),
         sync_redis=not bool(args.no_redis_sync),
     )
     sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

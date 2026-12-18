@@ -54,12 +54,12 @@ class _MockRedisClient(RedisCliClient):
         return f"{len(self.logged)}-0"
 
 
-def test_12_subtask_reference_solutions_and_negative_controls(tmp_path: Path) -> None:
-    assert len(QUANTUM_LEAN4_BENCHMARK_TASKS) == 12
+def test_16_subtask_reference_solutions_and_negative_controls(tmp_path: Path) -> None:
+    assert len(QUANTUM_LEAN4_BENCHMARK_TASKS) == 16
     py_tasks = [t for t in QUANTUM_LEAN4_BENCHMARK_TASKS if t.lang == "python"]
     lean_tasks = [t for t in QUANTUM_LEAN4_BENCHMARK_TASKS if t.lang == "lean"]
-    assert len(py_tasks) == 6
-    assert len(lean_tasks) == 6
+    assert len(py_tasks) == 8
+    assert len(lean_tasks) == 8
 
     lean_exe = resolve_lean_binary()
 
@@ -364,10 +364,13 @@ def test_dual_path_auroc_length_audit_and_end_to_end_cli_campaign(
         sync_redis=True,
         redis_client=mock_redis,
     )
+    assert len(HELD_OUT_QUANTUM_LEAN4_EVAL_PAIRS) == 16
     assert ds_stage["status"] == "pass"
+    assert ds_stage["external_quantum_shard_total_records_seen"] == 4
+    assert ds_stage["external_quantum_shard_verified_sft_count"] == 3
     assert ds_stage["external_quantum_shard_pairs_ingested"] == 2
     assert ds_stage["held_out_dedup_skipped"] == 1
-    assert ds_stage["redis_stm_sync"]["entries_pushed"] == 14
+    assert ds_stage["redis_stm_sync"]["entries_pushed"] == 18
 
     # Full CLI end-to-end execution via scripts/run_t4_quantum_and_lean4_gpu_campaign.py
     cli_path = Path(__file__).resolve().parents[1] / "scripts" / "run_t4_quantum_and_lean4_gpu_campaign.py"
@@ -570,4 +573,87 @@ def test_live_ollama_cascade_path_and_fail_closed_edge_branches(
     assert poison_res["status"] == "fail"
     assert poison_res["exit_code"] == 1
     assert "gate5_gwaya_zero_stub: failed" in poison_res["ratchet_5gate_decision"]["failed_gates"]
+
+
+def test_pr17_honest_ratchet_immutable_runs_124triples_and_waiter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    monkeypatch.setenv("AGORA_GPU_LEASE_SCRIPT", "")
+    work = tmp_path / "pr17_quantum_ratchet"
+    real_qrepo = Path("/home/antigravity/xaviercallens/SocrateAI-Scientific-QuantumComputing")
+    qrepo_arg = real_qrepo if (real_qrepo / "solvers" / "quantumlm_loop" / "shards").is_dir() else None
+
+    ds = stage_quantum_dream_v22_datasets(
+        work_dir=work,
+        quantum_repo_dir=qrepo_arg,
+        sync_redis=False,
+    )
+    assert ds["status"] == "pass"
+    if qrepo_arg is not None:
+        assert len(ds["external_quantum_shards_discovered"]) >= 9
+        assert ds["external_quantum_shard_total_records_seen"] >= 124
+        assert ds["external_quantum_shard_verified_sft_count"] >= 120
+        assert ds["external_quantum_shard_jepa_views_ingested"] >= 100
+
+    # First Stage-3 run: trains, measures step-0 incumbent & equal-compute shuffled control, writes immutable run_dir
+    run1 = run_quantum_t4_ker_v0_training_and_ratchet(
+        work_dir=work,
+        quantum_repo_dir=qrepo_arg,
+        steps=20,
+        require_cuda=False,
+        skip_if_unchanged=True,
+        nvidia_smi_runner=lambda: None,
+    )
+    assert run1["status"] == "pass" and run1["exit_code"] == 0
+    assert run1["training_skipped"] is False
+    ev1 = run1["ker_v0_honest_auroc_evaluation"]
+    assert ev1["prompt_midpoint_centering"] is True
+    assert ev1["held_out_within_pair_accuracy"] > ev1["step0_incumbent_held_out_preference_rate"]
+    assert ev1["held_out_within_pair_accuracy"] >= ev1["equal_compute_shuffled_control_preference_rate"] + 0.08
+    assert Path(run1["run_dir"]).is_dir()
+    assert (Path(run1["run_dir"]) / "stage3_receipt.json").is_file()
+
+    # Second Stage-3 run with identical data/settings/code and skip_if_unchanged=True: skips retraining in a NEW run_dir
+    run2 = run_quantum_t4_ker_v0_training_and_ratchet(
+        work_dir=work,
+        quantum_repo_dir=qrepo_arg,
+        steps=20,
+        require_cuda=False,
+        skip_if_unchanged=True,
+        nvidia_smi_runner=lambda: None,
+    )
+    assert run2["status"] == "pass" and run2["exit_code"] == 0
+    assert run2["training_skipped"] is True
+    assert run2["run_dir"] != run1["run_dir"]
+    assert (Path(run1["run_dir"]) / "stage3_receipt.json").is_file()
+
+    # Waiter script checks: --help exits 0, PAUSE file exits 0, missing nvidia-smi with --once exits 75 (EX_TEMPFAIL)
+    waiter = Path(__file__).resolve().parents[1] / "scripts" / "run_t4_quantum_when_free.sh"
+    assert waiter.is_file()
+    res_help = subprocess.run(["bash", str(waiter), "--help"], capture_output=True, text=True, check=False)
+    assert res_help.returncode == 0 and "run_t4_quantum_when_free.sh" in res_help.stdout
+
+    pause_f = tmp_path / "PAUSE"
+    pause_f.write_text("paused\n", encoding="utf-8")
+    res_pause = subprocess.run(
+        ["bash", str(waiter), "--work-dir", str(tmp_path / "w_pause"), "--pause-file", str(pause_f)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_pause.returncode == 0 and "SKIPPED: pause file exists" in res_pause.stdout
+
+    env_busy = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "NVIDIA_SMI_BIN": "/nonexistent/nvidia-smi"}
+    res_once = subprocess.run(
+        ["bash", str(waiter), "--once", "--work-dir", str(tmp_path / "w_once"), "--pause-file", str(tmp_path / "NO_PAUSE")],
+        capture_output=True,
+        text=True,
+        env=env_busy,
+        check=False,
+    )
+    assert res_once.returncode == 75
+
 
