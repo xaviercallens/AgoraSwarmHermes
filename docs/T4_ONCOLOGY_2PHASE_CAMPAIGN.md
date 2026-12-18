@@ -49,6 +49,29 @@ bash scripts/run_t4_oncology_2phase_campaign.sh \
 - `cellgemma_latent_probe.py --embed` tourne en FP16 `batch = 1` (`~15 min` mesurées sur `392` gènes), suivi de `--analyse` sur CPU (rival texte `rho = 0,094`).
 - Ajouter `--expect-bulk-sha <SHA>` et `--expect-controls-sha <SHA>` si les empreintes sont épinglées dans le pré-enregistrement.
 
+### Reçu externe `JEPA-BioLM` B2 (`HiveMind#1194`, 2026-12-18) & lancement différé dans la journée
+`HiveMind#1194` (`ff2c61e4`, `2026-12-18T05:19:01Z`) a déjà exécuté `JEPA-BioLM` Amendement B2 sur la banque exacte de `36` tâches Oncologie (`tasks_sha256 = c3d6ea49…`, verdict **`NOT_MET`**, non promu, rescore 5 seeds **`85,73`**). **Ne pas relancer `phase0_gpu`** (interdit par le pré-enregistrement B2).
+
+- Passé avec `--external-biolm-b2-receipt` (et optionnellement `--external-biolm-b2-rescore`), `run_t4_oncology_2phase_campaign.py` vérifie `tasks_sha256 == c3d6ea49…`, enregistre honnêtement `phase0_biolm_b2_t4` comme **`completed_not_met_external`** (`gate_met: false`, `promoted: false`, **absent** de `passed_step_ids`), évite de rejouer `~4,7 h` de T4 et débloque la Phase 1 `CellGemma` Option A.
+- Le wrapper [`scripts/run_t4_oncology_when_free.sh`](../scripts/run_t4_oncology_when_free.sh) (`flock`, respect de `~/ops/PAUSE`, sonde `nvidia-smi` + `gpu_lease.py` + `t4_gpu.lock`, `2` sondes libres consécutives, code de sortie `75` `EX_TEMPFAIL` si occupé jusqu'à l'échéance) lance **`phase0_cpu` immédiatement** puis attend la disponibilité de la T4 (`>= 14 360 MiB` libres) pour lancer la **Phase 1 Option A** :
+
+```bash
+# En session tmux sur socreateai-agora-hermes-node1 (détecte automatiquement le reçu HiveMind #1194)
+bash scripts/run_t4_oncology_when_free.sh \
+  --phase phase1 \
+  --wait-hours 12 \
+  --poll-seconds 60 \
+  --log-file /mnt/disks/disk-socrateai-local-1/agora_control/logs/oncology_t4_waiter.log \
+  -- \
+  --approve-phase1-waiver \
+  --confirm-k562-npz /mnt/disks/disk-socrateai-local-1/oncology_data/confirm_k562_v1.npz \
+  --cellgemma-dir /mnt/disks/disk-socrateai-local-1/models/cellgemma-e4b \
+  --ipsc-bulk /mnt/disks/disk-socrateai-local-1/oncology_data/ipsc_bulk.npz \
+  --ipsc-controls /mnt/disks/disk-socrateai-local-1/oncology_data/ipsc_controls.npz
+
+# Variante cron (toutes les 15 min, sortie 75 si occupé) : ajouter --once --skip-phase0-cpu
+```
+
 ### Phase 2 — `CellGemma`, **Option B** (GPU Spot `>= 24 GiB`, différée)
 Toujours marquée **`deferred_owner_gated`** par défaut et **jamais provisionnée automatiquement**. Elle ne s'exécute que si **toutes** ces conditions sont réunies :
 1. Reçus Phase 0 et Phase 1 relus (`--prior-receipt`).

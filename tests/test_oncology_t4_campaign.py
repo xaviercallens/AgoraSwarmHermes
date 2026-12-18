@@ -586,3 +586,194 @@ def test_firewall_sanity_failure_raises(tmp_path: Path, monkeypatch: pytest.Monk
             hivemind_repo=fx["hm"],
             oncology_repo=fx["onco"],
         )
+
+
+def _write_ext_b2(tmp_path: Path, *, selected_iter: int = 0, verdict: str = "NOT_MET") -> tuple[Path, Path]:
+    tr = tmp_path / "b2_train.json"
+    rs = tmp_path / "b2_rescore.json"
+    tr.write_text(
+        json.dumps(
+            {
+                "tasks_sha256": BIOLM_B2_TASKS_SHA256,
+                "n_validation": 12,
+                "n_test_ext": 12,
+                "selected_iteration": selected_iter,
+                "history": [{"iteration": 0, "val_composite": 65.56}],
+                "gpu_seconds": 14682.0,
+                "stop_reason": "gpu budget reached before iteration 2",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rs.write_text(
+        json.dumps(
+            {
+                "schema": "hivemind.jepa_x.rescore.v1",
+                "domain": "bio",
+                "verdict": verdict,
+                "composite_published_mean": 85.73,
+                "composite_published_range": [80.98, 89.73],
+                "rankme": 54.619,
+                "target_mean_ge": 94.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return tr, rs
+
+
+def test_external_biolm_b2_receipt_validation_and_unlock(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    fx = _make_fake_repos(tmp_path)
+    no_script = tmp_path / "no_lease.py"
+    tr, rs = _write_ext_b2(tmp_path, selected_iter=0, verdict="NOT_MET")
+
+    # Validation error branches.
+    with pytest.raises(FileNotFoundError):
+        otc.load_external_biolm_b2_receipt(tmp_path / "missing.json")
+    with pytest.raises(FileNotFoundError):
+        otc.load_external_biolm_b2_receipt(tr, tmp_path / "missing_rs.json")
+    with pytest.raises(ValueError, match="requires --external-biolm-b2-receipt"):
+        otc.run_oncology_t4_campaign(mode="plan", repo_root=REPO_ROOT, work_dir=fx["wd"], external_biolm_b2_rescore=rs)
+
+    bad_sha = tmp_path / "bad_sha.json"
+    bad_sha.write_text(json.dumps({"tasks_sha256": "0" * 64}), encoding="utf-8")
+    with pytest.raises(ValueError, match="tasks_sha256 mismatch"):
+        otc.load_external_biolm_b2_receipt(bad_sha)
+
+    bad_split = tmp_path / "bad_split.json"
+    bad_split.write_text(json.dumps({"tasks_sha256": BIOLM_B2_TASKS_SHA256, "n_validation": 3, "n_test_ext": 2}), encoding="utf-8")
+    with pytest.raises(ValueError, match="amendment floor"):
+        otc.load_external_biolm_b2_receipt(bad_split)
+
+    bad_hist = tmp_path / "bad_hist.json"
+    bad_hist.write_text(json.dumps({"tasks_sha256": BIOLM_B2_TASKS_SHA256, "n_validation": 12, "n_test_ext": 12}), encoding="utf-8")
+    with pytest.raises(ValueError, match="selected_iteration"):
+        otc.load_external_biolm_b2_receipt(bad_hist)
+
+    tr_it1, rs_met = _write_ext_b2(tmp_path / "met", selected_iter=1, verdict="MET") if (tmp_path / "met").mkdir() or True else (tr, rs)
+    with pytest.raises(ValueError, match="selected iteration > 0"):
+        otc.load_external_biolm_b2_receipt(tr_it1)
+    met_info = otc.load_external_biolm_b2_receipt(tr_it1, rs_met)
+    assert met_info["status"] == "completed_met_external" and met_info["gate_met"] is True and met_info["promoted"] is True
+
+    bad_rs = tmp_path / "bad_rs.json"
+    bad_rs.write_text(json.dumps({"schema": "wrong", "domain": "bio"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema/domain"):
+        otc.load_external_biolm_b2_receipt(tr, bad_rs)
+    bad_rs.write_text(json.dumps({"schema": "hivemind.jepa_x.rescore.v1", "domain": "bio", "verdict": "MAYBE"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported"):
+        otc.load_external_biolm_b2_receipt(tr, bad_rs)
+
+    # Without rescore, selected_iteration == 0 resolves honestly to NOT_MET.
+    no_rs = otc.load_external_biolm_b2_receipt(tr)
+    assert no_rs["status"] == "completed_not_met_external" and no_rs["rescore"] is None
+
+    # Check mode: phase0 with external B2 needs 0 GPU; phase1 needs 14,360 MiB (12,000 fails, 15,000 passes).
+    chk_p0 = otc.run_oncology_t4_campaign(
+        mode="check", phase="phase0", repo_root=REPO_ROOT, work_dir=fx["wd"],
+        hivemind_repo=fx["hm"], oncology_repo=fx["onco"],
+        external_biolm_b2_receipt=tr, external_biolm_b2_rescore=rs,
+        nvidia_smi_runner=lambda: None,
+    )
+    assert chk_p0.exit_code == 0 and chk_p0.satisfied_external_step_ids == ("phase0_biolm_b2_t4",)
+    chk_p1_low = otc.run_oncology_t4_campaign(
+        mode="check", phase="phase1", repo_root=REPO_ROOT, work_dir=fx["wd"],
+        hivemind_repo=fx["hm"], oncology_repo=fx["onco"],
+        external_biolm_b2_receipt=tr,
+        nvidia_smi_runner=lambda: "Tesla T4, 15360, 12000, 7.5",
+    )
+    assert chk_p1_low.exit_code == 2
+
+    # Execute phase0 skips re-running BioLM B2, records completed_not_met_external, keeps passed_step_ids honest.
+    ran_cmds: list[list[str]] = []
+
+    def fake_runner(argv, cwd, env, timeout_s):
+        ran_cmds.append(argv)
+        if "--embed" in argv:
+            od = Path(argv[argv.index("--out-dir") + 1])
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "latent_embeddings.npz").write_bytes(b"emb")
+        if "--analyse" in argv:
+            od = Path(argv[argv.index("--out-dir") + 1])
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "latent_probe_result.json").write_text(json.dumps({"baselines": {"text_char_3gram": {"rho": 0.094}}, "layers": {"last": {"rho": 0.05}}}), encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+    p0 = otc.run_oncology_t4_campaign(
+        mode="execute", phase="phase0", repo_root=REPO_ROOT, work_dir=fx["wd"],
+        hivemind_repo=fx["hm"], oncology_repo=fx["onco"],
+        external_biolm_b2_receipt=tr, external_biolm_b2_rescore=rs,
+        lock_path=fx["lock"], lease_script=no_script,
+        nvidia_smi_runner=lambda: None, command_runner=fake_runner,
+    )
+    assert p0.exit_code == 0
+    assert "phase0_biolm_b2_t4" not in p0.passed_step_ids
+    assert "phase0_biolm_b2_t4" in p0.satisfied_external_step_ids
+    assert p0.steps[0]["status"] == "completed_not_met_external"
+    assert p0.steps[0]["gate_met"] is False and p0.steps[0]["promoted"] is False
+    assert not any("T4_biolm_b2_oncology_queue.json" in " ".join(c) for c in ran_cmds)
+
+    # Prior receipt from p0 carries satisfied_external_step_ids and unlocks Phase 1 without re-passing --external-*.
+    p1 = otc.run_oncology_t4_campaign(
+        mode="execute", phase="phase1", repo_root=REPO_ROOT, work_dir=fx["wd"],
+        hivemind_repo=fx["hm"], oncology_repo=fx["onco"],
+        prior_receipt=Path(p0.receipt_path),
+        lock_path=fx["lock"], lease_script=no_script,
+        approve_phase1_waiver=True,
+        confirm_k562_npz=fx["k562"], cellgemma_dir=fx["cg_dir"],
+        ipsc_bulk=fx["bulk"], ipsc_controls=fx["ctrl"],
+        nvidia_smi_runner=lambda: "Tesla T4, 15360, 15000, 7.5",
+        command_runner=fake_runner,
+    )
+    assert p1.exit_code == 0 and p1.status == "pass"
+    assert "phase0_biolm_b2_t4" not in p1.passed_step_ids
+    assert "phase1_cellgemma_latent_probe_t4" in p1.passed_step_ids
+    assert "phase0_biolm_b2_t4" in p1.satisfied_external_step_ids
+
+    # CLI flags in plan mode.
+    mod = _load_cli_module()
+    rc = mod.main(["--mode", "plan", "--phase", "phase1", "--work-dir", str(fx["wd"]), "--hivemind-repo", str(fx["hm"]), "--oncology-repo", str(fx["onco"]), "--external-biolm-b2-receipt", str(tr), "--external-biolm-b2-rescore", str(rs)])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["satisfied_external_step_ids"] == ["phase0_biolm_b2_t4"]
+
+
+def test_waiter_shell_script_guards(tmp_path: Path) -> None:
+    waiter = REPO_ROOT / "scripts" / "run_t4_oncology_when_free.sh"
+    assert waiter.is_file()
+    syn = subprocess.run(["bash", "-n", str(waiter)], capture_output=True, text=True, check=False)
+    assert syn.returncode == 0, syn.stderr
+
+    hlp = subprocess.run(["bash", str(waiter), "--help"], capture_output=True, text=True, check=False)
+    assert hlp.returncode == 0 and "--wait-hours" in hlp.stdout
+
+    wd = tmp_path / "work" / "oncology_t4_campaign"
+    pause = tmp_path / "PAUSE"
+    pause.write_text("paused\n", encoding="utf-8")
+    p_res = subprocess.run(
+        ["bash", str(waiter), "--skip-phase0-cpu", "--once", "--work-dir", str(wd), "--pause-file", str(pause)],
+        capture_output=True, text=True, check=False,
+    )
+    assert p_res.returncode == 0 and "pause file exists" in p_res.stdout
+    pause.unlink()
+
+    # Fake busy nvidia-smi -> exit 75 (EX_TEMPFAIL).
+    fake_smi = tmp_path / "fake_smi.sh"
+    fake_smi.write_text("#!/usr/bin/env bash\necho '8000, 7360, 65'\n", encoding="utf-8")
+    fake_smi.chmod(0o755)
+    busy = subprocess.run(
+        ["bash", str(waiter), "--skip-phase0-cpu", "--once", "--no-auto-external-b2", "--work-dir", str(wd), "--pause-file", str(pause)],
+        env={**{"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(tmp_path)}, "NVIDIA_SMI_BIN": str(fake_smi), "AGORA_GPU_LEASE_SCRIPT": ""},
+        capture_output=True, text=True, check=False,
+    )
+    assert busy.returncode == 75 and "EX_TEMPFAIL" in busy.stdout
+
+    # Idempotent skip when prior receipt already passed phase1 probe.
+    wd.mkdir(parents=True, exist_ok=True)
+    (wd / "oncology_t4_campaign_receipt.json").write_text(json.dumps({"passed_step_ids": ["phase1_cellgemma_latent_probe_t4"]}), encoding="utf-8")
+    done = subprocess.run(
+        ["bash", str(waiter), "--skip-phase0-cpu", "--once", "--no-auto-external-b2", "--work-dir", str(wd), "--pause-file", str(pause)],
+        env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(tmp_path)},
+        capture_output=True, text=True, check=False,
+    )
+    assert done.returncode == 0 and "already passed" in done.stdout

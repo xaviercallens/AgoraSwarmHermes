@@ -126,6 +126,10 @@ class CampaignReport:
     escalation: dict[str, Any]
     receipt_path: str
     receipt_sha256: str = field(default="")
+    satisfied_external_step_ids: tuple[str, ...] = field(default=())
+
+
+EXTERNAL_COMPLETED_STATUSES = frozenset({"completed_not_met_external", "completed_met_external"})
 
 
 def _utc_now() -> str:
@@ -467,7 +471,7 @@ def build_campaign_plan(
             required_paths=(str(onco / "sim" / "nbi_architecture.py"),),
             output_path=str(wd / "oncology_nbi_audit.json"),
             goal_ids=("G0", "G2"),
-            note="Verifies 44 registry slots, 41 SHA-256 digests, Lean gate logs, and 16 fast controls.",
+            note="Verifies NBI bench registry slots/SHA-256 digests, Lean gate logs, and 16 fast controls.",
         ),
         CampaignStep(
             step_id="phase1_cellgemma_exp12_cpu",
@@ -576,16 +580,95 @@ def build_campaign_plan(
     return [step for step in all_steps if _phase_selected(step.phase, phase)]
 
 
-def _load_prior_passed_steps(prior_receipt: Path | None) -> tuple[set[str], tuple[str, ...]]:
+def load_external_biolm_b2_receipt(
+    training_receipt: Path,
+    rescore_receipt: Path | None = None,
+) -> dict[str, Any]:
+    """Validate an external HiveMind JEPA-BioLM B2 receipt without fabricating a `pass`."""
+    tpath = training_receipt.expanduser().resolve()
+    if not tpath.is_file():
+        raise FileNotFoundError(f"External BioLM B2 training receipt not found: {tpath}")
+    tbytes = tpath.read_bytes()
+    tdata = json.loads(tbytes.decode("utf-8"))
+    if tdata.get("tasks_sha256") != BIOLM_B2_TASKS_SHA256:
+        raise ValueError(
+            f"External BioLM B2 tasks_sha256 mismatch: expected {BIOLM_B2_TASKS_SHA256}, "
+            f"got {tdata.get('tasks_sha256')!r}"
+        )
+    n_val = int(tdata.get("n_validation", 0))
+    n_ext = int(tdata.get("n_test_ext", 0))
+    if n_val < 12 or n_ext < 8:
+        raise ValueError(
+            f"External BioLM B2 split below amendment floor: n_validation={n_val} (<12) or n_test_ext={n_ext} (<8)"
+        )
+    if "selected_iteration" not in tdata or not isinstance(tdata.get("history"), list) or not tdata["history"]:
+        raise ValueError("External BioLM B2 training receipt missing selected_iteration or non-empty history")
+    selected_iter = int(tdata["selected_iteration"])
+
+    rescore_info: dict[str, Any] | None = None
+    if rescore_receipt is not None:
+        rpath = rescore_receipt.expanduser().resolve()
+        if not rpath.is_file():
+            raise FileNotFoundError(f"External BioLM B2 rescore receipt not found: {rpath}")
+        rbytes = rpath.read_bytes()
+        rdata = json.loads(rbytes.decode("utf-8"))
+        if rdata.get("schema") != "hivemind.jepa_x.rescore.v1" or rdata.get("domain") != "bio":
+            raise ValueError(
+                f"Unexpected external BioLM B2 rescore schema/domain: {rdata.get('schema')!r}/{rdata.get('domain')!r}"
+            )
+        verdict = str(rdata.get("verdict", ""))
+        if verdict not in {"MET", "NOT_MET"}:
+            raise ValueError(f"Unsupported external BioLM B2 rescore verdict: {verdict!r}")
+        rescore_info = {
+            "path": str(rpath),
+            "sha256": _sha256_bytes(rbytes),
+            "verdict": verdict,
+            "composite_published_mean": rdata.get("composite_published_mean"),
+            "composite_published_range": rdata.get("composite_published_range"),
+            "rankme": rdata.get("rankme"),
+            "target_mean_ge": rdata.get("target_mean_ge"),
+        }
+    elif selected_iter == 0:
+        verdict = "NOT_MET"
+    else:
+        raise ValueError(
+            "External BioLM B2 training selected iteration > 0; pass --external-biolm-b2-rescore to verify verdict"
+        )
+
+    gate_met = verdict == "MET" and selected_iter > 0
+    return {
+        "step_id": "phase0_biolm_b2_t4",
+        "source": "external_hivemind_receipt",
+        "training_receipt_path": str(tpath),
+        "training_receipt_sha256": _sha256_bytes(tbytes),
+        "tasks_sha256": BIOLM_B2_TASKS_SHA256,
+        "n_validation": n_val,
+        "n_test_ext": n_ext,
+        "selected_iteration": selected_iter,
+        "gpu_seconds": tdata.get("gpu_seconds"),
+        "stop_reason": tdata.get("stop_reason", ""),
+        "external_verdict": verdict,
+        "gate_met": gate_met,
+        "promoted": gate_met,
+        "status": "completed_met_external" if gate_met else "completed_not_met_external",
+        "rescore": rescore_info,
+    }
+
+
+def _load_prior_passed_steps(prior_receipt: Path | None) -> tuple[set[str], set[str], tuple[str, ...]]:
     if prior_receipt is None:
-        return set(), ()
+        return set(), set(), ()
     if not prior_receipt.is_file():
         raise FileNotFoundError(f"Prior receipt not found: {prior_receipt}")
     data = json.loads(prior_receipt.read_text(encoding="utf-8"))
     passed = {str(sid) for sid in data.get("passed_step_ids", [])}
     passed.update(str(s["step_id"]) for s in data.get("steps", []) if s.get("status") == "pass")
+    satisfied_ext = {str(sid) for sid in data.get("satisfied_external_step_ids", [])}
+    satisfied_ext.update(
+        str(s["step_id"]) for s in data.get("steps", []) if s.get("status") in EXTERNAL_COMPLETED_STATUSES
+    )
     triggers = tuple(str(t) for t in data.get("escalation", {}).get("triggers_fired", []))
-    return passed, triggers
+    return passed, satisfied_ext, triggers
 
 
 def _seal_and_write_receipt(report: CampaignReport, primary_path: Path, extra_path: Path | None) -> CampaignReport:
@@ -595,7 +678,13 @@ def _seal_and_write_receipt(report: CampaignReport, primary_path: Path, extra_pa
     canonical = json.dumps(body, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
     digest = _sha256_bytes(canonical)
     sealed = CampaignReport(
-        **{**body, "steps": report.steps, "passed_step_ids": report.passed_step_ids, "receipt_sha256": digest}
+        **{
+            **body,
+            "steps": report.steps,
+            "passed_step_ids": report.passed_step_ids,
+            "satisfied_external_step_ids": report.satisfied_external_step_ids,
+            "receipt_sha256": digest,
+        }
     )
     serialized = json.dumps(asdict(sealed), ensure_ascii=False, indent=2) + "\n"
     primary_path.parent.mkdir(parents=True, exist_ok=True)
@@ -643,6 +732,8 @@ def run_oncology_t4_campaign(
     hivemind_repo: Path | None = None,
     oncology_repo: Path | None = None,
     prior_receipt: Path | None = None,
+    external_biolm_b2_receipt: Path | None = None,
+    external_biolm_b2_rescore: Path | None = None,
     receipt_out: Path | None = None,
     manifest_path: Path | None = None,
     lock_path: Path | None = None,
@@ -674,10 +765,18 @@ def run_oncology_t4_campaign(
     mpath = (manifest_path or root / DEFAULT_MANIFEST_REL).expanduser().resolve()
     lpath = (lock_path or paths.gpu_lease_file).expanduser().resolve()
 
+    if external_biolm_b2_rescore is not None and external_biolm_b2_receipt is None:
+        raise ValueError("--external-biolm-b2-rescore requires --external-biolm-b2-receipt")
+    external_b2_info: dict[str, Any] | None = None
+    if external_biolm_b2_receipt is not None:
+        external_b2_info = load_external_biolm_b2_receipt(external_biolm_b2_receipt, external_biolm_b2_rescore)
+
     assert_safe_writable(wd)
     preflight = _run_preflight(mpath, hm, onco)
     if not preflight["firewall_sanity_ok"]:
         raise RuntimeError("NBI firewall sanity check failed (F1/F5/F7)")
+    if external_b2_info is not None:
+        preflight["external_biolm_b2"] = external_b2_info
 
     steps = build_campaign_plan(
         phase=phase,
@@ -698,10 +797,17 @@ def run_oncology_t4_campaign(
     for step in steps:
         assert_safe_writable(step.output_path)
 
-    needs_gpu = any(s.requires_gpu and s.phase != "phase2" for s in steps)
+    active_gpu_steps = [
+        s
+        for s in steps
+        if s.requires_gpu and s.phase != "phase2" and not (s.step_id == "phase0_biolm_b2_t4" and external_b2_info is not None)
+    ]
+    needs_gpu = bool(active_gpu_steps)
+    req_free_mib = max((s.min_start_free_mib for s in active_gpu_steps), default=0)
+    req_headroom_mib = min((s.min_headroom_mib for s in active_gpu_steps), default=T4_MIN_FREE_HEADROOM_MIB)
     snap = probe_t4_device(
-        required_free_mib=BIOLM_B2_MIN_START_FREE_MIB if needs_gpu else 0,
-        min_headroom_mib=T4_MIN_FREE_HEADROOM_MIB,
+        required_free_mib=req_free_mib,
+        min_headroom_mib=req_headroom_mib,
         nvidia_smi_runner=nvidia_smi_runner,
     )
     escalation = evaluate_phase2_escalation(
@@ -711,6 +817,7 @@ def run_oncology_t4_campaign(
         latent_rho_beats_text=False,
         requires_gt8b_or_finetune=requires_gt8b_or_finetune,
     )
+    ext_seed = ("phase0_biolm_b2_t4",) if external_b2_info is not None else ()
 
     if mode == "plan":
         plan_path = wd / "oncology_t4_campaign_plan.json"
@@ -732,13 +839,18 @@ def run_oncology_t4_campaign(
             passed_step_ids=(),
             escalation=escalation,
             receipt_path=str(plan_path),
+            satisfied_external_step_ids=ext_seed,
         )
         return _seal_and_write_receipt(rep, plan_path, receipt_out)
 
     receipt_path = wd / "oncology_t4_campaign_receipt.json"
     if mode == "check":
         check_path = wd / "oncology_t4_campaign_check.json"
-        ready = (not needs_gpu) or (not require_cuda) or (snap.gpu_present and snap.headroom_guard_ok)
+        ready = (
+            (not needs_gpu)
+            or (not require_cuda)
+            or (snap.gpu_present and snap.headroom_guard_ok and snap.free_vram_mib >= req_free_mib)
+        )
         status: Literal["pass", "not_run"] = "pass" if ready else "not_run"
         rep = CampaignReport(
             schema_version=SCHEMA_VERSION,
@@ -758,11 +870,14 @@ def run_oncology_t4_campaign(
             passed_step_ids=(),
             escalation=escalation,
             receipt_path=str(check_path),
+            satisfied_external_step_ids=ext_seed,
         )
         return _seal_and_write_receipt(rep, check_path, receipt_out)
 
     # Execute mode (fail-closed per Elenchus E5).
-    passed_ids, prior_triggers = _load_prior_passed_steps(prior_receipt)
+    passed_ids, satisfied_ext_ids, prior_triggers = _load_prior_passed_steps(prior_receipt)
+    if external_b2_info is not None:
+        satisfied_ext_ids.add("phase0_biolm_b2_t4")
     exec_fn = command_runner or _default_command_runner
     records: list[dict[str, Any]] = []
     any_fail = False
@@ -774,7 +889,25 @@ def run_oncology_t4_campaign(
     p1_beats_text = False
 
     for step in steps:
-        missing_deps = [d for d in step.depends_on if d not in passed_ids]
+        if step.step_id == "phase0_biolm_b2_t4" and external_b2_info is not None:
+            records.append(
+                {
+                    "step_id": step.step_id,
+                    "phase": step.phase,
+                    "status": external_b2_info["status"],
+                    "gate_met": external_b2_info["gate_met"],
+                    "promoted": external_b2_info["promoted"],
+                    "external_verdict": external_b2_info["external_verdict"],
+                    "bf16_enabled": False,
+                    "is_cpu_fallback": False,
+                    "external_receipt": external_b2_info,
+                    "note": "Completed externally on T4 (not re-run; preserved honestly outside passed_step_ids when NOT_MET).",
+                }
+            )
+            continue
+
+        satisfied_ids = passed_ids | satisfied_ext_ids
+        missing_deps = [d for d in step.depends_on if d not in satisfied_ids]
         if missing_deps:
             records.append(
                 {
@@ -1029,5 +1162,6 @@ def run_oncology_t4_campaign(
         passed_step_ids=tuple(sorted(passed_ids)),
         escalation=escalation,
         receipt_path=str(receipt_path),
+        satisfied_external_step_ids=tuple(sorted(satisfied_ext_ids)),
     )
     return _seal_and_write_receipt(rep, receipt_path, receipt_out)

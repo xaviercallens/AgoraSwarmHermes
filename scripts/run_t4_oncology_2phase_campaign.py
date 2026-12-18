@@ -37,6 +37,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hivemind-repo", type=Path, default=None)
     parser.add_argument("--oncology-repo", type=Path, default=None)
     parser.add_argument("--prior-receipt", type=Path, default=None, help="Prior campaign receipt JSON for dependency resolution.")
+    parser.add_argument(
+        "--external-biolm-b2-receipt",
+        type=Path,
+        default=None,
+        help="External HiveMind BioLM B2 training JSON (e.g. PR #1194); satisfies Phase 0 ordering without fabricating pass.",
+    )
+    parser.add_argument(
+        "--external-biolm-b2-rescore",
+        type=Path,
+        default=None,
+        help="Optional external HiveMind BioLM B2 5-seed rescore JSON paired with --external-biolm-b2-receipt.",
+    )
     parser.add_argument("--receipt-out", type=Path, default=None, help="Optional extra path for the SHA-256-sealed JSON receipt.")
     parser.add_argument("--lock-path", type=Path, default=None)
     parser.add_argument("--biolm-hours", type=float, default=4.0)
@@ -62,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
         hivemind_repo=args.hivemind_repo,
         oncology_repo=args.oncology_repo,
         prior_receipt=args.prior_receipt,
+        external_biolm_b2_receipt=args.external_biolm_b2_receipt,
+        external_biolm_b2_rescore=args.external_biolm_b2_rescore,
         receipt_out=args.receipt_out,
         lock_path=args.lock_path,
         require_cuda=not args.allow_cpu_dry_run,
