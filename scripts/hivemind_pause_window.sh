@@ -6,11 +6,13 @@ set -u
 Q="${1:?night queue directory}"; MAXH="${2:-8}"
 UNITS="hivemind-t4-monitor hivemind-t4-governor hivemind-t4-workgen hivemind-live-shield-bee hivemind-live-bee-llama hivemind-live-agent-user"
 say() { echo "$(date -u +%FT%TZ) [hivemind-pause] $*" | tee -a "$Q/queue.log"; }
-trap 'sudo -n systemctl start $UNITS; for u in $UNITS; do say "restored $u: $(systemctl is-active $u)"; done' EXIT
+STOPPED=0
+trap '[ "$STOPPED" = 1 ] || exit 0; sudo -n systemctl start $UNITS; for u in $UNITS; do say "restored $u: $(systemctl is-active $u)"; done' EXIT
 for _ in $(seq $((MAXH * 60))); do   # wait for GWAYA to finish: it needs the room the services leave
+  grep -qE "SMOKE FAILED|BioLM plan FAILED|PAUSE file present|ALLDONE|gave up" "$Q/queue.log" 2>/dev/null && { say "night ended or aborted before BioLM: services untouched"; exit 0; }
   grep -q "selftrain GWAYA.* rc=" "$Q/queue.log" 2>/dev/null && break; sleep 60
 done
-say "stopping $UNITS"; sudo -n systemctl stop $UNITS
+say "stopping $UNITS"; STOPPED=1; sudo -n systemctl stop $UNITS
 for m in $(ollama ps 2>/dev/null | awk 'NR>1{print $1}'); do ollama stop "$m"; done
-for _ in $(seq $((MAXH * 60))); do grep -q ALLDONE "$Q/queue.log" 2>/dev/null && break; sleep 60; done
+for _ in $(seq $((MAXH * 60))); do grep -qE "ALLDONE|PAUSE file present" "$Q/queue.log" 2>/dev/null && break; sleep 60; done
 say "window over"
