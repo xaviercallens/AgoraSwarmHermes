@@ -3075,6 +3075,27 @@ def execute_t4_gpu_campaign(
     )
 
 
+# Owner decision 2026-12-18: the 0.80 / 0.08 targets are approached in stages. Stage 4 is the original bar.
+# (target AUROC, minimum preference margin over the shuffled control). Every stage also needs the 95 % CI lower bound
+# of the AUROC above chance (0.5) and a candidate-minus-control contrast whose CI lower bound is above 0.
+QUANTUM_PROMOTION_LADDER: dict[int, tuple[float, float]] = {1: (0.60, 0.02), 2: (0.65, 0.04), 3: (0.70, 0.06), 4: (0.80, 0.08)}
+
+
+def quantum_ladder_report(extended: dict[str, Any] | None, original_auroc: float) -> dict[str, Any]:
+    """Highest ladder stage the evidence supports. Uses the extended pairs when present, else the original 16 only."""
+    if extended:
+        cand = extended["arms"]["candidate"]
+        auroc, ci_ok = float(cand["auroc"]), float(cand["ci95"][0]) >= 0.5
+        beats = float(extended["contrasts"]["candidate_minus_control"]["ci95"][0]) > 0.0
+        source = f"extended ({extended['n_pairs']} pairs, {extended['n_clusters']} families)"
+    else:
+        auroc, ci_ok, beats, source = float(original_auroc), False, False, "original 16 pairs only"
+    reached = max((st for st, (target, _) in QUANTUM_PROMOTION_LADDER.items() if auroc >= target and ci_ok and beats), default=0)
+    return {"auroc_used": round(auroc, 4), "source": source, "ci_low_at_or_above_chance": ci_ok,
+            "beats_shuffled_control": beats, "stage_reached": reached,
+            "targets": {str(k): {"auroc": v[0], "control_margin": v[1]} for k, v in QUANTUM_PROMOTION_LADDER.items()}}
+
+
 def run_quantum_t4_ker_v0_training_and_ratchet(
     *,
     work_dir: Path = DEFAULT_QUANTUM_T4_WORK_DIR,
@@ -3087,8 +3108,11 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
     nvidia_smi_runner: Callable[[], str | None] | None = None,
     seed: int | None = None,
     extra_held_out_pairs: Sequence[dict[str, Any]] = (),
+    stage: int = 4,
 ) -> dict[str, Any]:
     """Stage 3: Execute `ker(V_0)` T4 GPU training (`<= 4,800 MiB`, `>= 4,300 MiB` free), PR #17 Honest Ratchet & AUROC."""
+    if stage not in QUANTUM_PROMOTION_LADDER:
+        raise ValueError(f"stage must be one of {sorted(QUANTUM_PROMOTION_LADDER)}")
     _assert_safe_writable_path(work_dir)
     resolved_receipt = receipt_out or (work_dir / "receipts" / "quantum_t4_campaign_receipt.json")
     _assert_safe_writable_path(resolved_receipt)
@@ -3160,6 +3184,7 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
             "held_out_count": len(held_out_pairs),
             **({"seed": int(seed)} if seed is not None else {}),
             **({"extra_held_out_pairs": len(extra_held_out_pairs)} if extra_held_out_pairs else {}),
+            **({"stage": int(stage)} if stage != 4 else {}),
         },
         code=[Path(__file__)],
     )
@@ -3275,6 +3300,8 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
     candidate_pref = float(scorer_metrics["held_out_within_pair_accuracy"])
     equal_ctrl_pref = float(scorer_metrics["equal_compute_shuffled_control_preference_rate"])
 
+    ladder = quantum_ladder_report(scorer_metrics.get("extended_held_out"), auroc_mw)
+    stage_auroc, stage_margin = QUANTUM_PROMOTION_LADDER[stage]
     ratchet_verdict = evaluate_5gate_ratchet(
         CandidateEvalMetrics(
             adapter_id="jepa-quantumlm-7b-ker-v0-v2.3.0-w17",
@@ -3284,9 +3311,11 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
             wiki_prose_delta_abs=float(scorer_metrics["wiki_prose_delta_abs"]),
             max_p0_annihilation=combined_max_p0,
             rankme=float(scorer_metrics["rankme"]),
-            trap_auroc=auroc_mw,
+            trap_auroc=auroc_mw if stage == 4 else ladder["auroc_used"],
             gwaya_zero_stub_passed=gwaya_zero_stub_ok,
-        )
+        ),
+        min_control_margin=stage_margin,
+        min_trap_auroc=stage_auroc,
     )
 
     length_ok = bool(scorer_metrics["held_out_length_deconfounding"]["length_deconfounded"])
@@ -3295,6 +3324,7 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
         and vram_guards_ok
         and length_ok
         and ratchet_verdict.promoted
+        and (stage == 4 or ladder["stage_reached"] >= stage)
     )
     status_str: Literal["pass", "fail"] = "pass" if overall_ok else "fail"
 
@@ -3329,6 +3359,7 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
         },
         "ker_v0_honest_auroc_evaluation": scorer_metrics,
         "ratchet_5gate_decision": asdict(ratchet_verdict),
+        "ladder": {**ladder, "stage_requested": int(stage)},
     }
     canonical = json.dumps(receipt_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     sha_digest = hashlib.sha256(canonical).hexdigest()

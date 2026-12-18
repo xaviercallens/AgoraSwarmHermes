@@ -31,6 +31,7 @@ def main() -> int:
     ap.add_argument("--quantum-repo", type=Path, default=None)
     ap.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3, 4, 5])
     ap.add_argument("--steps", type=int, default=24)
+    ap.add_argument("--stage", type=int, default=1, choices=(1, 2, 3, 4), help="promotion ladder stage judged (4 = original bar)")
     args = ap.parse_args()
     if args.work_dir.exists():
         raise SystemExit(f"{args.work_dir} exists: a study never reuses a directory")
@@ -41,7 +42,7 @@ def main() -> int:
     for seed in [None, *args.seeds]:  # None = the seed of the original campaign run
         rec = run_quantum_t4_ker_v0_training_and_ratchet(
             work_dir=args.work_dir, quantum_repo_dir=args.quantum_repo, steps=args.steps,
-            receipt_out=args.work_dir / "receipts" / f"seed_{seed}.json", seed=seed, extra_held_out_pairs=extra,
+            receipt_out=args.work_dir / "receipts" / f"seed_{seed}.json", seed=seed, extra_held_out_pairs=extra, stage=args.stage,
         )
         ev = rec.get("ker_v0_honest_auroc_evaluation") or {}
         ext = ev.get("extended_held_out") or {}
@@ -52,6 +53,7 @@ def main() -> int:
             "extended": ext.get("arms"), "extended_contrasts": ext.get("contrasts"),
             "n_pairs": ext.get("n_pairs"), "n_clusters": ext.get("n_clusters"),
             "gates": (rec.get("ratchet_5gate_decision") or {}).get("failed_gates"),
+            "ladder_stage_reached": (rec.get("ladder") or {}).get("stage_reached"),
         })
         time.sleep(1.1)  # run directories are timestamped to the second and never reused
     cand = [r["extended"]["candidate"]["auroc"] for r in rows if r.get("extended")]
@@ -60,6 +62,8 @@ def main() -> int:
         "extended_candidate_auroc_mean": round(statistics.fmean(cand), 4) if cand else None,
         "extended_candidate_auroc_sd": round(statistics.pstdev(cand), 4) if len(cand) > 1 else None,
         "runs_with_ci_low_at_or_above_bar": sum(1 for r in rows if r.get("extended") and r["extended"]["candidate"]["ci95"][0] >= BAR),
+        "ladder_stage_requested": args.stage,
+        "ladder_stage_reached_min_over_seeds": min((r["ladder_stage_reached"] or 0 for r in rows), default=0),
         "decision": "none: this study never promotes; the owner decides on the receipts",
     }
     (args.work_dir / "study_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

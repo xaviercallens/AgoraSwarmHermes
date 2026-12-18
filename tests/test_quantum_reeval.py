@@ -108,3 +108,25 @@ def test_extended_pairs_are_reported_next_to_the_original_ones() -> None:
     assert ext["original_pairs"] == 6 and ext["extra_pairs"] == 6 and ext["n_pairs"] == 12
     assert len(ext["extra_pair_scores"]["candidate"]) == 6
     assert set(ext["arms"]) == {"candidate", "incumbent", "control"} and "candidate_minus_incumbent" in ext["contrasts"]
+
+
+def _ext(auroc: float, ci_low: float, ctrl_low: float) -> dict[str, Any]:
+    return {"n_pairs": 59, "n_clusters": 31, "arms": {"candidate": {"auroc": auroc, "ci95": [ci_low, auroc + 0.05]}},
+            "contrasts": {"candidate_minus_control": {"delta": 0.1, "ci95": [ctrl_low, 0.3]}}}
+
+
+def test_ladder_needs_the_target_a_ci_above_chance_and_a_win_over_the_control() -> None:
+    rep = qc.quantum_ladder_report
+    assert rep(_ext(0.66, 0.55, 0.02), 0.7)["stage_reached"] == 2
+    assert rep(_ext(0.71, 0.55, 0.02), 0.7)["stage_reached"] == 3 and rep(_ext(0.81, 0.7, 0.1), 0.7)["stage_reached"] == 4
+    assert rep(_ext(0.61, 0.55, 0.02), 0.7)["stage_reached"] == 1 and rep(_ext(0.55, 0.52, 0.02), 0.7)["stage_reached"] == 0
+    assert rep(_ext(0.75, 0.45, 0.02), 0.7)["stage_reached"] == 0      # CI reaches below chance
+    assert rep(_ext(0.75, 0.55, -0.05), 0.7)["stage_reached"] == 0     # does not beat the shuffled control
+    only16 = rep(None, 0.9)
+    assert only16["stage_reached"] == 0 and only16["source"] == "original 16 pairs only"
+
+
+def test_the_original_bar_is_stage_four_and_unknown_stages_are_refused(tmp_path: Path) -> None:
+    assert qc.QUANTUM_PROMOTION_LADDER[4] == (0.80, 0.08)
+    with pytest.raises(ValueError, match="stage"):
+        qc.run_quantum_t4_ker_v0_training_and_ratchet(work_dir=tmp_path, stage=9)
