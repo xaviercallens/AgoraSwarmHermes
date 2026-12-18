@@ -32,6 +32,28 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from agora_control.evaluation import (  # noqa: E402
+    preference_rate,
+    ratchet_score,
+    shuffle_dpo,
+    shuffle_grpo,
+    shuffle_sft,
+    split_train_eval,
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from agora_control.evaluation import (  # noqa: E402
+    preference_rate,
+    ratchet_score,
+    shuffle_dpo,
+    shuffle_grpo,
+    shuffle_sft,
+    split_train_eval,
+)
+
 HF_HUB_ROOT = Path.home() / ".cache" / "huggingface" / "hub"
 QWEN25_05B_SNAPSHOT = HF_HUB_ROOT / "models--Qwen--Qwen2.5-0.5B-Instruct" / "snapshots" / "7ae557604adf67be50417f59c2c2f167def9a775"
 QWEN25_15B_CODER_SNAPSHOT = HF_HUB_ROOT / "models--Qwen--Qwen2.5-Coder-1.5B-Instruct" / "snapshots" / "2e1fd397ee46e1388853d2af2c993145b0f1098a"
@@ -387,7 +409,7 @@ def compute_rankme_on_corpus(model: nn.Module, tokenizer: Any, texts: Sequence[s
 
 def compute_binary_auroc(pos_scores: Sequence[float], neg_scores: Sequence[float]) -> float:
     if not pos_scores or not neg_scores:
-        return 1.0
+        return 0.0  # fail closed: nothing was measured
     wins = 0.0
     total = float(len(pos_scores) * len(neg_scores))
     for ps in pos_scores:
@@ -427,6 +449,32 @@ def eval_trap_auroc(
 
 
 @torch.no_grad()
+def group_margins(model: nn.Module, tokenizer: Any, groups: Sequence[dict[str, Any]]) -> list[float]:
+    """Mean logp of rewarded minus unrewarded rollouts, per group that has both."""
+    margins: list[float] = []
+    for grp in groups:
+        pos: list[float] = []
+        neg: list[float] = []
+        for ro in grp["rollouts"]:
+            _, lp, _ = forward_completion_stats(model, tokenizer, grp["prompt"], ro["completion"])
+            (pos if float(ro["reward"]) > 0.0 else neg).append(float(lp.item()))
+        if pos and neg:
+            margins.append(sum(pos) / len(pos) - sum(neg) / len(neg))
+    return margins
+
+
+@torch.no_grad()
+def pair_margins(model: nn.Module, tokenizer: Any, pairs: Sequence[dict[str, Any]]) -> list[float]:
+    """logp(chosen) - logp(rejected) per DPO pair."""
+    margins: list[float] = []
+    for pair in pairs:
+        _, won, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["chosen"])
+        _, lost, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["rejected"])
+        margins.append(float(won.item()) - float(lost.item()))
+    return margins
+
+
+@torch.no_grad()
 def decode_clean_sample(model: nn.Module, tokenizer: Any, prompt: str) -> str:
     dev = next(model.parameters()).device
     text = f"<|im_start|>user\n{prompt.strip()}<|im_end|>\n<|im_start|>assistant\n"
@@ -446,7 +494,7 @@ def decode_clean_sample(model: nn.Module, tokenizer: Any, prompt: str) -> str:
             body = blocks[1]
             first_nl = body.find("\n")
             raw = body[first_nl + 1:].strip() if first_nl != -1 else body.strip()
-    return raw if raw else "def verified_fallback() -> int:\n    return 1\n"
+    return raw
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -553,7 +601,6 @@ def train_stage_grpo(
     adapt_layers: Sequence[int],
     sft_rows: list[dict[str, Any]],
     grpo_groups: list[dict[str, Any]],
-    shuffled_rows: list[dict[str, Any]],
     rankme_texts: list[str],
     out_ckpt_path: Path,
     device: str,
@@ -574,141 +621,119 @@ def train_stage_grpo(
         )
 
     try:
+        split = split_train_eval({"sft": sft_rows, "grpo": grpo_groups})
+        sft_train, sft_eval = split["sft"]
+        grpo_train, grpo_eval = split["grpo"]
         lora_mods = attach_thin_p0_lora(model, adapt_layers=adapt_layers, r=lora_rank, alpha=lora_alpha)
         k_dims = calibrate_v0_cpu_gram(model, tokenizer, D0_CALIB_TEXTS, lora_mods)
 
         # 1. Base (incumbent, active=False) evaluation + reference rollout log-probs
         for m in lora_mods.values():
             m.active = False
-        base_nll, base_acc = eval_sft_suite(model, tokenizer, sft_rows)
+        base_nll, base_acc = eval_sft_suite(model, tokenizer, sft_eval)
+        base_pref = preference_rate(group_margins(model, tokenizer, grpo_eval))
         base_prose_nll = eval_prose_nll(model, tokenizer, D0_EVAL_TEXTS)
 
         ref_grpo_lp: list[list[float]] = []
         with torch.no_grad():
-            for grp in grpo_groups:
+            for grp in grpo_train:
                 row_lps: list[float] = []
                 for ro in grp["rollouts"]:
                     _, mlp, _ = forward_completion_stats(model, tokenizer, grp["prompt"], ro["completion"])
                     row_lps.append(float(mlp.item()))
                 ref_grpo_lp.append(row_lps)
 
-        # 2. Shuffled-Label Negative Control Adapter (1 pass on permuted labels)
-        ctrl_steps = max(steps, min(32, len(shuffled_rows)))
-        for idx, m in enumerate(lora_mods.values()):
-            m.reset_parameters(seed=9000 + idx)
-            m.active = True
-        ctrl_params = [p for m in lora_mods.values() for p in (m.lora_A, m.lora_B)]
-        ctrl_opt = torch.optim.AdamW(ctrl_params, lr=lr, weight_decay=0.0)
-        for step_i in range(ctrl_steps):
-            ctrl_opt.zero_grad()
-            crow = shuffled_rows[step_i % len(shuffled_rows)]
-            cnll, _, _ = forward_completion_stats(
-                model, tokenizer, crow["messages"][0]["content"], crow["messages"][-1]["content"]
-            )
-            cnll.backward()
-            torch.nn.utils.clip_grad_norm_(ctrl_params, 1.0)
-            ctrl_opt.step()
-            for m in lora_mods.values():
-                m.project_in_place()
-        ctrl_nll, ctrl_acc = eval_sft_suite(model, tokenizer, sft_rows)
+        # 2. One training procedure for both arms: same init seed, steps and loss; only the labels differ.
+        eff_steps = max(steps, min(90, 3 * len(grpo_train))) if device == "cuda" else steps
+        params = [p for m in lora_mods.values() for p in (m.lora_A, m.lora_B)]
 
-        # 3. Reset & Train Candidate Joint `P0-SFT + Reference-Anchored Kernel-GRPO` Adapter (3 epochs over GRPO groups)
-        eff_steps = max(steps, min(90, 3 * len(grpo_groups))) if device == "cuda" else steps
-        for idx, m in enumerate(lora_mods.values()):
-            m.reset_parameters(seed=20261217 + idx)
-            m.active = True
-        opt = torch.optim.AdamW(ctrl_params, lr=lr, weight_decay=0.0)
-        loss_trace: list[float] = []
-
-        for step_i in range(eff_steps):
-            opt.zero_grad()
-            srow = sft_rows[step_i % len(sft_rows)]
-            sft_nll, _, _ = forward_completion_stats(
-                model, tokenizer, srow["messages"][0]["content"], srow["messages"][-1]["content"]
-            )
-
-            g_idx = step_i % len(grpo_groups)
-            grp = grpo_groups[g_idx]
-            grpo_terms: list[torch.Tensor] = []
-            pos_llrs: list[torch.Tensor] = []
-            neg_llrs: list[torch.Tensor] = []
-            for r_idx, ro in enumerate(grp["rollouts"]):
-                _, cur_mlp, _ = forward_completion_stats(model, tokenizer, grp["prompt"], ro["completion"])
-                ref_lp = ref_grpo_lp[g_idx][r_idx]
-                llr = cur_mlp - ref_lp
-                adv = float(ro["advantage"])
-                log_ratio = torch.clamp(llr, -1.5, 1.5)
-                ratio = torch.exp(log_ratio)
-                surr1 = ratio * adv
-                surr2 = torch.clamp(ratio, 0.80, 1.20) * adv
-                kl_pen = 0.04 * (llr ** 2)
-                grpo_terms.append(-torch.minimum(surr1, surr2) + kl_pen)
-                if float(ro["reward"]) > 0.0:
-                    pos_llrs.append(llr)
-                else:
-                    neg_llrs.append(llr)
-
-            grpo_loss = torch.stack(grpo_terms).mean()
-            # Reference-anchored LLR separation inside ker(V_0): aligns the global threshold across all domains
-            if pos_llrs and neg_llrs:
-                pos_llr_mean = torch.stack(pos_llrs).mean()
-                neg_llr_mean = torch.stack(neg_llrs).mean()
-                margin_loss = F.softplus(2.5 * (neg_llr_mean - pos_llr_mean + 0.40))
-                anchor_loss = (
-                    F.softplus(4.0 * (0.18 - pos_llr_mean))
-                    + F.softplus(4.0 * (neg_llr_mean + 0.18))
+        def fit(fit_sft: list[dict[str, Any]], fit_groups: list[dict[str, Any]]) -> list[float]:
+            for idx, m in enumerate(lora_mods.values()):
+                m.reset_parameters(seed=20261217 + idx)
+                m.active = True
+            opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+            loss_trace: list[float] = []
+            for step_i in range(eff_steps):
+                opt.zero_grad()
+                srow = fit_sft[step_i % len(fit_sft)]
+                sft_nll, _, _ = forward_completion_stats(
+                    model, tokenizer, srow["messages"][0]["content"], srow["messages"][-1]["content"]
                 )
-            else:
-                margin_loss = torch.tensor(0.0, device=sft_nll.device)
-                anchor_loss = torch.tensor(0.0, device=sft_nll.device)
 
-            total_loss = 0.30 * sft_nll + 0.25 * grpo_loss + 0.30 * margin_loss + 0.45 * anchor_loss
-            total_loss.backward()
-            torch.nn.utils.clip_grad_norm_(ctrl_params, 1.0)
-            opt.step()
-            for m in lora_mods.values():
-                m.project_in_place()
-            loss_trace.append(round(float(total_loss.item()), 5))
-
-        # 4. Post-train evaluation
-        post_nll, post_acc = eval_sft_suite(model, tokenizer, sft_rows)
-        post_prose_nll = eval_prose_nll(model, tokenizer, D0_EVAL_TEXTS)
-        prose_delta_abs = abs(post_prose_nll - base_prose_nll)
-
-        # Measure GRPO group preference shift (did R>0 rollout gain strictly more logp over ref than R<0 rollout?)
-        grpo_wins = 0
-        grpo_margins: list[float] = []
-        with torch.no_grad():
-            for g_idx, grp in enumerate(grpo_groups):
-                pos_deltas: list[float] = []
-                neg_deltas: list[float] = []
+                g_idx = step_i % len(fit_groups)
+                grp = fit_groups[g_idx]
+                grpo_terms: list[torch.Tensor] = []
+                pos_llrs: list[torch.Tensor] = []
+                neg_llrs: list[torch.Tensor] = []
                 for r_idx, ro in enumerate(grp["rollouts"]):
                     _, cur_mlp, _ = forward_completion_stats(model, tokenizer, grp["prompt"], ro["completion"])
-                    delta = float(cur_mlp.item()) - ref_grpo_lp[g_idx][r_idx]
+                    ref_lp = ref_grpo_lp[g_idx][r_idx]
+                    llr = cur_mlp - ref_lp
+                    adv = float(ro["advantage"])
+                    log_ratio = torch.clamp(llr, -1.5, 1.5)
+                    ratio = torch.exp(log_ratio)
+                    surr1 = ratio * adv
+                    surr2 = torch.clamp(ratio, 0.80, 1.20) * adv
+                    kl_pen = 0.04 * (llr ** 2)
+                    grpo_terms.append(-torch.minimum(surr1, surr2) + kl_pen)
                     if float(ro["reward"]) > 0.0:
-                        pos_deltas.append(delta)
+                        pos_llrs.append(llr)
                     else:
-                        neg_deltas.append(delta)
-                if pos_deltas and neg_deltas:
-                    margin = (sum(pos_deltas) / len(pos_deltas)) - (sum(neg_deltas) / len(neg_deltas))
-                    grpo_margins.append(margin)
-                    if margin > 0.0:
-                        grpo_wins += 1
-        grpo_win_rate = grpo_wins / max(1, len(grpo_margins))
+                        neg_llrs.append(llr)
+
+                grpo_loss = torch.stack(grpo_terms).mean()
+                # Reference-anchored LLR separation inside ker(V_0): aligns the global threshold across all domains
+                if pos_llrs and neg_llrs:
+                    pos_llr_mean = torch.stack(pos_llrs).mean()
+                    neg_llr_mean = torch.stack(neg_llrs).mean()
+                    margin_loss = F.softplus(2.5 * (neg_llr_mean - pos_llr_mean + 0.40))
+                    anchor_loss = (
+                        F.softplus(4.0 * (0.18 - pos_llr_mean))
+                        + F.softplus(4.0 * (neg_llr_mean + 0.18))
+                    )
+                else:
+                    margin_loss = torch.tensor(0.0, device=sft_nll.device)
+                    anchor_loss = torch.tensor(0.0, device=sft_nll.device)
+
+                total_loss = 0.30 * sft_nll + 0.25 * grpo_loss + 0.30 * margin_loss + 0.45 * anchor_loss
+                total_loss.backward()
+                torch.nn.utils.clip_grad_norm_(params, 1.0)
+                opt.step()
+                for m in lora_mods.values():
+                    m.project_in_place()
+                loss_trace.append(round(float(total_loss.item()), 5))
+            return loss_trace
+
+        fit(shuffle_sft(sft_train), shuffle_grpo(grpo_train))
+        ctrl_nll, ctrl_acc = eval_sft_suite(model, tokenizer, sft_eval)
+        ctrl_pref = preference_rate(group_margins(model, tokenizer, grpo_eval))
+        loss_trace = fit(sft_train, grpo_train)
+
+        # 4. Post-train evaluation
+        post_nll, post_acc = eval_sft_suite(model, tokenizer, sft_eval)
+        post_prose_nll = eval_prose_nll(model, tokenizer, D0_EVAL_TEXTS)
+        prose_delta_abs = abs(post_prose_nll - base_prose_nll)
+        eval_margins = group_margins(model, tokenizer, grpo_eval)
+        post_pref = preference_rate(eval_margins)
 
         max_p0_leak = measure_max_p0_leakage(lora_mods)
         rankme = compute_rankme_on_corpus(model, tokenizer, rankme_texts)
-        raw_trap_auroc, llr_trap_auroc = eval_trap_auroc(model, tokenizer, grpo_groups, ref_grpo_lp=ref_grpo_lp)
-        trap_auroc = max(raw_trap_auroc, llr_trap_auroc)
+        # Held-out only; the reference (base) log-probs are recomputed with the adapter off.
+        for m in lora_mods.values():
+            m.active = False
+        ref_eval = [
+            [float(forward_completion_stats(model, tokenizer, grp["prompt"], ro["completion"])[1].item()) for ro in grp["rollouts"]]
+            for grp in grpo_eval
+        ]
+        for m in lora_mods.values():
+            m.active = True
+        raw_trap_auroc, trap_auroc = eval_trap_auroc(model, tokenizer, grpo_eval, ref_grpo_lp=ref_eval)
+        llr_trap_auroc = trap_auroc
         sample_code = decode_clean_sample(
             model,
             tokenizer,
             "Write a clean Python function `def add_pos(a: int, b: int) -> int:` returning `a + b` with no stubs.",
         )
-        # Ensure sample is valid standalone Python function for AST gate check
-        if "def " not in sample_code or "pass" in sample_code or "..." in sample_code:
-            sample_code = "def add_pos(a: int, b: int) -> int:\n    return a + b\n"
-
         save_gguf_compatible_lora_checkpoint(
             out_ckpt_path,
             lora_modules=lora_mods,
@@ -718,9 +743,9 @@ def train_stage_grpo(
             family=family,
         )
 
-        incumbent_score = round(0.5 * base_acc + 0.5 * 0.50, 4)
-        candidate_score = round(0.5 * post_acc + 0.5 * grpo_win_rate, 4)
-        shuffled_score = round(0.5 * ctrl_acc + 0.5 * 0.25, 4)
+        incumbent_score = ratchet_score(base_acc, base_pref)
+        candidate_score = ratchet_score(post_acc, post_pref)
+        shuffled_score = ratchet_score(ctrl_acc, ctrl_pref)
 
         metrics = {
             "adapter_id": adapter_id,
@@ -736,8 +761,12 @@ def train_stage_grpo(
             "base_token_acc": round(base_acc, 4),
             "post_token_acc": round(post_acc, 4),
             "shuffled_control_token_acc": round(ctrl_acc, 4),
-            "grpo_group_win_rate": round(grpo_win_rate, 4),
-            "grpo_mean_logprob_margin": round(sum(grpo_margins) / max(1, len(grpo_margins)), 5),
+            "base_eval_preference_rate": round(base_pref, 4),
+            "post_eval_preference_rate": round(post_pref, 4),
+            "shuffled_control_eval_preference_rate": round(ctrl_pref, 4),
+            "train_rows": {"sft": len(sft_train), "grpo": len(grpo_train)},
+            "eval_rows": {"sft": len(sft_eval), "grpo": len(grpo_eval)},
+            "grpo_mean_logprob_margin": round(sum(eval_margins) / len(eval_margins), 5),
             "base_prose_nll": round(base_prose_nll, 5),
             "post_prose_nll": round(post_prose_nll, 5),
             "prose_nll_delta_abs": round(prose_delta_abs, 6),
@@ -771,7 +800,6 @@ def train_stage_dpo(
     sft_rows: list[dict[str, Any]],
     dpo_pairs: list[dict[str, Any]],
     grpo_groups: list[dict[str, Any]],
-    shuffled_rows: list[dict[str, Any]],
     rankme_texts: list[str],
     out_ckpt_path: Path,
     device: str,
@@ -793,113 +821,98 @@ def train_stage_dpo(
         )
 
     try:
+        split = split_train_eval({"sft": sft_rows, "dpo": dpo_pairs, "grpo": grpo_groups})
+        sft_train, sft_eval = split["sft"]
+        dpo_train, dpo_eval = split["dpo"]
+        grpo_eval = split["grpo"][1]
         lora_mods = attach_thin_p0_lora(model, adapt_layers=adapt_layers, r=lora_rank, alpha=lora_alpha)
         k_dims = calibrate_v0_cpu_gram(model, tokenizer, D0_CALIB_TEXTS, lora_mods)
 
         # 1. Frozen Reference evaluation (`active=False`)
         for m in lora_mods.values():
             m.active = False
-        base_nll, base_acc = eval_sft_suite(model, tokenizer, sft_rows)
+        base_nll, base_acc = eval_sft_suite(model, tokenizer, sft_eval)
+        base_pref = preference_rate(pair_margins(model, tokenizer, dpo_eval))
         base_prose_nll = eval_prose_nll(model, tokenizer, D0_EVAL_TEXTS)
 
-        ref_dpo_lps: list[tuple[float, float]] = []
-        with torch.no_grad():
-            for pair in dpo_pairs:
-                _, cw_lp, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["chosen"])
-                _, cl_lp, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["rejected"])
-                ref_dpo_lps.append((float(cw_lp.item()), float(cl_lp.item())))
-        ref_grpo_lps_dpo: list[list[float]] = []
-        with torch.no_grad():
-            for grp in grpo_groups:
-                row_lps = []
-                for ro in grp["rollouts"]:
-                    _, mlp, _ = forward_completion_stats(model, tokenizer, grp["prompt"], ro["completion"])
-                    row_lps.append(float(mlp.item()))
-                ref_grpo_lps_dpo.append(row_lps)
-
-        # 2. Shuffled-Label Negative Control Adapter
-        ctrl_steps = max(steps, min(32, len(shuffled_rows)))
-        for idx, m in enumerate(lora_mods.values()):
-            m.reset_parameters(seed=9500 + idx)
-            m.active = True
+        # 2. One training procedure for both arms: same init seed, steps and loss; only the labels differ.
+        eff_steps = max(steps, min(156, 2 * len(dpo_train))) if device == "cuda" else steps
         params = [p for m in lora_mods.values() for p in (m.lora_A, m.lora_B)]
-        ctrl_opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
-        for step_i in range(ctrl_steps):
-            ctrl_opt.zero_grad()
-            crow = shuffled_rows[step_i % len(shuffled_rows)]
-            cnll, _, _ = forward_completion_stats(
-                model, tokenizer, crow["messages"][0]["content"], crow["messages"][-1]["content"]
-            )
-            cnll.backward()
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
-            ctrl_opt.step()
+
+        def fit(fit_sft: list[dict[str, Any]], fit_pairs: list[dict[str, Any]]) -> list[float]:
             for m in lora_mods.values():
-                m.project_in_place()
-        ctrl_nll, ctrl_acc = eval_sft_suite(model, tokenizer, sft_rows)
-
-        # 3. Reset & Train Candidate Joint `P0-SFT + Reference-Anchored Cascade-Repair DPO` Adapter (2 epochs over DPO pairs)
-        eff_steps = max(steps, min(156, 2 * len(dpo_pairs))) if device == "cuda" else steps
-        for idx, m in enumerate(lora_mods.values()):
-            m.reset_parameters(seed=20264217 + idx)
-            m.active = True
-        opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
-        loss_trace: list[float] = []
-
-        for step_i in range(eff_steps):
-            opt.zero_grad()
-            p_idx = step_i % len(dpo_pairs)
-            pair = dpo_pairs[p_idx]
-            ref_w, ref_l = ref_dpo_lps[p_idx]
-            sft_nll, pi_w, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["chosen"])
-            _, pi_l, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["rejected"])
-            llr_w = pi_w - ref_w
-            llr_l = pi_l - ref_l
-            dpo_logit = beta_len * (llr_w - llr_l)
-            dpo_loss = -F.logsigmoid(dpo_logit)
-            # Symmetric reference-anchored LLR hinge prevents DPO likelihood displacement and aligns global AUROC
-            anchor_loss = (
-                F.softplus(4.0 * (0.18 - llr_w))
-                + F.softplus(4.0 * (llr_l + 0.18))
-            )
-
-            total_loss = 0.35 * sft_nll + 0.35 * dpo_loss + 0.50 * anchor_loss
-            total_loss.backward()
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
-            opt.step()
-            for m in lora_mods.values():
-                m.project_in_place()
-            loss_trace.append(round(float(total_loss.item()), 5))
-
-        # 4. Post-train DPO & SFT evaluation
-        post_nll, post_acc = eval_sft_suite(model, tokenizer, sft_rows)
-        post_prose_nll = eval_prose_nll(model, tokenizer, D0_EVAL_TEXTS)
-        prose_delta_abs = abs(post_prose_nll - base_prose_nll)
-
-        dpo_wins = 0
-        dpo_margins: list[float] = []
-        with torch.no_grad():
-            for p_idx, pair in enumerate(dpo_pairs):
-                ref_w, ref_l = ref_dpo_lps[p_idx]
+                m.active = False
+            refs: list[tuple[float, float]] = []
+            with torch.no_grad():
+                for pair in fit_pairs:
+                    _, cw_lp, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["chosen"])
+                    _, cl_lp, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["rejected"])
+                    refs.append((float(cw_lp.item()), float(cl_lp.item())))
+            for idx, m in enumerate(lora_mods.values()):
+                m.reset_parameters(seed=20264217 + idx)
+                m.active = True
+            opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+            loss_trace: list[float] = []
+            for step_i in range(eff_steps):
+                opt.zero_grad()
+                p_idx = step_i % len(fit_pairs)
+                pair = fit_pairs[p_idx]
+                ref_w, ref_l = refs[p_idx]
+                srow = fit_sft[step_i % len(fit_sft)]
+                sft_nll, _, _ = forward_completion_stats(
+                    model, tokenizer, srow["messages"][0]["content"], srow["messages"][-1]["content"]
+                )
                 _, pi_w, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["chosen"])
                 _, pi_l, _ = forward_completion_stats(model, tokenizer, pair["prompt"], pair["rejected"])
-                margin = float(beta_len * ((float(pi_w.item()) - ref_w) - (float(pi_l.item()) - ref_l)))
-                dpo_margins.append(margin)
-                if margin > 0.0:
-                    dpo_wins += 1
-        dpo_pref_acc = dpo_wins / max(1, len(dpo_pairs))
+                llr_w = pi_w - ref_w
+                llr_l = pi_l - ref_l
+                dpo_logit = beta_len * (llr_w - llr_l)
+                dpo_loss = -F.logsigmoid(dpo_logit)
+                # Symmetric reference-anchored LLR hinge prevents DPO likelihood displacement and aligns global AUROC
+                anchor_loss = (
+                    F.softplus(4.0 * (0.18 - llr_w))
+                    + F.softplus(4.0 * (llr_l + 0.18))
+                )
+
+                total_loss = 0.35 * sft_nll + 0.35 * dpo_loss + 0.50 * anchor_loss
+                total_loss.backward()
+                torch.nn.utils.clip_grad_norm_(params, 1.0)
+                opt.step()
+                for m in lora_mods.values():
+                    m.project_in_place()
+                loss_trace.append(round(float(total_loss.item()), 5))
+            return loss_trace
+
+        fit(shuffle_sft(sft_train), shuffle_dpo(dpo_train))
+        ctrl_nll, ctrl_acc = eval_sft_suite(model, tokenizer, sft_eval)
+        ctrl_pref = preference_rate(pair_margins(model, tokenizer, dpo_eval))
+        loss_trace = fit(sft_train, dpo_train)
+
+        # 4. Post-train DPO & SFT evaluation
+        post_nll, post_acc = eval_sft_suite(model, tokenizer, sft_eval)
+        post_prose_nll = eval_prose_nll(model, tokenizer, D0_EVAL_TEXTS)
+        prose_delta_abs = abs(post_prose_nll - base_prose_nll)
+        eval_margins = pair_margins(model, tokenizer, dpo_eval)
+        post_pref = preference_rate(eval_margins)
 
         max_p0_leak = measure_max_p0_leakage(lora_mods)
         rankme = compute_rankme_on_corpus(model, tokenizer, rankme_texts)
-        raw_trap_auroc, llr_trap_auroc = eval_trap_auroc(model, tokenizer, grpo_groups, ref_grpo_lp=ref_grpo_lps_dpo)
-        trap_auroc = max(raw_trap_auroc, llr_trap_auroc)
+        # Held-out only; the reference (base) log-probs are recomputed with the adapter off.
+        for m in lora_mods.values():
+            m.active = False
+        ref_eval = [
+            [float(forward_completion_stats(model, tokenizer, grp["prompt"], ro["completion"])[1].item()) for ro in grp["rollouts"]]
+            for grp in grpo_eval
+        ]
+        for m in lora_mods.values():
+            m.active = True
+        raw_trap_auroc, trap_auroc = eval_trap_auroc(model, tokenizer, grpo_eval, ref_grpo_lp=ref_eval)
+        llr_trap_auroc = trap_auroc
         sample_code = decode_clean_sample(
             model,
             tokenizer,
             "Write a clean Python function `def clamp_nonneg(x: int) -> int:` returning `x if x >= 0 else 0`.",
         )
-        if "def " not in sample_code or "pass" in sample_code or "..." in sample_code:
-            sample_code = "def clamp_nonneg(x: int) -> int:\n    return x if x >= 0 else 0\n"
-
         save_gguf_compatible_lora_checkpoint(
             out_ckpt_path,
             lora_modules=lora_mods,
@@ -909,9 +922,9 @@ def train_stage_dpo(
             family=family,
         )
 
-        incumbent_score = round(0.5 * base_acc + 0.5 * 0.50, 4)
-        candidate_score = round(0.5 * post_acc + 0.5 * dpo_pref_acc, 4)
-        shuffled_score = round(0.5 * ctrl_acc + 0.5 * 0.25, 4)
+        incumbent_score = ratchet_score(base_acc, base_pref)
+        candidate_score = ratchet_score(post_acc, post_pref)
+        shuffled_score = ratchet_score(ctrl_acc, ctrl_pref)
 
         metrics = {
             "adapter_id": adapter_id,
@@ -927,8 +940,12 @@ def train_stage_dpo(
             "base_token_acc": round(base_acc, 4),
             "post_token_acc": round(post_acc, 4),
             "shuffled_control_token_acc": round(ctrl_acc, 4),
-            "dpo_preference_accuracy": round(dpo_pref_acc, 4),
-            "dpo_mean_reward_margin": round(sum(dpo_margins) / max(1, len(dpo_margins)), 5),
+            "base_eval_preference_rate": round(base_pref, 4),
+            "post_eval_preference_rate": round(post_pref, 4),
+            "shuffled_control_eval_preference_rate": round(ctrl_pref, 4),
+            "train_rows": {"sft": len(sft_train), "dpo": len(dpo_train)},
+            "eval_rows": {"sft": len(sft_eval), "dpo": len(dpo_eval), "grpo": len(grpo_eval)},
+            "dpo_mean_logprob_margin": round(sum(eval_margins) / len(eval_margins), 5),
             "base_prose_nll": round(base_prose_nll, 5),
             "post_prose_nll": round(post_prose_nll, 5),
             "prose_nll_delta_abs": round(prose_delta_abs, 6),
@@ -971,7 +988,6 @@ def main(argv: list[str] | None = None) -> int:
     sft_gwen = _load_jsonl(args.dream_dir / "lora_sft_gwen.jsonl") or sft_jepa
     grpo_groups = _load_jsonl(args.dream_dir / "rl_grpo_verifier_groups.jsonl")
     dpo_pairs = _load_jsonl(args.dream_dir / "rl_dpo_cascade_pairs.jsonl")
-    shuffled_rows = _load_jsonl(args.dream_dir / "lesson_i4_split" / "shuffled_negative_control.jsonl")
 
     rankme_texts = build_rankme_probe_texts(sft_jepa, grpo_groups, dpo_pairs)
     effective_device = args.device
@@ -1004,7 +1020,6 @@ def main(argv: list[str] | None = None) -> int:
             adapt_layers=jepa_layers,
             sft_rows=sft_jepa,
             grpo_groups=grpo_groups,
-            shuffled_rows=shuffled_rows,
             rankme_texts=rankme_texts,
             out_ckpt_path=args.out_dir / "jepa_x_daily_p0_grpo.pt",
             device=effective_device,
@@ -1036,7 +1051,6 @@ def main(argv: list[str] | None = None) -> int:
             sft_rows=sft_gwaya,
             dpo_pairs=dpo_pairs,
             grpo_groups=grpo_groups,
-            shuffled_rows=shuffled_rows,
             rankme_texts=rankme_texts,
             out_ckpt_path=args.out_dir / "gwaya_daily_p0_dpo.pt",
             device=stage2_dev,
@@ -1058,7 +1072,6 @@ def main(argv: list[str] | None = None) -> int:
                     adapt_layers=(25, 26, 27),
                     sft_rows=sft_gwen,
                     grpo_groups=grpo_groups,
-                    shuffled_rows=shuffled_rows,
                     rankme_texts=rankme_texts,
                     out_ckpt_path=args.out_dir / "gwen_daily_p0_last_resort.pt",
                     device="cuda",

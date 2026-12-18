@@ -302,6 +302,10 @@ def test_full_posttrain_promotion_vs_ratchet_rejection_and_cli(tmp_path: Path) -
             ],
         }
 
+    # New training data is required for the bad candidate to be trained at all.
+    sft_file = paths.nightly_root / "dream_datasets" / "lora_sft_jepa_x.jsonl"
+    extra = {"messages": [{"role": "user", "content": "Write dec"}, {"role": "assistant", "content": "def dec(x):\n    return x - 1"}]}
+    sft_file.write_text(sft_file.read_text(encoding="utf-8") + json.dumps(extra) + "\n", encoding="utf-8")
     bad_res = run_daily_dream_posttraining_cycle(
         paths,
         mode="full-posttrain",
