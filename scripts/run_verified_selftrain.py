@@ -163,6 +163,8 @@ def train_lora(model: Model, rows: list[tuple[str, str]], *, epochs: int, lr: fl
     peft = get_peft_model(model.model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
                                                   target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
     peft.config.use_cache = False
+    peft.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})  # 4-bit base: trade compute for VRAM
+    peft.enable_input_require_grads()
     peft.train()
     params = [p for p in peft.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=lr)
@@ -196,9 +198,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--eval-samples", type=int, default=4)
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--max-tasks", type=int, default=0, help="smoke test: keep only the first N tasks of each split (0 = all)")
     args = ap.parse_args(argv)
 
     os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     sys.path.insert(0, str(DISK2 / "gpu_lease"))
     from gpu_lease import gpu_lease  # type: ignore[import-not-found]
 
@@ -207,6 +211,8 @@ def main(argv: list[str] | None = None) -> int:
     tasks = build_tasks()
     train = [t for t in tasks if t.split == "train"]
     evals = [t for t in tasks if t.split == args.eval_split]
+    if args.max_tasks:
+        train, evals = train[: args.max_tasks], evals[: args.max_tasks]
     family = {t.task_id: t.family for t in tasks}
     broken = selfcheck(tasks, tools)
     if broken:
