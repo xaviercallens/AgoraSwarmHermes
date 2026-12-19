@@ -108,3 +108,15 @@ def test_extended_pairs_are_reported_next_to_the_original_ones() -> None:
     assert ext["original_pairs"] == 6 and ext["extra_pairs"] == 6 and ext["n_pairs"] == 12
     assert len(ext["extra_pair_scores"]["candidate"]) == 6
     assert set(ext["arms"]) == {"candidate", "incumbent", "control"} and "candidate_minus_incumbent" in ext["contrasts"]
+
+
+def test_queue_runner_exit_zero_is_not_a_pass_when_a_job_failed(tmp_path: Path) -> None:
+    from agora_control.loops.oncology_t4_campaign import queue_failed_jobs
+
+    argv = ("py", "scripts/run_t4_benchmark_queue.py", "--queue", "q.json", "--log", "log.json")
+    assert queue_failed_jobs(argv, tmp_path) == []                       # no log: no evidence
+    (tmp_path / "log.json").write_text('{"jobs": [{"name": "a", "status": "ok"}, {"name": "b", "status": "exit 1"}]}', encoding="utf-8")
+    assert queue_failed_jobs(argv, tmp_path) == ["b"]
+    assert queue_failed_jobs(("py", "other.py", "--log", "log.json"), tmp_path) == []
+    (tmp_path / "log.json").write_text("not json", encoding="utf-8")
+    assert queue_failed_jobs(argv, tmp_path) == []
