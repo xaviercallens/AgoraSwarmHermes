@@ -131,6 +131,19 @@ def evaluate(model: Model, tasks: list[Task], tools: Toolchain, k: int) -> dict[
     return {t.task_id: sum(ok for _, ok, _ in v) / k for t, v in zip(tasks, verdicts)}
 
 
+# Owner decision 2026-12-19 (stabilisation phase, set BEFORE the night-v2 results were seen):
+# keep an adapter whose gain over the base is modest or slightly negative, as long as it does not lose to its shuffled
+# control. The strict rule (both CI95 lows > 0) is still computed and reported, so "promoted" never means "proven better".
+STABILISATION_MAX_LOSS = 0.02
+
+
+def promotion_decision(vs_base: dict[str, float], vs_control: dict[str, float]) -> dict[str, Any]:
+    strict = vs_base["ci95_low"] > 0 and vs_control["ci95_low"] > 0
+    stable = vs_base["gain"] >= -STABILISATION_MAX_LOSS and vs_control["gain"] >= 0
+    return {"promote": strict or stable, "promote_rule": "strict" if strict else ("stabilisation" if stable else "rejected"),
+            "proven_better": strict}
+
+
 def evaluate_with_repair(model: Model, tasks: list[Task], tools: Toolchain, k: int) -> dict[str, float]:
     """pass@1 when each rejected sample gets ONE repair turn showing the verifier message (inference-time loop, no training)."""
     model.torch.manual_seed(12345)
@@ -280,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
                 cscores = evaluate(model, evals, tools, args.eval_samples)
                 entry = {"config": cfg, "train_rows": len(rows), "verified_arm": summary(scores), "control_arm": summary(cscores),
                          "vs_base": paired_bootstrap(base, scores, family), "vs_control": paired_bootstrap(cscores, scores, family)}
-                entry["promote"] = entry["vs_base"]["ci95_low"] > 0 and entry["vs_control"]["ci95_low"] > 0
+                entry.update(promotion_decision(entry["vs_base"], entry["vs_control"]))
                 report["rounds"].append(entry)
                 model.model = control.unload()
                 save()
@@ -316,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
             model.model = control.unload()
             current = train_lora(model, rows, epochs=args.epochs, lr=args.lr, out=args.out / f"adapter_round{r}")
             model.model = current  # next round samples from the verified adapter
-            entry["promote"] = entry["vs_base"]["ci95_low"] > 0 and entry["vs_control"]["ci95_low"] > 0
+            entry.update(promotion_decision(entry["vs_base"], entry["vs_control"]))
             report["rounds"].append(entry)
             save()
             print(json.dumps(entry), flush=True)
