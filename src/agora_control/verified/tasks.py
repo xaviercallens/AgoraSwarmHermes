@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from agora_control.verified.tasks_v2 import LEAN_V2, PYTHON_V2, QUANTUM_V2
+
 
 @dataclass(frozen=True)
 class Task:
@@ -89,18 +91,23 @@ _SQL: list[tuple[str, str, str, str, list[int]]] = [
 ]
 
 
-def build_tasks() -> list[Task]:
+def build_tasks(bank: str = "v2") -> list[Task]:
+    """`v1` = the original 130 tasks; `v2` adds the families of `tasks_v2` (same oracles, same splits by family)."""
+    if bank not in ("v1", "v2"):
+        raise ValueError("bank must be v1 or v2")
+    v2 = bank == "v2"
     tasks: list[Task] = []
-    for fam, dom, split, sig, spec, ref, cases, ks in _PYTHON:
+    for fam, dom, split, sig, spec, ref, cases, ks in _PYTHON + (PYTHON_V2 if v2 else []):
+        legacy = (fam, dom, split, sig, spec, ref, cases, ks) in _PYTHON  # v1 rows keep str.format (they use {{ }})
         for k in ks:
             tasks.append(Task(f"{fam}-{k}", fam, dom, split, PY.format(sig=sig, spec=spec.format(k=k)), "python",
-                              {"reference": ref.format(k=k), "cases": cases}))
-    for fam, split, sig, spec, ref, cases, ks in _QUANTUM:
+                              {"reference": ref.format(k=k) if legacy else ref.replace("{k}", str(k)), "cases": cases}))
+    for fam, split, sig, spec, ref, cases, ks in _QUANTUM + (QUANTUM_V2 if v2 else []):
         for k in ks:
             reference = "import math\nfrom qiskit import QuantumCircuit\n" + ref.replace("{k}", str(k))
             tasks.append(Task(f"{fam}-{k}", fam, "quantum", split, QC.format(sig=sig, spec=spec.replace("{k}", str(k))), "python",
                               {"reference": reference, "cases": cases}))
-    for fam, split, statement, proof, ks in _LEAN:
+    for fam, split, statement, proof, ks in _LEAN + (LEAN_V2 if v2 else []):
         for k in ks:
             st = statement.replace("{k}", str(k))
             tasks.append(Task(f"{fam}-{k}", fam, "lean", split, LEAN.format(statement=st), "lean",
