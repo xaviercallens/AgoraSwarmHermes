@@ -2,7 +2,7 @@
 # JEPA-BioLM phase 0 GPU queue (B2: train ker(V0) on the T4, then rescore 5 seeds) as soon as the T4 has room.
 # Waits for >= 11,800 MiB free on 2 consecutive probes, respects ~/ops/PAUSE, never stops another job.
 # Needs the HF Hub (dataset download): HF_HUB_OFFLINE must NOT be set. Previous queue logs are copied, never overwritten.
-#   run_biolm_phase0_when_free.sh <new-out-dir> [wait-hours]
+#   [AGORA_REPO=<checkout>] run_biolm_phase0_when_free.sh <new-out-dir> [wait-hours]
 set -uo pipefail
 OUT="${1:?new output directory}"; WAIT_H="${2:-12}"
 D=/mnt/disks/disk-socrateai-local-1/agora_control
@@ -22,7 +22,7 @@ say "T4 free ($(free_mib) MiB): starting"
 EXP="$HM/artifacts/experiments"
 for f in "$EXP"/T4_biolm_b2_oncology_queue_log.json; do [ -f "$f" ] && cp -n "$f" "$OUT/previous_$(basename "$f")"; done
 unset HF_HUB_OFFLINE
-env -u PYTHONPATH PATH="$HOME/.elan/bin:$PATH" CUDA_VISIBLE_DEVICES=0 bash "$D/repo/scripts/run_t4_oncology_2phase_campaign.sh" \
+env -u PYTHONPATH PATH="$HOME/.elan/bin:$PATH" CUDA_VISIBLE_DEVICES=0 bash "${AGORA_REPO:-$D/repo}/scripts/run_t4_oncology_2phase_campaign.sh" \
   --mode execute --phase phase0_gpu --oncology-repo "$ONCO" --hivemind-repo "$HM" > "$OUT/campaign.log" 2>&1
 say "campaign rc=$?"
 cp -n "$EXP/T4_biolm_b2_oncology_queue_log.json" "$OUT/queue_log.json" 2>/dev/null
