@@ -32,7 +32,7 @@ import os
 from pathlib import Path
 import subprocess
 import time
-from typing import Any, Callable, Iterator, Literal
+from typing import Any, Callable, Iterator, Literal, Sequence
 
 import yaml
 
@@ -75,6 +75,24 @@ REQUIRED_MANIFEST_DIGESTS: dict[str, str] = {
 
 CommandRunner = Callable[[list[str], Path, dict[str, str], int], subprocess.CompletedProcess[str]]
 NvidiaSmiRunner = Callable[[], str | None]
+
+
+def queue_failed_jobs(argv: Sequence[str], cwd: Path) -> list[str]:
+    """Names of jobs a `run_t4_benchmark_queue.py` run recorded as not ok.
+
+    The queue runner exits 0 even when its jobs fail (the 2026-12-18 night: training and rescoring exited 1, the step still
+    read "pass"), so the step must also read the queue log. A missing or unreadable log gives no evidence either way.
+    """
+    args = list(argv)
+    if not any(a.endswith("run_t4_benchmark_queue.py") for a in args) or "--log" not in args:
+        return []
+    log = Path(args[args.index("--log") + 1])
+    log = log if log.is_absolute() else cwd / log
+    try:
+        jobs = json.loads(log.read_text(encoding="utf-8")).get("jobs", [])
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [str(j.get("name", "?")) for j in jobs if str(j.get("status")) != "ok"]
 
 
 @dataclass(frozen=True)
@@ -1065,7 +1083,8 @@ def run_oncology_t4_campaign(
                 p1_min_free = min_obs
                 p1_timeout = timed_out
                 p1_oom = "out of memory" in (proc.stderr or "").lower()
-            step_ok = (proc.returncode == 0) and (not timed_out) and (min_obs >= step.min_headroom_mib)
+            failed_jobs = queue_failed_jobs(step.argv, Path(step.cwd))
+            step_ok = (proc.returncode == 0) and (not timed_out) and (min_obs >= step.min_headroom_mib) and not failed_jobs
             if step_ok:
                 passed_ids.add(step.step_id)
             else:
@@ -1084,6 +1103,7 @@ def run_oncology_t4_campaign(
                     "bf16_enabled": False,
                     "is_cpu_fallback": False,
                     "lease": lease_meta,
+                    **({"queue_failed_jobs": failed_jobs} if failed_jobs else {}),
                 }
             )
             continue
@@ -1093,7 +1113,8 @@ def run_oncology_t4_campaign(
         t0 = time.monotonic()
         proc = exec_fn(list(step.argv), Path(step.cwd), run_env, step.timeout_s)
         wall_s = round(time.monotonic() - t0, 3)
-        step_ok = proc.returncode == 0
+        failed_jobs = queue_failed_jobs(step.argv, Path(step.cwd))
+        step_ok = proc.returncode == 0 and not failed_jobs
         if step_ok:
             passed_ids.add(step.step_id)
             if step.step_id == "phase1_cellgemma_latent_analyse_cpu":
@@ -1120,6 +1141,7 @@ def run_oncology_t4_campaign(
                 "min_free_vram_mib_observed": None,
                 "bf16_enabled": False,
                 "is_cpu_fallback": False,
+                **({"queue_failed_jobs": failed_jobs} if failed_jobs else {}),
             }
         )
 
