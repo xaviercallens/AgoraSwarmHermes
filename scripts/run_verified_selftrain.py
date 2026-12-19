@@ -131,6 +131,20 @@ def evaluate(model: Model, tasks: list[Task], tools: Toolchain, k: int) -> dict[
     return {t.task_id: sum(ok for _, ok, _ in v) / k for t, v in zip(tasks, verdicts)}
 
 
+def evaluate_with_repair(model: Model, tasks: list[Task], tools: Toolchain, k: int) -> dict[str, float]:
+    """pass@1 when each rejected sample gets ONE repair turn showing the verifier message (inference-time loop, no training)."""
+    model.torch.manual_seed(12345)
+    first = judge(tasks, model.generate([t.prompt for t in tasks], k=k), tools)
+    todo = [(t, a, why) for t, row in zip(tasks, first) for a, ok, why in row if not ok]
+    prompts = [f"{t.prompt}\n\nA previous attempt was rejected by the verifier.\nAttempt:\n{a[:1200]}\nVerifier message: {why}\nGive a corrected answer."
+               for t, a, why in todo]
+    fixed = judge([t for t, _, _ in todo], model.generate(prompts, k=1, temperature=0.2), tools) if todo else []
+    won: dict[str, int] = {t.task_id: sum(ok for _, ok, _ in row) for t, row in zip(tasks, first)}
+    for (t, _, _), row in zip(todo, fixed):
+        won[t.task_id] += int(any(ok for _, ok, _ in row))
+    return {t.task_id: won[t.task_id] / k for t in tasks}
+
+
 def harvest(model: Model, tasks: list[Task], tools: Toolchain, k: int, seed: int) -> tuple[list[tuple[str, str]], list[tuple[str, str]], dict[str, int]]:
     """Return (verified (prompt, answer), unfiltered (prompt, answer), counters). Failures get one repair turn."""
     model.torch.manual_seed(seed)
@@ -154,13 +168,13 @@ def harvest(model: Model, tasks: list[Task], tools: Toolchain, k: int, seed: int
     return verified, pool[: len(verified)], stats
 
 
-def train_lora(model: Model, rows: list[tuple[str, str]], *, epochs: int, lr: float, out: Path) -> Any:
+def train_lora(model: Model, rows: list[tuple[str, str]], *, epochs: int, lr: float, out: Path, rank: int = 16) -> Any:
     """Attach a fresh LoRA to the frozen base and fit it on `rows` (loss on the answer tokens only)."""
     from peft import LoraConfig, get_peft_model
 
     torch = model.torch
     torch.manual_seed(1)
-    peft = get_peft_model(model.model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
+    peft = get_peft_model(model.model, LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
                                                   target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
     peft.config.use_cache = False
     peft.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})  # 4-bit base: trade compute for VRAM
@@ -198,6 +212,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--eval-samples", type=int, default=4)
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--rank", type=int, default=16)
+    ap.add_argument("--bank", default="v2", choices=("v1", "v2"), help="task bank; v1 reproduces the 2026-12-18 runs")
+    ap.add_argument("--configs", nargs="*", default=[], metavar="LR:EPOCHS:RANK",
+                    help="gentle sweep: harvest once, then train and evaluate each setting against its own control")
+    ap.add_argument("--measure-repair", action="store_true", help="also measure the base model with one verifier repair turn")
     ap.add_argument("--max-tasks", type=int, default=0, help="smoke test: keep only the first N tasks of each split (0 = all)")
     args = ap.parse_args(argv)
 
@@ -208,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args.out.mkdir(parents=True, exist_ok=False)  # never overwrite a previous run
     tools = default_toolchain()
-    tasks = build_tasks()
+    tasks = build_tasks(args.bank)
     train = [t for t in tasks if t.split == "train"]
     evals = [t for t in tasks if t.split == args.eval_split]
     if args.max_tasks:
@@ -241,6 +260,34 @@ def main(argv: list[str] | None = None) -> int:
         report["base"] = summary(base)
         save()
         print("base", report["base"], flush=True)
+        if args.measure_repair:
+            report["base_with_repair"] = summary(evaluate_with_repair(model, evals, tools, args.eval_samples))
+            save()
+            print("base+repair", report["base_with_repair"], flush=True)
+        if args.configs:
+            good, random_rows, stats = harvest(model, train, tools, args.samples, seed=100)
+            rows = list(dict.fromkeys(good))
+            report["sweep_rows"] = {"verified": len(rows), "stats": stats}
+            for cfg in args.configs:
+                lr_s, ep_s, rk_s = cfg.split(":")
+                kw = {"epochs": int(ep_s), "lr": float(lr_s), "rank": int(rk_s)}
+                adapter = train_lora(model, rows, out=args.out / f"adapter_{cfg.replace(':', '_')}", **kw)
+                model.model = adapter
+                scores = evaluate(model, evals, tools, args.eval_samples)
+                model.model = adapter.unload()
+                control = train_lora(model, random_rows[: len(rows)], out=args.out / f"control_{cfg.replace(':', '_')}", **kw)
+                model.model = control
+                cscores = evaluate(model, evals, tools, args.eval_samples)
+                entry = {"config": cfg, "train_rows": len(rows), "verified_arm": summary(scores), "control_arm": summary(cscores),
+                         "vs_base": paired_bootstrap(base, scores, family), "vs_control": paired_bootstrap(cscores, scores, family)}
+                entry["promote"] = entry["vs_base"]["ci95_low"] > 0 and entry["vs_control"]["ci95_low"] > 0
+                report["rounds"].append(entry)
+                model.model = control.unload()
+                save()
+                print(json.dumps(entry), flush=True)
+                gc.collect()
+                model.torch.cuda.empty_cache()
+            args.rounds = 0
         verified: dict[tuple[str, str], None] = {}
         unfiltered: list[tuple[str, str]] = []
         current: Any = None

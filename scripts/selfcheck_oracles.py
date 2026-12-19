@@ -13,7 +13,8 @@ from run_verified_selftrain import default_toolchain  # noqa: E402
 from agora_control.verified.tasks import build_tasks  # noqa: E402
 from agora_control.verified.verify import selfcheck  # noqa: E402
 
-tasks = build_tasks()
+bank = sys.argv[1] if len(sys.argv) > 1 else "v2"
+tasks = build_tasks(bank)
 bad = selfcheck(tasks, default_toolchain())
 for row in bad:
     print(*row)
