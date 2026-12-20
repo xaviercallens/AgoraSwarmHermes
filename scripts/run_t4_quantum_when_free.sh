@@ -148,7 +148,7 @@ probe_t4_free() {
   if [[ -n "${LEASE_SCRIPT}" && -f "${LEASE_SCRIPT}" ]]; then
     local st
     st="$(python3 "${LEASE_SCRIPT}" status 2>/dev/null || true)"
-    if printf '%s' "${st}" | grep -qiE '"held"[[:space:]]*:[[:space:]]*true|status=held'; then
+    if printf '%s' "${st}" | grep -qiE '"free"[[:space:]]*:[[:space:]]*false|status=held'; then
       PROBE_REASON="gpu_lease_held"
       return 1
     fi

@@ -28,6 +28,7 @@ from agora_control.loops.egm_goldfish_verifier import (
     run_egm_goldfish_t4_verification,
 )
 from agora_control.loops.nightly_distillation_loop import run_nightly_cycle
+from agora_control.loops.pr_swarm_loop import parse_pr_task_contract, plan_pr_dispatch
 from agora_control.loops.socrate_hermes_eval_loop import FOUR_STAGE_LADDER, OPENWEIGHT_CASCADE_ORDER
 from agora_control.loops.t4_gpu_execution import (
     build_free_t4_execution_plan,
@@ -126,6 +127,12 @@ def main(argv: list[str] | None = None) -> int:
     p_egm.add_argument("--allow-cpu-dry-run", action="store_true", help="Allow CPU dry-run when no GPU is present")
 
     sub.add_parser("mcp", help="Start unified agora-brain-mcp JSON-RPC 2.0 stdio server")
+
+    p_loop = sub.add_parser("loop", help="PR task orchestration (plan only; never executes or merges)")
+    lsub = p_loop.add_subparsers(dest="loop_cmd", required=True)
+    l_plan = lsub.add_parser("plan", help="Parse a PR body's agora_task block and print its dispatch plan")
+    l_plan.add_argument("--pr-body", type=Path, required=True, help="File holding the PR/Issue description")
+    l_plan.add_argument("--worktrees-root", type=Path, default=None, help="Override Disk-2 worktrees root")
 
     args = parser.parse_args(argv)
     paths = AgoraPaths.resolve(control_root=args.control_root)
@@ -317,6 +324,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "mcp":
         serve_stdio(paths=paths)
         return 0
+
+    if args.cmd == "loop" and args.loop_cmd == "plan":
+        reg, errs = load_goal_register(paths.repo_root / "goals" / "goals.yaml")
+        if errs:
+            _print_json({"accepted": False, "reason": "invalid goal register", "errors": errs})
+            return 2
+        try:
+            contract = parse_pr_task_contract(args.pr_body.read_text(encoding="utf-8"))
+        except (OSError, ValueError, KeyError) as exc:
+            _print_json({"accepted": False, "reason": f"invalid agora_task contract: {exc}"})
+            return 2
+        plan = plan_pr_dispatch(
+            contract,
+            goal_register=reg,
+            worktrees_root=args.worktrees_root or paths.worktrees_root,
+        )
+        out = asdict(plan)
+        out["worktree_dir"] = str(plan.worktree_dir) if plan.worktree_dir else None
+        _print_json({"contract": asdict(contract), "plan": out})
+        return 0 if plan.accepted else 1
 
     return 1
 
