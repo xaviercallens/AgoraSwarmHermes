@@ -501,7 +501,8 @@ def test_egm_edge_cases_parse_errors_missing_files_and_ollama_warn(tmp_path: Pat
     repo = _make_clean_target_repo(tmp_path)
     (repo / "prereg" / "BAD_SYNTAX.json").write_text("{not valid json", encoding="utf-8")
     (repo / "prereg" / "NO_NC.json").write_text(json.dumps({"id": "NO_NC", "hypotheses": {"H1": "x"}}), encoding="utf-8")
-    (repo / "solvers" / "notes.txt").write_text("ghp_123456789012345678901234567890123456\n", encoding="utf-8")
+    fake_tok = "ghp_" + ("1234567890" * 3) + "123456\n"
+    (repo / "solvers" / "notes.txt").write_text(fake_tok, encoding="utf-8")
     (repo / "verification" / "out_w25_audit_coverage_receipt.json").write_text("{broken", encoding="utf-8")
 
     # Explicit prereg_paths & target_files + failing oracle + unreachable Ollama in T4 mode
