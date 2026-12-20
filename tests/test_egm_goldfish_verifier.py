@@ -545,3 +545,95 @@ def test_egm_edge_cases_parse_errors_missing_files_and_ollama_warn(tmp_path: Pat
     assert drift["target_repo_immutable"] is False
     assert any("disappeared" in f["message"] for f in drift["drift_findings"])
 
+
+def test_waiter_pr27_lease_free_false_and_utc_window_and_skill_installer(tmp_path: Path) -> None:
+    repo = _make_clean_target_repo(tmp_path)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_smi = fake_bin / "fake-nvidia-smi"
+    fake_smi.write_text("#!/usr/bin/env bash\necho '12000, 1000, 5'\n", encoding="utf-8")
+    fake_smi.chmod(0o755)
+
+    fake_lease = tmp_path / "fake_gpu_lease.py"
+    fake_lease.write_text('print(\'{"free": false, "holder": "other_job"}\')\n', encoding="utf-8")
+
+    env_base = dict(os.environ)
+    env_base["CUDA_VISIBLE_DEVICES"] = ""
+    env_base["NVIDIA_SMI_BIN"] = str(fake_smi)
+    env_base["AGORA_GPU_LEASE_SCRIPT"] = str(fake_lease)
+    env_base["AGORA_CONTROL_ROOT"] = str(tmp_path / "ctl")
+
+    # 1. Held lease printing `"free": false` (PR #27 format) MUST block with exit 75
+    env_day = dict(env_base, EGM_TEST_UTC_HOUR="12")
+    res_lease = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "run_egm_goldfish_t4_when_free.sh"),
+            "--once",
+            "--target-repo",
+            str(repo),
+            "--work-dir",
+            str(tmp_path / "w_lease"),
+        ],
+        env=env_day,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_lease.returncode == 75
+    assert "gpu_lease_held" in res_lease.stdout
+
+    # 2. Outside 07-16 UTC window MUST block with exit 75
+    env_night = dict(env_base, EGM_TEST_UTC_HOUR="21")
+    res_night = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "run_egm_goldfish_t4_when_free.sh"),
+            "--once",
+            "--target-repo",
+            str(repo),
+            "--work-dir",
+            str(tmp_path / "w_night"),
+        ],
+        env=env_night,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_night.returncode == 75
+    assert "outside_daytime_utc_window" in res_night.stdout
+
+    # 3. Cross-harness skill installer copies all Agora skills cleanly & frontmatter is valid
+    fake_home = tmp_path / "user_home"
+    fake_hermes = tmp_path / "hermes_home"
+    inst = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "install_agora_swarm_skills.sh"),
+            "--home",
+            str(fake_home),
+            "--hermes-home",
+            str(fake_hermes),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert inst.returncode == 0, inst.stderr
+    for skill_name in ("agora-hermes-control-center", "agora-egm-verify"):
+        assert (REPO_ROOT / ".agents" / "skills" / skill_name / "SKILL.md").is_file()
+        for root in (
+            fake_home / ".claude" / "skills",
+            fake_home / ".gemini" / "config" / "skills",
+            fake_home / ".agents" / "skills",
+            fake_hermes / "skills",
+        ):
+            skill_md = root / skill_name / "SKILL.md"
+            assert skill_md.is_file()
+            text = skill_md.read_text(encoding="utf-8")
+            assert text.startswith("---\n")
+            fm = yaml.safe_load(text.split("---", 2)[1])
+            assert fm["name"] == skill_name
+            assert len(str(fm["description"])) >= 20
+
+

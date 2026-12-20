@@ -22,6 +22,7 @@ MIN_FREE_MIB="7800"
 ONCE="0"
 CPU_DRY_RUN="0"
 AUTOSTOP_VM="0"
+ANY_HOUR="0"
 TARGET_REPO=""
 PRODUCER_MODEL="gemini-2.5-pro"
 VERIFIER_MODEL="qwen2.5-coder:7b"
@@ -43,9 +44,10 @@ Options:
   --poll-seconds N         Seconds between GPU probes (default: 60)
   --consecutive-free N     Consecutive free probes required before launch (default: 2)
   --min-free-mib N         Free VRAM floor at admission (default: 7800; preserves >= 4300 MiB headroom)
-  --once                   Probe once; exit 75 immediately if busy (cron-friendly)
+  --once                   Probe once; exit 75 immediately if busy or outside 07-16 UTC window (cron-friendly)
+  --any-hour               Override the default 07:00-16:59 UTC daytime T4 window (use only with owner consent)
   --allow-cpu-dry-run      Run deterministic CPU dry-run without waiting for a GPU
-  --autostop-vm            Opt-in: invoke target repo vm_autostop_guard.sh on EXIT/INT/TERM (ephemeral Spot VM only)
+  --autostop-vm            Opt-in: invoke vm_autostop_guard.sh on ephemeral Spot VMs ONLY (never on shared node1)
   --work-dir PATH          Disk-2 work dir (default: $AGORA_CONTROL_ROOT/egm_goldfish_verifier)
   --lock-file PATH         Waiter flock path
   --log-file PATH          Optional log file (appended, also echoed to stdout)
@@ -64,6 +66,7 @@ while [[ $# -gt 0 ]]; do
     --consecutive-free) CONSECUTIVE_FREE="$2"; shift 2 ;;
     --min-free-mib) MIN_FREE_MIB="$2"; shift 2 ;;
     --once) ONCE="1"; CONSECUTIVE_FREE="1"; shift ;;
+    --any-hour) ANY_HOUR="1"; shift ;;
     --allow-cpu-dry-run) CPU_DRY_RUN="1"; shift ;;
     --autostop-vm) AUTOSTOP_VM="1"; shift ;;
     --work-dir) WORK_DIR="$2"; shift 2 ;;
@@ -77,6 +80,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 export AGORA_CONTROL_ROOT="${AGORA_CONTROL_ROOT:-/mnt/disks/disk-socrateai-local-1/agora_control}"
+export HERMES_HOME="${HERMES_HOME:-${AGORA_CONTROL_ROOT}/hermes_home}"
 WORK_DIR="${WORK_DIR:-${AGORA_CONTROL_ROOT}/egm_goldfish_verifier}"
 LOCK_FILE="${LOCK_FILE:-${WORK_DIR}/egm_goldfish_t4_waiter.lock}"
 mkdir -p "${WORK_DIR}" "$(dirname "${LOCK_FILE}")"
@@ -127,8 +131,25 @@ LEASE_SCRIPT="${AGORA_GPU_LEASE_SCRIPT-/mnt/disks/disk-socrateai-local-1/gpu_lea
 T4_LOCK_PATH="${AGORA_T4_LOCK_PATH:-/mnt/disks/disk-socrateai-local-1/hivemind_telemetry/t4_gpu.lock}"
 PROBE_REASON=""
 
+in_daytime_utc_window() {
+  if [[ "${ANY_HOUR}" == "1" ]]; then
+    return 0
+  fi
+  local utc_hour
+  utc_hour="${EGM_TEST_UTC_HOUR:-$(date -u +%H)}"
+  utc_hour="$((10#${utc_hour}))"
+  if (( utc_hour < 7 || utc_hour >= 17 )); then
+    PROBE_REASON="outside_daytime_utc_window(hour=${utc_hour},allowed=07-16)"
+    return 1
+  fi
+  return 0
+}
+
 probe_t4_free() {
   PROBE_REASON=""
+  if ! in_daytime_utc_window; then
+    return 1
+  fi
   if ! command -v "${NVIDIA_SMI_BIN}" >/dev/null 2>&1; then
     PROBE_REASON="nvidia-smi_missing"
     return 1
@@ -160,7 +181,8 @@ probe_t4_free() {
   if [[ -n "${LEASE_SCRIPT}" && -f "${LEASE_SCRIPT}" ]]; then
     local st
     st="$(python3 "${LEASE_SCRIPT}" status 2>/dev/null || true)"
-    if printf '%s' "${st}" | grep -qiE '"held"[[:space:]]*:[[:space:]]*true|status=held'; then
+    # PR #27 fix: gpu_lease.py status prints `"free": false` when held.
+    if printf '%s' "${st}" | grep -qiE '"free"[[:space:]]*:[[:space:]]*false|"held"[[:space:]]*:[[:space:]]*true|status=held'; then
       PROBE_REASON="gpu_lease_held"
       return 1
     fi
