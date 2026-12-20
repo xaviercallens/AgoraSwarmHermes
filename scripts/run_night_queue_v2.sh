@@ -21,9 +21,24 @@ free_mib() { nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | 
 paused() { [ -f "$HOME/ops/PAUSE" ] && { say "PAUSE file present, stopping"; say ALLDONE; exit 0; }; return 1; }
 wait_free() { while [ "$(left)" -gt 900 ]; do paused; [ "$(free_mib)" -ge "$1" ] && return 0; sleep 30; done; say "deadline reached while waiting for $1 MiB"; return 1; }
 snap() { ls -d "$HOME/.cache/huggingface/hub/models--Qwen--$1/snapshots/"*/ | head -1; }
+gpu_apps() { say "gpu processes ($1): $(nvidia-smi --query-compute-apps=pid,used_memory,process_name --format=csv,noheader | tr '\n' ';')"; }
 run() { local n="$1" cap="$2"; shift 2; local t=$(left); [ "$t" -gt "$cap" ] && t=$cap
         [ "$t" -gt 600 ] || { say "skip $n: only ${t}s left before the deadline"; return 1; }
-        say "start $n (cap ${t}s)"; taskset -c 2-7 timeout "$t" "$@"; local rc=$?; say "$n rc=$rc"; return $rc; }
+        say "start $n (cap ${t}s)"; gpu_apps "before $n"; taskset -c 2-7 timeout "$t" "$@"; local rc=$?; say "$n rc=$rc"
+        [ "$rc" = 0 ] || gpu_apps "after failed $n"; return $rc; }
+# Shared T4 lease for the self-training steps. BioLM takes its own lease, so release before it.
+LEASE="${AGORA_GPU_LEASE_SCRIPT-/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py}"; LEASED=0
+lease() { [ -f "$LEASE" ] || return 0
+          until python3 "$LEASE" acquire --holder agora-night-queue --purpose "night queue v2" --ttl "$(left)" --pid $$ >/dev/null 2>&1; do
+            [ "$(left)" -gt 900 ] || { say "deadline reached while waiting for the GPU lease"; return 1; }; paused; sleep 60; done; LEASED=1; }
+unlease() { [ "$LEASED" = 1 ] && python3 "$LEASE" release --holder agora-night-queue >/dev/null 2>&1; LEASED=0; }
+trap unlease EXIT
+# One retry after an out-of-memory failure, in a fresh output directory (another process took the VRAM).
+run_oom_retry() { local n="$1" cap="$2" need="$3" out="$4" log="$5"; shift 5
+        wait_free "$need" || return 1; run "$n" "$cap" "$@" --out "$out" > "$log" 2>&1 && return 0
+        grep -q "OutOfMemoryError" "$log" || return 1
+        say "$n ran out of memory: retrying once"; sleep 300; wait_free "$need" || return 1
+        run "$n (retry)" "$cap" "$@" --out "${out}-retry" > "${log%.log}-retry.log" 2>&1; }
 SWEEP=(2e-5:1:8 5e-5:2:8 1e-4:2:8)
 
 if [ -n "$START_AFTER" ]; then
@@ -39,11 +54,12 @@ run "smoke (bank v2, sweep, repair)" 1500 "$PY" "$W/scripts/run_verified_selftra
 say "smoke ok"
 [ "$SMOKE_ONLY" = 1 ] && { say DRYRUN-DONE; exit 0; }
 
+lease || { say ALLDONE; exit 1; }
 # 2. GWAYA gentle sweep, then JEPA-X gentle sweep, each against base, base+repair and its own shuffled control
-wait_free 7500 && run "selftrain GWAYA on Qwen3-4B-Instruct-2507" 12600 "$PY" "$W/scripts/run_verified_selftrain.py" \
-  --model "$(snap Qwen3-4B-Instruct-2507)" --out "$Q/gwaya" --bank v2 --eval-split test --eval-samples 4 --samples 6 --measure-repair --configs "${SWEEP[@]}" > "$Q/gwaya.log" 2>&1
-wait_free 6500 && run "selftrain JEPA-X on Qwen2.5-Coder-1.5B-Instruct" 9000 "$PY" "$W/scripts/run_verified_selftrain.py" \
-  --model "$(snap Qwen2.5-Coder-1.5B-Instruct)" --out "$Q/jepa-x" --bank v2 --eval-split test --eval-samples 4 --samples 6 --measure-repair --configs "${SWEEP[@]}" > "$Q/jepa-x.log" 2>&1
+run_oom_retry "selftrain GWAYA on Qwen3-4B-Instruct-2507" 12600 7500 "$Q/gwaya" "$Q/gwaya.log" "$PY" "$W/scripts/run_verified_selftrain.py" \
+  --model "$(snap Qwen3-4B-Instruct-2507)" --bank v2 --eval-split test --eval-samples 4 --samples 6 --measure-repair --configs "${SWEEP[@]}"
+run_oom_retry "selftrain JEPA-X on Qwen2.5-Coder-1.5B-Instruct" 9000 6500 "$Q/jepa-x" "$Q/jepa-x.log" "$PY" "$W/scripts/run_verified_selftrain.py" \
+  --model "$(snap Qwen2.5-Coder-1.5B-Instruct)" --bank v2 --eval-split test --eval-samples 4 --samples 6 --measure-repair --configs "${SWEEP[@]}"
 
 # 3. JEPA-X2 (6-way fused GGUF): baseline and repair on the same bank
 GGUF=/mnt/disks/disk-socrateai-local-1/hivemind_lean4_jepa/gguf_jepa_x_v2/jepa_x_federated_swarm_6way_fused_7b_p0-q4_K_M.gguf
@@ -56,10 +72,11 @@ if wait_free 7500; then
   kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
 fi
 
+unlease
 # 4. BioLM phase 0 only if the standalone launcher has not completed it
 if ! grep -qs "campaign rc=0" "$D/verified_runs/biolm_20261219/biolm.log" && wait_free 11800 && [ "$(left)" -gt 3600 ]; then
   say "start BioLM phase0_gpu"
-  env -u PYTHONPATH -u HF_HUB_OFFLINE PATH="$HOME/.elan/bin:$PATH" CUDA_VISIBLE_DEVICES=0 timeout "$(left)" bash "${AGORA_REPO:-$D/repo}/scripts/run_t4_oncology_2phase_campaign.sh" \
+  env -u PYTHONPATH -u HF_HUB_OFFLINE CLAUDE_JOB_DIR="$Q" PATH="$HOME/.elan/bin:$PATH" CUDA_VISIBLE_DEVICES=0 timeout "$(left)" bash "${AGORA_REPO:-$D/repo}/scripts/run_t4_oncology_2phase_campaign.sh" \
     --mode execute --phase phase0_gpu --oncology-repo "$ONCO" --hivemind-repo "$HM" > "$Q/biolm.log" 2>&1
   say "biolm rc=$?"
 fi

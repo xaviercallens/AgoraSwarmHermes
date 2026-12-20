@@ -112,8 +112,18 @@ class ServerModel:
                     "temperature": temperature, "top_p": 0.95, "max_tokens": max_new, "seed": seed}
             req = urllib.request.Request(f"{self.url}/v1/chat/completions", data=json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                return str(json.load(resp)["choices"][0]["message"]["content"])
+            for attempt in range(3):
+                try:
+                    with urllib.request.urlopen(req, timeout=300) as resp:
+                        return str(json.load(resp)["choices"][0]["message"]["content"])
+                except OSError:  # URLError and TimeoutError included
+                    if attempt == 2:
+                        raise
+                    try:  # fail at once when the server is gone instead of waiting out two more timeouts
+                        urllib.request.urlopen(f"{self.url}/health", timeout=10).close()
+                    except OSError as down:
+                        raise RuntimeError(f"model server {self.url} is down") from down
+            raise AssertionError("unreachable")
 
         return [[one(p, 1000 + i) for i in range(k)] for p in prompts]
 
