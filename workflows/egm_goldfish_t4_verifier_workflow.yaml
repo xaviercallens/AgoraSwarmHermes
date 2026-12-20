@@ -1,0 +1,79 @@
+schema: agora.hermes.egm_goldfish_t4_verifier/1.0
+workflow_id: egm-goldfish-t4-independent-verifier
+methodology: "Google Elephant-Goldfish Model (EGM v0.2.0, Apache-2.0, Oct 2026)"
+literature_sources:
+  - "https://opensource.googleblog.com/2026/10/introducing-elephant-goldfish-model-plugin.html"
+  - "https://github.com/google/elephant-goldfish-model"
+served_goals:
+  - G0
+  - G2
+  - G4
+
+hardware_and_finops_guards:
+  gpu_target: "Tesla T4 (15,360 MiB, SM 7.5 Turing)"
+  min_free_vram_mib: 4300
+  admission_min_free_vram_mib: 7800
+  coexistence_cap_mib: 4800
+  precision_policy: "nf4_4bit_plus_fp16_no_bf16"
+  ollama_keep_alive: 0
+  cpu_affinity: "2-7"
+  protected_core_0: "AutoevolveAI SandierSerfatyL1"
+  protected_r82_paths:
+    - "/opt/hivemind/t4"
+    - ".claude/settings.json"
+    - "agora-wiki/raw"
+    - "corpus/manifest.json"
+  disk2_work_root: "/mnt/disks/disk-socrateai-local-1/agora_control/egm_goldfish_verifier"
+  pause_kill_switch: "~/ops/PAUSE"
+  optional_ephemeral_spot_autostop: "scripts/vm_autostop_guard.sh (--autostop-vm opt-in only)"
+
+human_gates_never_crossed_autonomously:
+  - H-TIER
+  - H-GCP
+  - H-EXT
+  - H-PUB
+  - H-DEL
+
+egm_isolation_invariants:
+  elephant_no_code_rule: true
+  goldfish_zero_context_required: true
+  fail_closed_on_context_contamination: true
+  producer_neq_verifier_family_required: true
+  target_repo_read_only_hash_verified: true
+  elenchus_e5_subjects_scanned_gt_zero: true
+
+default_t4_verifier_models:
+  - "qwen2.5-coder:7b"
+  - "gemma2:9b"
+  - "qwen2.5-coder:1.5b"
+
+stages:
+  - phase: 1
+    name: elephant_spec_manifest
+    role: Elephant
+    writes_code: false
+    outputs:
+      - "elephant_spec_manifest.json"
+  - phase: 2
+    name: goldfish_five_stage_protocol
+    role: Goldfish
+    fresh_zero_context_per_stage: true
+    passes:
+      - stage1_zoom_out_architecture
+      - stage2_comprehension_check
+      - stage3_antagonistic_critique
+      - stage4_second_zoom_out
+      - stage5_readiness_go_nogo
+  - phase: 3
+    name: egm_drift_report_and_sealed_receipt
+    role: Goldfish-Drift
+    outputs:
+      - "YYYY-MM-DD_EGM_DRIFT_REPORT.md"
+      - "EGM_GOLDFISH_VERIFICATION_REPORT.md"
+      - "egm_goldfish_verifier_receipt.json"
+      - "egm_goldfish_verifier_receipt.sha256"
+
+entrypoints:
+  cpu_dry_run: "CUDA_VISIBLE_DEVICES='' python3 scripts/run_egm_goldfish_t4_verifier.py --allow-cpu-dry-run --target-repo ../SocrateAI-Scientific-QuantumComputing --producer-model gemini-2.5-pro --verifier-model qwen2.5-coder:7b"
+  live_t4_waiter: "bash scripts/run_egm_goldfish_t4_when_free.sh --target-repo /mnt/disks/disk-socrateai-local-1/SocrateAI-Scientific-QuantumComputing --producer-model gemini-2.5-pro --verifier-model qwen2.5-coder:7b"
+  agora_ctl: "agora-ctl egm-verify --allow-cpu-dry-run --target-repo ../SocrateAI-Scientific-QuantumComputing --producer-model gemini-2.5-pro --verifier-model qwen2.5-coder:7b"
