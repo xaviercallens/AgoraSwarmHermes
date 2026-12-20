@@ -26,13 +26,8 @@ run() { local n="$1" cap="$2"; shift 2; local t=$(left); [ "$t" -gt "$cap" ] && 
         [ "$t" -gt 600 ] || { say "skip $n: only ${t}s left before the deadline"; return 1; }
         say "start $n (cap ${t}s)"; gpu_apps "before $n"; taskset -c 2-7 timeout "$t" "$@"; local rc=$?; say "$n rc=$rc"
         [ "$rc" = 0 ] || gpu_apps "after failed $n"; return $rc; }
-# Shared T4 lease for the self-training steps. BioLM takes its own lease, so release before it.
-LEASE="${AGORA_GPU_LEASE_SCRIPT-/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py}"; LEASED=0
-lease() { [ -f "$LEASE" ] || return 0
-          until python3 "$LEASE" acquire --holder agora-night-queue --purpose "night queue v2" --ttl "$(left)" --pid $$ >/dev/null 2>&1; do
-            [ "$(left)" -gt 900 ] || { say "deadline reached while waiting for the GPU lease"; return 1; }; paused; sleep 60; done; LEASED=1; }
-unlease() { [ "$LEASED" = 1 ] && python3 "$LEASE" release --holder agora-night-queue >/dev/null 2>&1; LEASED=0; }
-trap unlease EXIT
+# No queue-level GPU lease: run_verified_selftrain.py and the BioLM campaign each take the shared lease themselves.
+# A queue-level lease deadlocked the first step on 2026-12-20 (the step waited for a lease its parent held).
 # One retry after an out-of-memory failure, in a fresh output directory (another process took the VRAM).
 run_oom_retry() { local n="$1" cap="$2" need="$3" out="$4" log="$5"; shift 5
         wait_free "$need" || return 1; run "$n" "$cap" "$@" --out "$out" > "$log" 2>&1 && return 0
@@ -54,7 +49,6 @@ run "smoke (bank v2, sweep, repair)" 1500 "$PY" "$W/scripts/run_verified_selftra
 say "smoke ok"
 [ "$SMOKE_ONLY" = 1 ] && { say DRYRUN-DONE; exit 0; }
 
-lease || { say ALLDONE; exit 1; }
 # 2. GWAYA gentle sweep, then JEPA-X gentle sweep, each against base, base+repair and its own shuffled control
 run_oom_retry "selftrain GWAYA on Qwen3-4B-Instruct-2507" 12600 7500 "$Q/gwaya" "$Q/gwaya.log" "$PY" "$W/scripts/run_verified_selftrain.py" \
   --model "$(snap Qwen3-4B-Instruct-2507)" --bank v2 --eval-split test --eval-samples 4 --samples 6 --measure-repair --configs "${SWEEP[@]}"
@@ -72,7 +66,6 @@ if wait_free 7500; then
   kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
 fi
 
-unlease
 # 4. BioLM phase 0 only if the standalone launcher has not completed it
 if ! grep -qs "campaign rc=0" "$D/verified_runs/biolm_20261219/biolm.log" && wait_free 11800 && [ "$(left)" -gt 3600 ]; then
   say "start BioLM phase0_gpu"
