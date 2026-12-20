@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agora-swarm-hermes"
-version = "0.2.0"
+version = "0.5.0"
 description = "AgoraSwarmHermes: Neuro-Symbolic Multi-Agent Swarm Control Center (Hermes, Claude Code, agy, OpenCode, CAS, Claude Squad) with 40-Theorem Lean 4 Certified Elenchus Guardrails, Quad-Store LLM Wiki Second Brain, and Progressive Open-Weight Distillation."
 readme = "README.md"
 requires-python = ">=3.10"
