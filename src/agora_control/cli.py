@@ -23,6 +23,10 @@ from agora_control.integrations.lean4_oracle import verify_lean_file
 from agora_control.integrations.redis_stm_collector import RedisCliClient
 from agora_control.loops.daily_posttrain_engine import run_daily_dream_posttraining_cycle
 from agora_control.loops.dream_lora_rl_pipeline import verify_p0_nullspace_lora_and_grpo_step
+from agora_control.loops.egm_goldfish_verifier import (
+    DEFAULT_EGM_T4_WORK_DIR,
+    run_egm_goldfish_t4_verification,
+)
 from agora_control.loops.nightly_distillation_loop import run_nightly_cycle
 from agora_control.loops.pr_swarm_loop import parse_pr_task_contract, plan_pr_dispatch
 from agora_control.loops.socrate_hermes_eval_loop import FOUR_STAGE_LADDER, OPENWEIGHT_CASCADE_ORDER
@@ -109,6 +113,18 @@ def main(argv: list[str] | None = None) -> int:
     p_t4.add_argument("--oncology-repo", type=Path, default=None, help="Path to SocrateAI-Scientific-Oncology-Epigenetics checkout")
     p_t4.add_argument("--steps", type=int, default=24, help="Optimization steps per adapter job")
     p_t4.add_argument("--allow-cpu-fallback", action="store_true", help="Allow deterministic CPU fallback when CUDA is absent")
+
+    p_egm = sub.add_parser(
+        "egm-verify",
+        help="Run Google Elephant-Goldfish Model (EGM) independent verification on GCP Tesla T4 or CPU dry-run",
+    )
+    p_egm.add_argument("--target-repo", type=Path, required=True, help="Read-only target repository path to audit")
+    p_egm.add_argument("--producer-model", default="gemini-2.5-pro", help="Producer model identifier")
+    p_egm.add_argument("--verifier-model", default="qwen2.5-coder:7b", help="Independent Goldfish verifier model")
+    p_egm.add_argument("--prereg", action="append", type=Path, default=None, help="Explicit prereg/*.json path(s)")
+    p_egm.add_argument("--work-dir", type=Path, default=DEFAULT_EGM_T4_WORK_DIR, help="Disk-2 output directory")
+    p_egm.add_argument("--receipt-out", type=Path, default=None, help="Optional SHA-256 receipt output path")
+    p_egm.add_argument("--allow-cpu-dry-run", action="store_true", help="Allow CPU dry-run when no GPU is present")
 
     sub.add_parser("mcp", help="Start unified agora-brain-mcp JSON-RPC 2.0 stdio server")
 
@@ -290,6 +306,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         _print_json(asdict(rep_t4))
         return rep_t4.exit_code
+
+    if args.cmd == "egm-verify":
+        rep_egm = run_egm_goldfish_t4_verification(
+            target_repo=args.target_repo,
+            work_dir=args.work_dir,
+            producer_model=args.producer_model,
+            verifier_model=args.verifier_model,
+            prereg_paths=args.prereg,
+            receipt_out=args.receipt_out,
+            require_cuda=not bool(args.allow_cpu_dry_run),
+            allow_cpu_dry_run=bool(args.allow_cpu_dry_run),
+        )
+        _print_json(rep_egm)
+        return int(rep_egm["exit_code"])
 
     if args.cmd == "mcp":
         serve_stdio(paths=paths)

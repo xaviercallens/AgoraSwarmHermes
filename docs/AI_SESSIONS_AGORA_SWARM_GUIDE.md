@@ -1,0 +1,77 @@
+# Guide d'intégration AgoraSwarmHermes pour toutes les sessions IA
+
+Ce guide explique comment **toutes les sessions de codage IA** (Claude Code, Antigravity / `agy` / Gemini CLI, Codex CLI, OpenCode, Hermes, Claude Squad, CAS) se connectent au **Hermes Control Center (`AgoraSwarmHermes`)**, soumettent des PRs exécutables sur la VM GCP Tesla T4 (`socreateai-agora-hermes-node1`) et déclenchent la vérification indépendante en mode **Google Elephant-Goldfish Model (EGM)**.
+
+---
+
+## 1. Skills disponibles dans `AgoraSwarmHermes`
+
+| Skill | Emplacement | Rôle |
+|---|---|---|
+| **`agora-hermes-control-center`** | `.claude/skills/agora-hermes-control-center/SKILL.md` (+ `.agents/skills/`) | Skill maître : règles T4 (`07-16 UTC`, `gpu_lease.py`, `>= 4,300 MiB`, `HERMES_HOME`), contrat `agora_task`, CLI `agora-ctl`, protocole `Producteur != Vérificateur`. |
+| **`agora-egm-verify`** | `.claude/skills/agora-egm-verify/SKILL.md` (+ `.agents/skills/`) | Runbook de vérification indépendante **Google EGM** (Elephant *No-Code* -> 5 stages Goldfish *stateless* zéro-contexte -> `YYYY-MM-DD_EGM_DRIFT_REPORT.md` + reçu `SHA-256`). |
+| **`agora-swarm-pr`** *(PR #27)* | `.claude/skills/agora-swarm-pr/SKILL.md` (+ `.agents/skills/`) | Contrat court PR `agora_task` + `t4_job` + label `agora:t4` + cron watcher `scripts/t4_pr_watcher.py`. |
+
+---
+
+## 2. Installation en une commande (tous les harnais de la machine)
+
+Depuis le checkout `AgoraSwarmHermes` (sur la VM `socreateai-agora-hermes-node1` ou ton poste) :
+
+```bash
+export AGORA_CONTROL_ROOT="/mnt/disks/disk-socrateai-local-1/agora_control"
+export HERMES_HOME="${AGORA_CONTROL_ROOT}/hermes_home"
+
+# Aperçu sans écriture :
+bash scripts/install_agora_swarm_skills.sh --dry-run --hermes-home "${HERMES_HOME}"
+
+# Installation dans ~/.claude/skills/, ~/.gemini/config/skills/, ~/.agents/skills/ et $HERMES_HOME/skills/ :
+bash scripts/install_agora_swarm_skills.sh --hermes-home "${HERMES_HOME}"
+```
+
+### Découverte par outil
+
+- **Claude Code** : lit automatiquement `.claude/skills/*/SKILL.md` (dépôt) et `~/.claude/skills/*/SKILL.md` (utilisateur).
+- **Antigravity (`agy` / IDE / Gemini)** : lit automatiquement `.agents/skills/*/SKILL.md` (workspace) et `~/.gemini/config/skills/*/SKILL.md` (global, priorité hiérarchique documentée dans `agy-customizations`).
+- **Codex CLI / OpenCode** : lisent `.agents/skills/*/SKILL.md` et `~/.agents/skills/*/SKILL.md`.
+- **Hermes** : lit `$HERMES_HOME/skills/*/SKILL.md` (toujours exporter `HERMES_HOME` sur Disk 2 avant de lancer Hermes).
+
+---
+
+## 3. Instructions prêtes à copier dans `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` des dépôts satellites
+
+Ajoute simplement ce bloc dans tout dépôt fédéré (`SocrateAI-Scientific-QuantumComputing`, `HiveMind`, `SocrateAI-Scientific-FrustratedOptimality`, `SocrateAI-Scientific-CryptoShield`, etc.) :
+
+```markdown
+## Intégration Hermes Control Center (Agora Swarm & T4 EGM)
+
+- Charger les skills `agora-hermes-control-center`, `agora-egm-verify` et `agora-swarm-pr` avant toute soumission de PR orchestrée ou tout calcul sur `socreateai-agora-hermes-node1`.
+- Toujours inclure un bloc YAML `agora_task:` dans le corps de PR (`goal_id` valide dans `AgoraSwarmHermes/goals/goals.yaml`, `auto_merge_eligible: false`).
+- Ne poser le label `agora:t4` **que sur demande explicite du propriétaire** (`H-GCP`). Fenêtre autorisée sur T4 partagée : **`07:00-16:59 UTC`** uniquement (`17:00-07:00 UTC` réservé aux crons nocturnes/dream).
+- Prendre/libérer `gpu_lease.py` (`"free": false` = occupé), préserver `>= 4,300 MiB` de VRAM libre, ne jamais toucher `/opt/hivemind/t4/`, ne jamais arrêter/supprimer la VM partagée, et exporter `HERMES_HOME=/mnt/disks/disk-socrateai-local-1/agora_control/hermes_home`.
+- Pour toute vérification indépendante (`Producteur != Vérificateur`), exécuter `agora-ctl egm-verify` ou `scripts/run_egm_goldfish_t4_when_free.sh` avec un modèle vérificateur de famille distincte (ex. `qwen2.5-coder:7b` pour un producteur `gemini-*` ou `claude-*`).
+```
+
+---
+
+## 4. Contrat PR standard + Relais de vérification EGM
+
+```yaml
+agora_task:
+  id: EGM-20261220-quantum-w25
+  goal_id: G4
+  repo: xaviercallens/SocrateAI-Scientific-QuantumComputing
+  domain: quantum_computing
+  target_epistemic_tier: B
+  execution_mode: single_harness
+  preferred_harness: hermes
+  t4_job: quantumlm            # uniquement si label agora:t4 demandé par le propriétaire
+  touched_paths: ["prereg/QC-W25-CODE-AUDIT-COVERAGE95.json"]
+  auto_merge_eligible: false
+```
+
+### Chaîne de passation multi-sessions recommandée
+
+1. **Session A (Producteur — ex. Claude Code ou Antigravity)** : ouvre la PR sur une branche dédiée avec le contrat `agora_task:` et les tests locaux verts (`0` promotion de tier).
+2. **Session B / VM T4 (Vérificateur Goldfish — famille distincte)** : lance `scripts/run_egm_goldfish_t4_when_free.sh` (`07:00-16:59 UTC`) ou `agora-ctl egm-verify --allow-cpu-dry-run` (CPU/CI), produisant `YYYY-MM-DD_EGM_DRIFT_REPORT.md` + `egm_goldfish_verifier_receipt.json` + `.sha256`.
+3. **Propriétaire (`H-TIER` / `H-GCP`)** : relit le Drift Report et décide la fusion ou la promotion de tier.
