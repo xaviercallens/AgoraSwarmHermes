@@ -126,12 +126,13 @@ def test_remaining_edge_branches(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         parse_pr_task_contract("agora_task:\n  id: T\n  repo: a/b\n  execution_mode: bad_mode\n")
 
-    for mode in ("single_harness", "cs_interactive", "xdeer_research"):
+    for mode, expect_accepted in (("single_harness", True), ("cs_interactive", True), ("xdeer_research", False)):
         c = parse_pr_task_contract(
             f"agora_task:\n  id: T1\n  goal_id: G1\n  repo: x/y\n  execution_mode: {mode}\n"
         )
         pl = plan_pr_dispatch(c, goal_register=reg, worktrees_root=tmp_path / "wt")
-        assert pl.accepted
+        # xdeer_research fails closed: no runner, and agora-wiki/raw/ is human-only (R-82)
+        assert pl.accepted is expect_accepted
     c_bad_goal = parse_pr_task_contract("agora_task:\n  id: T2\n  goal_id: NOPE\n  repo: x/y\n")
     assert not plan_pr_dispatch(c_bad_goal, goal_register=reg, worktrees_root=tmp_path / "wt").accepted
 

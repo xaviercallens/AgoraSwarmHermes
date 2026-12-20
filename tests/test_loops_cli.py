@@ -162,3 +162,65 @@ def test_cli_end_to_end(tmp_path: Path) -> None:
     assert cli_main(["--control-root", str(tmp_path), "wiki", "query", "Elenchus"]) == 0
     assert cli_main(["--control-root", str(tmp_path), "night", "--dry-run"]) == 0
     assert cli_main(["--control-root", str(tmp_path), "doctor"]) == 0
+
+
+_T4_PR_BODY = """
+```yaml
+agora_task:
+  id: T4-DREAM-0001
+  goal_id: G5
+  repo: xaviercallens/AgoraSwarmHermes
+  domain: ml_training
+  target_epistemic_tier: B
+  execution_mode: single_harness
+  preferred_harness: auto
+  touched_paths: ["src/agora_control/loops/t4_gpu_execution.py"]
+  auto_merge_eligible: false
+```
+"""
+
+
+def test_pr_dispatch_previews_only_real_commands(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    reg, errs = load_goal_register(repo_root / "goals" / "goals.yaml")
+    assert not errs
+
+    plan = plan_pr_dispatch(parse_pr_task_contract(_T4_PR_BODY), goal_register=reg, worktrees_root=tmp_path / "wt")
+    assert plan.accepted
+    assert plan.command_preview.startswith("hermes  # worktree: ")
+    assert "agora-ctl loop run" not in plan.command_preview
+    assert plan.requires_human_merge is True  # auto_merge_eligible: false
+
+    claude_body = _T4_PR_BODY.replace("preferred_harness: auto", "preferred_harness: claude")
+    assert plan_pr_dispatch(parse_pr_task_contract(claude_body), goal_register=reg, worktrees_root=tmp_path / "wt").command_preview.startswith("claude ")
+
+    bogus_body = _T4_PR_BODY.replace("preferred_harness: auto", "preferred_harness: rm -rf")
+    bogus = plan_pr_dispatch(parse_pr_task_contract(bogus_body), goal_register=reg, worktrees_root=tmp_path / "wt")
+    assert not bogus.accepted and bogus.command_preview == ""
+
+    research_body = _T4_PR_BODY.replace("execution_mode: single_harness", "execution_mode: xdeer_research")
+    research = plan_pr_dispatch(parse_pr_task_contract(research_body), goal_register=reg, worktrees_root=tmp_path / "wt")
+    assert not research.accepted
+    assert "agora-wiki/raw" in research.reason
+
+
+def test_cli_loop_plan(tmp_path: Path, capsys) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    (tmp_path / "repo").symlink_to(repo_root)
+    body = tmp_path / "pr.md"
+    body.write_text(_T4_PR_BODY, encoding="utf-8")
+    base = ["--control-root", str(tmp_path), "loop", "plan", "--pr-body", str(body)]
+
+    assert cli_main(base) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["plan"]["accepted"] is True
+    assert out["plan"]["worktree_dir"].startswith(str(tmp_path / "worktrees"))
+
+    body.write_text(_T4_PR_BODY.replace("goal_id: G5", "goal_id: G99"), encoding="utf-8")
+    assert cli_main(base) == 1
+    capsys.readouterr()
+
+    body.write_text("no contract here", encoding="utf-8")
+    assert cli_main(base) == 2
+    capsys.readouterr()
+    assert cli_main(["--control-root", str(tmp_path), "loop", "plan", "--pr-body", str(tmp_path / "missing.md")]) == 2

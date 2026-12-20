@@ -16,6 +16,9 @@ from agora_control.goals import GoalRegister
 ExecutionMode = Literal["single_harness", "cas_factory", "cs_interactive", "xdeer_research"]
 ParticipantKind = Literal["human_researcher", "ai_agent", "bee_specialist", "gpu_producer"]
 
+# Harnesses a `single_harness` task may name (workflows/agora_pr_task_workflow.yaml, plus Hermes).
+SINGLE_HARNESSES: tuple[str, ...] = ("auto", "hermes", "claude", "agy", "opencode", "agora-code")
+
 _YAML_BLOCK_RE = re.compile(r"```yaml\s*\n(.*?)\n```", flags=re.DOTALL)
 
 
@@ -96,6 +99,26 @@ def plan_pr_dispatch(
                 requires_human_merge=True,
             )
 
+    if contract.execution_mode == "xdeer_research":
+        # Fail closed: no research runner is installed, and its output would land in
+        # agora-wiki/raw/, which agents may never mutate (Rule R-82).
+        return DispatchPlan(
+            accepted=False,
+            reason="Rejected: execution_mode 'xdeer_research' has no installed runner and writes to agora-wiki/raw/ (human-only, Rule R-82)",
+            worktree_dir=None,
+            command_preview="",
+            requires_human_merge=True,
+        )
+
+    if contract.execution_mode == "single_harness" and contract.preferred_harness not in SINGLE_HARNESSES:
+        return DispatchPlan(
+            accepted=False,
+            reason=f"Rejected: unknown preferred_harness '{contract.preferred_harness}' (allowed: {', '.join(SINGLE_HARNESSES)})",
+            worktree_dir=None,
+            command_preview="",
+            requires_human_merge=True,
+        )
+
     repo_slug = contract.repo.replace("/", "__")
     subdir = {
         "cas_factory": "cas",
@@ -110,10 +133,9 @@ def plan_pr_dispatch(
     elif contract.execution_mode == "cs_interactive":
         prog = "claude" if contract.preferred_harness in ("auto", "claude") else contract.preferred_harness
         cmd = f"cs -p '{prog}'  # worktree: {wt_dir}"
-    elif contract.execution_mode == "xdeer_research":
-        cmd = f"agora-ctl research --task {contract.task_id} --out-raw agora-wiki/raw/"
     else:
-        cmd = f"agora-ctl loop run --task {contract.task_id} --cwd {wt_dir}"
+        harness = "hermes" if contract.preferred_harness == "auto" else contract.preferred_harness
+        cmd = f"{harness}  # worktree: {wt_dir}"
 
     # Tier A claims or .github/ touches ALWAYS require explicit human merge
     touches_github = any(".github/" in p for p in contract.touched_paths)
