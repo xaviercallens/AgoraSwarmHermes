@@ -23,6 +23,13 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from agora_control.verified.selftrain_regularization import (  # noqa: E402
+    EarlyStoppingController,
+    build_equal_control_budget,
+    compute_shifted_kl_torch,
+    parse_sweep_config,
+    split_rows_by_prompt,
+)
 from agora_control.verified.tasks import Task, build_tasks  # noqa: E402
 from agora_control.verified.verify import Toolchain, selfcheck, verify  # noqa: E402
 
@@ -181,37 +188,149 @@ def harvest(model: Model, tasks: list[Task], tools: Toolchain, k: int, seed: int
     return verified, pool[: len(verified)], stats
 
 
-def train_lora(model: Model, rows: list[tuple[str, str]], *, epochs: int, lr: float, out: Path, rank: int = 16) -> Any:
-    """Attach a fresh LoRA to the frozen base and fit it on `rows` (loss on the answer tokens only)."""
+def _snapshot_trainable_weights_cpu(peft: Any) -> dict[str, Any]:
+    """Copy trainable LoRA parameters to CPU RAM so early stopping restores the best epoch with 0 extra VRAM."""
+    return {name: p.detach().cpu().clone() for name, p in peft.named_parameters() if p.requires_grad}
+
+
+def _restore_trainable_weights(peft: Any, snapshot: dict[str, Any], torch_mod: Any) -> None:
+    with torch_mod.no_grad():
+        for name, p in peft.named_parameters():
+            if name in snapshot:
+                p.copy_(snapshot[name].to(device=p.device, dtype=p.dtype))
+
+
+def _row_loss_and_kl(
+    peft: Any,
+    model: Any,
+    row: tuple[str, str],
+    *,
+    kl_beta: float,
+    torch_mod: Any,
+) -> tuple[Any, float]:
+    """Compute CE + optional zero-extra-VRAM forward KL against the frozen base via disable_adapter()."""
+    prompt, answer = row
+    p = model.tok(model.text(prompt), add_special_tokens=False)["input_ids"]
+    a = model.tok(answer + (model.tok.eos_token or ""), add_special_tokens=False)["input_ids"][:400]
+    device = getattr(model, "device", 0)
+    ids = torch_mod.tensor([p + a], device=device)
+    labels = torch_mod.tensor([[-100] * len(p) + a], device=device)
+    out = peft(input_ids=ids, labels=labels, use_cache=False)
+    loss = out.loss
+    kl_val = 0.0
+    if kl_beta > 0.0:
+        with peft.disable_adapter(), torch_mod.no_grad():
+            ref_logits = peft(input_ids=ids, use_cache=False).logits
+        kl = compute_shifted_kl_torch(out.logits, ref_logits, labels, torch_mod=torch_mod)
+        kl_val = float(kl.item())
+        loss = loss + kl_beta * kl
+    return loss, kl_val
+
+
+def train_lora(
+    model: Model,
+    rows: list[tuple[str, str]],
+    *,
+    epochs: int,
+    lr: float,
+    out: Path,
+    rank: int = 16,
+    kl_beta: float = 0.0,
+    early_stop_patience: int = 0,
+    val_fraction: float = 0.15,
+    min_delta: float = 1e-3,
+    max_steps: int | None = None,
+    metrics_out: dict[str, Any] | None = None,
+) -> Any:
+    """Attach a fresh LoRA to the frozen base and fit on `rows` with optional KL anchoring and early stopping."""
     from peft import LoraConfig, get_peft_model
 
     torch = model.torch
     torch.manual_seed(1)
-    peft = get_peft_model(model.model, LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
-                                                  target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
+    peft = get_peft_model(
+        model.model,
+        LoraConfig(
+            r=rank,
+            lora_alpha=2 * rank,
+            lora_dropout=0.05,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        ),
+    )
     peft.config.use_cache = False
     peft.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})  # 4-bit base: trade compute for VRAM
     peft.enable_input_require_grads()
-    peft.train()
+
+    use_early_stop = early_stop_patience > 0 and max_steps is None
+    train_rows, val_rows = (
+        split_rows_by_prompt(rows, val_fraction=val_fraction, seed=1) if use_early_stop else (list(rows), [])
+    )
+    controller = EarlyStoppingController(patience=early_stop_patience if val_rows else 0, min_delta=min_delta)
+
     params = [p for p in peft.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=lr)
-    order = list(range(len(rows)))
+    order = list(range(len(train_rows)))
     rng = random.Random(1)
-    for _ in range(epochs):
+
+    steps_ran = 0
+    kl_sum = 0.0
+    epochs_ran = 0
+    for ep in range(1, epochs + 1):
+        peft.train()
         rng.shuffle(order)
+        hit_step_cap = False
         for i in order:
-            prompt, answer = rows[i]
-            p = model.tok(model.text(prompt), add_special_tokens=False)["input_ids"]
-            a = model.tok(answer + (model.tok.eos_token or ""), add_special_tokens=False)["input_ids"][:400]
-            ids = torch.tensor([p + a], device=0)
-            labels = torch.tensor([[-100] * len(p) + a], device=0)
-            loss = peft(input_ids=ids, labels=labels, use_cache=False).loss
+            if max_steps is not None and steps_ran >= max_steps:
+                hit_step_cap = True
+                break
+            loss, kl_val = _row_loss_and_kl(peft, model, train_rows[i], kl_beta=kl_beta, torch_mod=torch)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
             opt.zero_grad()
+            steps_ran += 1
+            kl_sum += kl_val
+        epochs_ran = ep
+        if hit_step_cap:
+            break
+
+        if val_rows:
+            peft.eval()
+            val_loss_sum = 0.0
+            with torch.no_grad():
+                for vrow in val_rows:
+                    vloss, _ = _row_loss_and_kl(peft, model, vrow, kl_beta=kl_beta, torch_mod=torch)
+                    val_loss_sum += float(vloss.item())
+            mean_val_loss = val_loss_sum / len(val_rows)
+            should_stop = controller.record_epoch(
+                ep,
+                mean_val_loss,
+                state_snapshot=_snapshot_trainable_weights_cpu(peft),
+            )
+            if should_stop:
+                break
+
+    if controller.best_state_dict is not None:
+        _restore_trainable_weights(peft, controller.best_state_dict, torch)
+
     peft.save_pretrained(str(out))
     peft.eval()
+
+    if metrics_out is not None:
+        metrics_out.clear()
+        metrics_out.update(
+            {
+                "kl_beta": kl_beta,
+                "mean_train_kl": round(kl_sum / steps_ran, 6) if steps_ran else 0.0,
+                "steps_ran": steps_ran,
+                "epochs_ran": epochs_ran,
+                "n_train_rows": len(train_rows),
+                "n_val_rows": len(val_rows),
+                "max_steps_cap": max_steps,
+                "early_stopping": controller.to_dict(),
+            }
+        )
     return peft
 
 
@@ -226,8 +345,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--rank", type=int, default=16)
+    ap.add_argument("--kl-beta", type=float, default=0.0, help="KL anchor weight toward frozen base (0.0 = disabled)")
+    ap.add_argument("--early-stop-patience", type=int, default=0, help="prompt-disjoint val early stopping patience (0 = disabled)")
+    ap.add_argument("--val-fraction", type=float, default=0.15, help="prompt-disjoint val fraction when early stopping is enabled")
+    ap.add_argument("--min-delta", type=float, default=1e-3, help="minimum val loss improvement to reset early stopping")
     ap.add_argument("--bank", default="v2", choices=("v1", "v2"), help="task bank; v1 reproduces the 2026-12-18 runs")
-    ap.add_argument("--configs", nargs="*", default=[], metavar="LR:EPOCHS:RANK",
+    ap.add_argument("--configs", nargs="*", default=[], metavar="LR:EPOCHS:RANK[:KL]",
                     help="gentle sweep: harvest once, then train and evaluate each setting against its own control")
     ap.add_argument("--measure-repair", action="store_true", help="also measure the base model with one verifier repair turn")
     ap.add_argument("--max-tasks", type=int, default=0, help="smoke test: keep only the first N tasks of each split (0 = all)")
@@ -282,17 +405,50 @@ def main(argv: list[str] | None = None) -> int:
             rows = list(dict.fromkeys(good))
             report["sweep_rows"] = {"verified": len(rows), "stats": stats}
             for cfg in args.configs:
-                lr_s, ep_s, rk_s = cfg.split(":")
-                kw = {"epochs": int(ep_s), "lr": float(lr_s), "rank": int(rk_s)}
-                adapter = train_lora(model, rows, out=args.out / f"adapter_{cfg.replace(':', '_')}", **kw)
+                sc = parse_sweep_config(cfg, default_kl_beta=args.kl_beta)
+                ver_metrics: dict[str, Any] = {}
+                adapter = train_lora(
+                    model,
+                    rows,
+                    epochs=sc.epochs,
+                    lr=sc.lr,
+                    rank=sc.rank,
+                    kl_beta=sc.kl_beta,
+                    early_stop_patience=args.early_stop_patience,
+                    val_fraction=args.val_fraction,
+                    min_delta=args.min_delta,
+                    out=args.out / f"adapter_{cfg.replace(':', '_')}",
+                    metrics_out=ver_metrics,
+                )
                 model.model = adapter
                 scores = evaluate(model, evals, tools, args.eval_samples)
                 model.model = adapter.unload()
-                control = train_lora(model, random_rows[: len(rows)], out=args.out / f"control_{cfg.replace(':', '_')}", **kw)
+
+                ctrl_budget = build_equal_control_budget(ver_metrics)
+                ctrl_metrics: dict[str, Any] = {}
+                control = train_lora(
+                    model,
+                    random_rows[: len(rows)],
+                    epochs=sc.epochs,
+                    lr=sc.lr,
+                    rank=sc.rank,
+                    kl_beta=ctrl_budget["kl_beta"],
+                    max_steps=ctrl_budget["max_steps"],
+                    out=args.out / f"control_{cfg.replace(':', '_')}",
+                    metrics_out=ctrl_metrics,
+                )
                 model.model = control
                 cscores = evaluate(model, evals, tools, args.eval_samples)
-                entry = {"config": cfg, "train_rows": len(rows), "verified_arm": summary(scores), "control_arm": summary(cscores),
-                         "vs_base": paired_bootstrap(base, scores, family), "vs_control": paired_bootstrap(cscores, scores, family)}
+                entry = {
+                    "config": cfg,
+                    "train_rows": len(rows),
+                    "verified_arm": summary(scores),
+                    "control_arm": summary(cscores),
+                    "vs_base": paired_bootstrap(base, scores, family),
+                    "vs_control": paired_bootstrap(cscores, scores, family),
+                    "verified_train_metrics": ver_metrics,
+                    "control_train_metrics": ctrl_metrics,
+                }
                 entry.update(promotion_decision(entry["vs_base"], entry["vs_control"]))
                 report["rounds"].append(entry)
                 model.model = control.unload()
@@ -314,21 +470,61 @@ def main(argv: list[str] | None = None) -> int:
                 break
             if current is not None:
                 model.model = current.unload()
-            current = train_lora(model, rows, epochs=args.epochs, lr=args.lr, out=args.out / f"adapter_round{r}")
+            adapter_dir = args.out / f"adapter_round{r}"
+            ver_metrics = {}
+            current = train_lora(
+                model,
+                rows,
+                epochs=args.epochs,
+                lr=args.lr,
+                rank=args.rank,
+                kl_beta=args.kl_beta,
+                early_stop_patience=args.early_stop_patience,
+                val_fraction=args.val_fraction,
+                min_delta=args.min_delta,
+                out=adapter_dir,
+                metrics_out=ver_metrics,
+            )
             model.model = current
             scores = evaluate(model, evals, tools, args.eval_samples)
-            entry = {"round": r, "stats": stats, "train_rows": len(rows), "verified_arm": summary(scores),
-                     "vs_base": paired_bootstrap(base, scores, family)}
-            # control: same base, same row count and epochs, rows not filtered by the oracle
+            entry = {
+                "round": r,
+                "stats": stats,
+                "train_rows": len(rows),
+                "verified_arm": summary(scores),
+                "vs_base": paired_bootstrap(base, scores, family),
+                "verified_train_metrics": ver_metrics,
+            }
+            # control: same base, same KL beta & exact same gradient steps (LL-3), rows not filtered by the oracle
             model.model = current.unload()
-            control = train_lora(model, unfiltered[: len(rows)], epochs=args.epochs, lr=args.lr, out=args.out / f"control_round{r}")
+            ctrl_budget = build_equal_control_budget(ver_metrics)
+            ctrl_metrics = {}
+            control = train_lora(
+                model,
+                unfiltered[: len(rows)],
+                epochs=args.epochs,
+                lr=args.lr,
+                rank=args.rank,
+                kl_beta=ctrl_budget["kl_beta"],
+                max_steps=ctrl_budget["max_steps"],
+                out=args.out / f"control_round{r}",
+                metrics_out=ctrl_metrics,
+            )
             model.model = control
             cscores = evaluate(model, evals, tools, args.eval_samples)
             entry["control_arm"] = summary(cscores)
             entry["vs_control"] = paired_bootstrap(cscores, scores, family)
+            entry["control_train_metrics"] = ctrl_metrics
             model.model = control.unload()
-            current = train_lora(model, rows, epochs=args.epochs, lr=args.lr, out=args.out / f"adapter_round{r}")
-            model.model = current  # next round samples from the verified adapter
+            # Reload saved verified adapter only if another round follows (no redundant re-training)
+            if r + 1 < args.rounds:
+                from peft import PeftModel
+
+                current = PeftModel.from_pretrained(model.model, str(adapter_dir))
+                current.eval()
+                model.model = current
+            else:
+                current = None
             entry.update(promotion_decision(entry["vs_base"], entry["vs_control"]))
             report["rounds"].append(entry)
             save()
