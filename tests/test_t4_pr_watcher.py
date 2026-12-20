@@ -75,4 +75,16 @@ def test_nothing_executes_when_not_admitted(tmp_path: Path, body: str, gpu, now:
     r = FakeRunner(body)
     ev = w.one_pass(_args(tmp_path, dry), runner=r, gpu=gpu, now=now)
     assert ev[0]["status"] == status
-    assert not any("t4-exec" in c or "comment" in c for c in r.calls)
+    assert not any("t4-exec" in c or "egm-verify" in c or "comment" in c for c in r.calls)
+
+
+def test_egm_quantum_w25_dispatches_egm_verify(tmp_path: Path) -> None:
+    egm_body = BODY.replace("goal_id: G5", "goal_id: G4").replace("t4_job: jepa_x", "t4_job: egm_quantum_w25")
+    r = FakeRunner(egm_body)
+    ev = w.one_pass(_args(tmp_path), runner=r, gpu=_free, now=NOON)
+    assert ev[0]["status"] == "ran" and ev[0]["job"] == "egm_quantum_w25" and ev[0]["commented"]
+    egm_cmds = [c for c in r.calls if "egm-verify" in c]
+    assert len(egm_cmds) == 1
+    assert "--prereg" in egm_cmds[0] and "prereg/QC-W25-CODE-AUDIT-COVERAGE95.json" in egm_cmds[0]
+    assert "xaviercallens/SocrateAI-Scientific-QuantumComputing" in w.REPOS
+

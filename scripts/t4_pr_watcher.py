@@ -28,8 +28,25 @@ from agora_control.loops.pr_swarm_loop import parse_pr_task_contract, plan_pr_di
 from agora_control.loops.t4_gpu_execution import GpuJobTarget, probe_t4_device
 
 LABEL = "agora:t4"
-JOBS = tuple(j for j in get_args(GpuJobTarget) if j != "all")
-REPOS = ("xaviercallens/AgoraSwarmHermes", "xaviercallens/HiveMind")
+EGM_JOBS: dict[str, tuple[str, ...]] = {
+    "egm_quantum_w25": (
+        "egm-verify",
+        "--target-repo",
+        "/mnt/disks/disk-socrateai-local-1/SocrateAI-Scientific-QuantumComputing",
+        "--producer-model",
+        "gemini-2.5-pro",
+        "--verifier-model",
+        "qwen2.5-coder:7b",
+        "--prereg",
+        "prereg/QC-W25-CODE-AUDIT-COVERAGE95.json",
+    ),
+}
+JOBS = tuple(j for j in get_args(GpuJobTarget) if j != "all") + tuple(EGM_JOBS)
+REPOS = (
+    "xaviercallens/AgoraSwarmHermes",
+    "xaviercallens/HiveMind",
+    "xaviercallens/SocrateAI-Scientific-QuantumComputing",
+)
 # UTC hours left free by the night queue (17:00-04:30) and the dream post-training crons (04:45-07:00)
 WINDOW_UTC = (7, 16)
 LEASE_SCRIPT = Path("/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py")
@@ -106,10 +123,17 @@ def one_pass(args: argparse.Namespace, *, runner: Callable = run, gpu: Callable 
             # recorded before the run: a crashing job is not retried until the PR gets a new commit
             state[key] = {"job": job, "started_utc": now.isoformat(timespec="seconds"), "status": "running"}
             state_file.write_text(json.dumps(state, indent=1))
-            res = runner([str(Path(sys.executable).parent / "agora-ctl"), "t4-exec", "--mode", "execute", "--job", job], timeout=args.timeout)
+            agora_ctl = str(Path(sys.executable).parent / "agora-ctl")
+            if job in EGM_JOBS:
+                cmd = [agora_ctl, *EGM_JOBS[job]]
+                label_cmd = f"egm-verify ({job})"
+            else:
+                cmd = [agora_ctl, "t4-exec", "--mode", "execute", "--job", job]
+                label_cmd = f"t4-exec --job {job}"
+            res = runner(cmd, timeout=args.timeout)
             state[key] |= {"status": "done", "exit_code": res.returncode}
             state_file.write_text(json.dumps(state, indent=1))
-            body = (f"T4 watcher: `t4-exec --job {job}` on the watcher's checkout (not this PR's head) exited **{res.returncode}** "
+            body = (f"T4 watcher: `{label_cmd}` on the watcher's checkout (not this PR's head) exited **{res.returncode}** "
                     f"(0 pass, 2 not_run).\n\n```json\n{res.stdout[-4000:]}\n```\n\nMerge stays with a human.")
             posted = runner(["gh", "pr", "comment", str(pr["number"]), "-R", repo, "--body", body])
             events.append(ev | {"status": "ran", "job": job, "exit_code": res.returncode, "commented": posted.returncode == 0})
