@@ -84,11 +84,22 @@ was already there. Either way, no PR is opened.
 ## Caps and git rules
 
 - At most **2 PRs per repository** and **10 per night**, shared by the three waves under
-  `flock` (`night_state.json`). At most 4 attempts per repository per night.
+  `flock` (`night_state.json`). At most 2 attempts per repository per wave (6 per night), and per-wave PR budgets of 4 / 3 / 3, so wave 1 cannot use up the night before the HiveMind wave 2 runs.
 - Branches are named `auto/ow-<YYYYMMDD>-<n>` and checked against a regex. The wrapper
   pushes with an explicit refspec, never with `--force`, and refuses if the remote branch
   already exists. It never pushes to `main` and never merges.
-- Commits are authored `ow-autonomy (<model>)` and carry no Claude trailer.
+- Commits are authored `ow-autonomy (<model>)` and carry no Claude trailer. Git hooks
+  are off for the commit and the push (`core.hooksPath=/dev/null`, `--no-verify`).
+- An `@` in model text gets a zero-width space after it in the PR title, PR body and
+  commit message, so `@pytest.fixture` notifies nobody.
+- `.cargo/` config is off limits, so the model cannot set `rustc-wrapper` or `linker`.
+  `cargo fetch` runs on the base-SHA tree only.
+
+**Known limitation.** Related Python tests run with `~/venv` (Python 3.10, scientific
+stack), not with each repository's own dependencies, and the sandbox has no network,
+so nothing can be installed. A test that needs a missing package fails on the base tree
+too. The receipt then shows `baseline_rc` != 0 and no PR is opened (fail closed). That is
+a limit of the environment, not of the model.
 - Each PR is a draft labelled `open-weight-autonomy`. Its body starts with "Authored
   autonomously by an open-weight model (<model>), not reviewed" and lists the model
   digest, the prompt SHA-256 and the check results.
@@ -98,12 +109,14 @@ was already there. Either way, no PR is opened.
 - Before each wave the job takes the shared lease
   `/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py` as holder `ow-autonomy`.
   It waits at most 30 minutes, then skips the wave.
-- If any Ollama model is already resident, the wave is skipped: it never evicts or
-  shares another job's model.
+- If an Ollama model is already resident, the wave waits up to 10 minutes for it to
+  expire, then skips. It never evicts or shares another job's model.
 - After loading the model, free VRAM must be at least 4,300 MiB. This is checked again
   before every attempt.
-- The model is unloaded with `keep_alive: 0` at the end of the wave. `ExecStopPost`
-  unloads it and releases the lease even if the wave was killed.
+- Requests use `keep_alive: 20m`. The model is unloaded with `keep_alive: 0` at the end
+  of the wave. If the unload fails, the wave keeps the lease, so `ExecStopPost` (which
+  acts only when the holder is `ow-autonomy`) unloads the model and then releases the
+  lease. `ExecStopPost` also runs when the wave is killed.
 - `~/ops/PAUSE` is checked by the launcher, at wave start and before every attempt.
 - Each wave stops at start + 75 minutes and never after 04:40 UTC. Dream post-training
   starts at 04:45.

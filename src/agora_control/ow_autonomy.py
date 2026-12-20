@@ -94,6 +94,8 @@ DEPENDENCY_PATTERNS = (
     re.compile(r"(^|/)lake-manifest\.json$"),
     re.compile(r"(^|/)\.gitmodules$"),
     re.compile(r"(^|/)\.gitattributes$"),
+    re.compile(r"(^|/)\.cargo/"),  # cargo config can set rustc-wrapper / linker
+    re.compile(r"(^|/)(\.npmrc|\.yarnrc[^/]*|pip\.conf|\.python-version)$"),
 )
 SECRET_PATH_PATTERNS = (
     re.compile(r"(^|/)\.env([.\w-]*)$"),
@@ -178,7 +180,7 @@ class LocalOllamaClient:
 
     def __init__(self, base_url: str, model: str, *, num_ctx: int = 12288,
                  request_log: Path | None = None, transport: Transport | None = None,
-                 keep_alive: str = "80m") -> None:
+                 keep_alive: str = "20m") -> None:
         self.base_url = assert_local_base_url(base_url)
         self.model = model
         self.num_ctx = num_ctx
@@ -512,6 +514,8 @@ class NightState:
                 state.setdefault("attempts", {})
                 state.setdefault("titles", {})
                 state.setdefault("next_index", 1)
+                state.setdefault("wave_attempts", {})
+                state.setdefault("wave_prs", {})
                 yield state
                 tmp = self.path.with_suffix(".tmp")
                 tmp.write_text(json.dumps(state, indent=1, sort_keys=True))
@@ -523,30 +527,42 @@ class NightState:
         with self.locked() as st:
             return json.loads(json.dumps(st))
 
-    def can_open_pr(self, repo: str) -> bool:
-        st = self.snapshot()
-        total = sum(st["prs"].values())
-        return total < self.max_total and st["prs"].get(repo, 0) < self.max_per_repo
+    def _blocked(self, st: dict[str, Any], repo: str, wave: int | None, wave_budget: int | None) -> bool:
+        if sum(st["prs"].values()) >= self.max_total or st["prs"].get(repo, 0) >= self.max_per_repo:
+            return True
+        return wave is not None and wave_budget is not None and \
+            st["wave_prs"].get(f"w{wave}", 0) >= wave_budget
 
-    def reserve_pr(self, repo: str) -> int | None:
-        """Atomically reserve a PR slot; returns the branch index or None at cap."""
+    def can_open_pr(self, repo: str, wave: int | None = None, wave_budget: int | None = None) -> bool:
+        return not self._blocked(self.snapshot(), repo, wave, wave_budget)
+
+    def reserve_pr(self, repo: str, wave: int | None = None, wave_budget: int | None = None) -> int | None:
+        """Atomically reserve a PR slot; returns the branch index or None at a cap."""
         with self.locked() as st:
-            if sum(st["prs"].values()) >= self.max_total or st["prs"].get(repo, 0) >= self.max_per_repo:
+            if self._blocked(st, repo, wave, wave_budget):
                 return None
             st["prs"][repo] = st["prs"].get(repo, 0) + 1
+            if wave is not None:
+                st["wave_prs"][f"w{wave}"] = st["wave_prs"].get(f"w{wave}", 0) + 1
             idx = int(st["next_index"])
             st["next_index"] = idx + 1
             return idx
 
-    def release_pr(self, repo: str) -> None:
+    def release_pr(self, repo: str, wave: int | None = None) -> None:
         """Give back a reserved slot when push/PR creation failed (index is not reused)."""
         with self.locked() as st:
             if st["prs"].get(repo, 0) > 0:
                 st["prs"][repo] -= 1
+            key = f"w{wave}"
+            if wave is not None and st["wave_prs"].get(key, 0) > 0:
+                st["wave_prs"][key] -= 1
 
-    def record_attempt(self, repo: str, title: str | None) -> int:
+    def record_attempt(self, repo: str, title: str | None, wave: int | None = None) -> int:
         with self.locked() as st:
             st["attempts"][repo] = st["attempts"].get(repo, 0) + 1
+            if wave is not None:
+                key = f"w{wave}:{repo}"
+                st["wave_attempts"][key] = st["wave_attempts"].get(key, 0) + 1
             if title:
                 st["titles"].setdefault(repo, []).append(title)
             return int(st["attempts"][repo])
@@ -561,8 +577,17 @@ def select_recent_repos(repos: list[dict[str, Any]], n: int = 5) -> list[dict[st
     return keep[:n]
 
 
+_MENTION_RE = re.compile(r"@(?=[A-Za-z0-9_-])")
+
+
+def neutralize_mentions(text: str) -> str:
+    """Insert a zero-width space after ``@`` so model text (``@pytest.fixture``) pings nobody."""
+    return _MENTION_RE.sub("@\u200b", text)
+
+
 def pr_body(*, model: str, model_digest: str, prompt_sha: str, title: str, rationale: str,
             stats: DiffStats, checks: list[dict[str, Any]], attempt_id: str, night: str) -> str:
+    title, rationale = neutralize_mentions(title), neutralize_mentions(rationale)
     rows = "\n".join(f"| `{c['name']}` | {c['status']} | {c.get('detail', '')[:120]} |"
                      for c in checks) or "| (none) | not_run | no applicable checks |"
     return (
@@ -578,5 +603,5 @@ def pr_body(*, model: str, model_digest: str, prompt_sha: str, title: str, ratio
         "(the model wrote SEARCH/REPLACE blocks; the diff was computed and policy-checked by a "
         "deterministic wrapper)\n\n"
         "## Checks run by the wrapper (network-less sandbox)\n"
-        "| check | status | detail |\n|---|---|---|\n" + rows + "\n"
+        "| check | status | detail |\n|---|---|---|\n" + neutralize_mentions(rows) + "\n"
     )

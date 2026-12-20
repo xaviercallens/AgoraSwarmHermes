@@ -283,6 +283,34 @@ def test_night_state_caps(tmp_path):
     assert snap["titles"] == {"a": ["t1"]} and snap["prs"] == {"a": 2, "b": 0, "c": 1}
 
 
+def test_night_state_per_wave_budget(tmp_path):
+    st = ow.NightState(tmp_path / "s.json")
+    assert st.reserve_pr("a", wave=1, wave_budget=1) == 1
+    assert st.reserve_pr("b", wave=1, wave_budget=1) is None  # wave 1 budget spent
+    assert not st.can_open_pr("b", wave=1, wave_budget=1) and st.can_open_pr("b", wave=2, wave_budget=1)
+    assert st.reserve_pr("b", wave=2, wave_budget=1) == 2
+    st.release_pr("b", wave=2)
+    st.record_attempt("a", "t", wave=3)
+    snap = st.snapshot()
+    assert snap["wave_prs"] == {"w1": 1, "w2": 0} and snap["wave_attempts"] == {"w3:a": 1}
+
+
+def test_mentions_are_neutralized():
+    assert ow.neutralize_mentions("use @pytest.fixture and @dataclass, mail a@b") == \
+        "use @\u200bpytest.fixture and @\u200bdataclass, mail a@\u200bb"
+    body = ow.pr_body(model="m", model_digest="d", prompt_sha="s", title="Add @octocat test",
+                      rationale="see @someone", stats=ow.DiffStats(["a.md"], 1, 0),
+                      checks=[{"name": "x", "status": "failed", "detail": "@bot"}], attempt_id="a", night="n")
+    import re as _re
+    assert not _re.search(r"@[A-Za-z0-9_-]", body)
+
+
+def test_cargo_config_and_toolchain_pins_refused():
+    for path in (".cargo/config.toml", "sub/.cargo/config", ".python-version", ".npmrc"):
+        with pytest.raises(ow.PolicyViolation):
+            ow.validate_diff(_diff(path, "-a\n+b\n"))
+
+
 def test_select_recent_repos():
     repos = [{"name": "old", "pushedAt": "2026-01-01T00:00:00Z"},
              {"name": "arch", "pushedAt": "2026-12-20T00:00:00Z", "isArchived": True},
@@ -547,3 +575,156 @@ def test_collector_builds_scoreboard_and_baseline_tasks(tmp_path):
     assert col.ci_state([{"status": "IN_PROGRESS"}]) == "pending"
     err = col.collect(run_dir, query=lambda a: {"error": "x"} if a[1] == "view" else {"error": "y"})
     assert err["rows"][0]["ci"] == "unknown" and err["labelled_prs_without_receipt"] == []
+
+
+# ------------------------------------------------------------------ multi-wave budget
+
+def test_three_waves_share_the_night_without_wave1_eating_it(tmp_path, fake_remote, wave_mod):
+    base, bare, run_dir = fake_remote
+    answer = ("TITLE: t\nRATIONALE: r\nFILE: docs/n{}.md\n<<<<<<< SEARCH\n=======\nnote\n>>>>>>> REPLACE\n")
+    rf = tmp_path / "r.json"
+    for wave in (1, 2, 3):
+        rf.write_text(json.dumps(["FILE: README.md", answer.format(wave)]))
+        rc = wave_mod.main(["wave", "--wave", str(wave), "--night", "20261221", "--run-dir", str(run_dir),
+                            "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--no-gpu",
+                            "--fake-responses", str(rf), "--hard-stop-utc", "23:59",
+                            "--min-attempt-minutes", "0.1", "--ignore-pause-for-tests", "--dry-run"])
+        assert rc == 0
+    st = json.loads((run_dir / "night_state.json").read_text())
+    # 2 attempts per repo per wave, 6 per night: every wave gets its share
+    assert st["wave_attempts"] == {"w1:own/proj": 2, "w2:own/proj": 2, "w3:own/proj": 2}
+    assert st["attempts"] == {"own/proj": 6}
+    s3 = json.loads((run_dir / "wave3_summary.json").read_text())
+    assert len(s3["attempts"]) == 2
+
+
+def test_wave_pr_budget_stops_the_wave(tmp_path, fake_remote, wave_mod):
+    base, bare, run_dir = fake_remote
+    ow.NightState(run_dir / "night_state.json").reserve_pr("other/x", wave=1, wave_budget=1)
+    rf = tmp_path / "r.json"
+    rf.write_text(json.dumps(["x"]))
+    wave_mod.main(["wave", "--wave", "1", "--night", "20261221", "--run-dir", str(run_dir), "--cache",
+                   str(tmp_path / "cache"), "--remote-base", str(base), "--no-gpu", "--fake-responses", str(rf),
+                   "--hard-stop-utc", "23:59", "--ignore-pause-for-tests", "--dry-run", "--wave-pr-budget", "1"])
+    s = json.loads((run_dir / "wave1_summary.json").read_text())
+    assert s["stopped"] == "wave PR budget 1 reached" and s["attempts"] == []
+
+
+# ------------------------------------------------------------------ GPU path against a fake loopback Ollama
+
+class _FakeLeaseMod:
+    def __init__(self, ok=True):
+        self.ok, self.renewals = ok, 0
+
+    def try_acquire(self, holder, purpose, ttl, pid=None):
+        self.renewals += 1
+        return self.ok
+
+    def status(self):
+        return {"free": self.ok}
+
+
+@pytest.fixture()
+def fake_ollama():
+    import http.server
+    import threading
+
+    state = {"ps": [], "chats": 0, "unloads": 0, "unload_status": 200, "answers": []}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def _send(self, obj, code=200):
+            out = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/api/tags":
+                self._send({"models": [{"name": "qwen2.5-coder:7b-instruct", "digest": "dae161e27b0e" + "0" * 52}]})
+            else:
+                self._send({"models": [{"name": n} for n in state["ps"]]})
+
+        def do_POST(self):  # noqa: N802
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/api/generate":
+                state["unloads"] += 1
+                return self._send({"done": True}, state["unload_status"])
+            state["chats"] += 1
+            text = state["answers"].pop(0) if state["answers"] else "OK"
+            self._send({"model": body["model"], "message": {"content": text},
+                        "prompt_eval_count": 10, "eval_count": 5})
+
+        def log_message(self, *a):
+            return None  # quiet
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    state["url"] = f"http://127.0.0.1:{srv.server_address[1]}"
+    yield state
+    srv.shutdown()
+
+
+def _gpu_wave(wave_mod, monkeypatch, tmp_path, base, run_dir, ollama, free_seq, lease_ok=True):
+    frees = list(free_seq)
+    monkeypatch.setattr(wave_mod, "nvidia_free_mib", lambda: frees.pop(0) if len(frees) > 1 else frees[0])
+    lease_mod = _FakeLeaseMod(lease_ok)
+    released = []
+
+    class FakeLease:
+        def __init__(self, holder):
+            self.mod, self.holder, self.held = lease_mod, holder, False
+
+        def acquire(self, ttl_s, wait_s, purpose):
+            self.held = lease_mod.ok
+            return lease_mod.ok
+
+        def release(self):
+            released.append(self.holder)
+
+    monkeypatch.setattr(wave_mod, "Lease", FakeLease)
+    rc = wave_mod.main(["wave", "--wave", "1", "--night", "20261221", "--run-dir", str(run_dir), "--cache",
+                        str(tmp_path / "cache"), "--remote-base", str(base), "--ollama-url", ollama["url"],
+                        "--hard-stop-utc", "23:59", "--min-attempt-minutes", "0.1", "--max-attempts-per-repo", "1",
+                        "--resident-wait-minutes", "0", "--lease-wait-minutes", "0", "--ignore-pause-for-tests",
+                        "--dry-run"])
+    return rc, json.loads((run_dir / "wave1_summary.json").read_text()), released
+
+
+def test_gpu_path_happy(tmp_path, fake_remote, wave_mod, monkeypatch, fake_ollama):
+    base, bare, run_dir = fake_remote
+    fake_ollama["answers"] = ["OK", "FILE: README.md", GOOD]
+    rc, s, released = _gpu_wave(wave_mod, monkeypatch, tmp_path, base, run_dir, fake_ollama, [12000, 9000])
+    assert rc == 0 and s["model_digest"] == "dae161e27b0e" and s["vram_free_after_load_mib"] == 9000
+    assert s["attempts"][0]["outcome"] == "dry_run_committed" and s["unloaded"] is True
+    assert fake_ollama["unloads"] == 1 and released == ["ow-autonomy"]
+
+
+def test_gpu_path_low_headroom_unloads_and_releases(tmp_path, fake_remote, wave_mod, monkeypatch, fake_ollama):
+    base, bare, run_dir = fake_remote
+    rc, s, released = _gpu_wave(wave_mod, monkeypatch, tmp_path, base, run_dir, fake_ollama, [6000, 4000])
+    assert "headroom 4000" in s["skipped"] and s["attempts"] == []
+    assert fake_ollama["unloads"] == 1 and released == ["ow-autonomy"]
+
+
+def test_gpu_path_resident_model_never_evicted(tmp_path, fake_remote, wave_mod, monkeypatch, fake_ollama):
+    base, bare, run_dir = fake_remote
+    fake_ollama["ps"] = ["callensxavier/jepa-leanlm:v3"]
+    rc, s, released = _gpu_wave(wave_mod, monkeypatch, tmp_path, base, run_dir, fake_ollama, [12000])
+    assert "already resident" in s["skipped"]
+    assert fake_ollama["chats"] == 0 and fake_ollama["unloads"] == 0 and released == ["ow-autonomy"]
+
+
+def test_gpu_path_lease_busy_skips(tmp_path, fake_remote, wave_mod, monkeypatch, fake_ollama):
+    base, bare, run_dir = fake_remote
+    rc, s, released = _gpu_wave(wave_mod, monkeypatch, tmp_path, base, run_dir, fake_ollama, [12000],
+                                lease_ok=False)
+    assert s["skipped"].startswith("GPU lease busy") and fake_ollama["chats"] == 0
+
+
+def test_gpu_path_unload_failure_keeps_lease_for_stop_post(tmp_path, fake_remote, wave_mod, monkeypatch,
+                                                           fake_ollama):
+    base, bare, run_dir = fake_remote
+    fake_ollama["unload_status"] = 500
+    rc, s, released = _gpu_wave(wave_mod, monkeypatch, tmp_path, base, run_dir, fake_ollama, [6000, 4000])
+    assert s.get("lease_kept_for_stop_post") is True and released == [] and "unload_error" in s

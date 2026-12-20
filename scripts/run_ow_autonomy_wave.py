@@ -50,7 +50,9 @@ DEFAULT_MODELS = {1: "qwen2.5-coder:7b-instruct", 2: "callensxavier/jepa-x-swarm
                   3: "qwen2.5-coder:7b-instruct"}
 TEST_PYTHON = Path.home() / "venv" / "bin" / "python"
 PARSE_PYTHON = DISK2 / "agora_control" / "repo" / ".venv" / "bin" / "python"
-MAX_ATTEMPTS_PER_REPO_PER_NIGHT = 4
+MAX_ATTEMPTS_PER_REPO_PER_NIGHT = 6  # 2 per repo per wave x 3 waves
+MAX_ATTEMPTS_PER_REPO_PER_WAVE = 2
+WAVE_PR_BUDGET = {1: 4, 2: 3, 3: 3}  # sums to the 10-per-night cap; keeps waves 2-3 alive
 README_CHARS = 4000
 FILE_CHARS = 9000
 TOTAL_FILE_CHARS = 16000  # keeps the proposal prompt near 8k tokens (num_ctx 12288)
@@ -412,6 +414,8 @@ class Wave:
         self.deadline = min(self.started + args.max_minutes * 60, stop_at)
         self.client: Any = None
         self.loaded = False
+        self.wave_budget = args.wave_pr_budget if args.wave_pr_budget is not None \
+            else WAVE_PR_BUDGET.get(args.wave, 3)
         self.digest = "fake"
         self.summary: dict[str, Any] = {"wave": args.wave, "night": self.night, "model": self.model,
                                         "started": iso(), "deadline": iso(dt.datetime.fromtimestamp(
@@ -483,7 +487,7 @@ class Wave:
             if proposal:
                 rec["title"] = proposal.title
                 rec["rationale"] = proposal.rationale
-            self.state.record_attempt(nwo, proposal.title if proposal else None)
+            self.state.record_attempt(nwo, proposal.title if proposal else None, wave=self.args.wave)
             if err:
                 rec.update(outcome="refused_or_unapplicable", reason=err)
                 return rec
@@ -499,8 +503,8 @@ class Wave:
             run(["bash", "-c", f"git -C '{wt}' archive {sha} | tar -x -C '{pristine}'"], check=True,
                 timeout=900)
             cargo_target = Path(self.args.cache) / "cargo_target" / nwo.replace("/", "__")
-            if any(p.endswith(".rs") for p in stats.files) and (wt / "Cargo.toml").exists():
-                f = run(["cargo", "fetch"], cwd=wt,  # network, trusted (unchanged) Cargo.lock
+            if any(p.endswith(".rs") for p in stats.files) and (pristine / "Cargo.toml").exists():
+                f = run(["cargo", "fetch"], cwd=pristine,  # network, base-SHA tree only (trusted)
                         timeout=max(30, min(900, self.remaining() - 300)))
                 rec["cargo_fetch_rc"] = f.returncode
             checks = run_checks(pristine, patched, stats.files, cargo_target=cargo_target,
@@ -551,34 +555,37 @@ class Wave:
             return None, None, proposal, str(exc)
 
     def _open_pr(self, rec, wt, nwo, base, proposal, stats, checks) -> None:
-        idx = self.state.reserve_pr(nwo)
+        wv = self.args.wave
+        idx = self.state.reserve_pr(nwo, wave=wv, wave_budget=self.wave_budget)
         if idx is None:
-            rec.update(outcome="cap_reached_no_pr", reason="2-per-repo or 10-per-night PR cap")
+            rec.update(outcome="cap_reached_no_pr",
+                       reason="2-per-repo, 10-per-night or per-wave PR budget reached")
             return
         branch = ow.check_branch_name(f"auto/ow-{self.night}-{idx}")
         rec["branch"] = branch
         name = f"ow-autonomy ({self.model})"
-        msg = (f"{proposal.title}\n\nAuthored autonomously by an open-weight model ({self.model}, "
+        msg = (f"{ow.neutralize_mentions(proposal.title)}\n\nAuthored autonomously by an open-weight model ({self.model}, "
                f"digest {self.digest}), not reviewed.\nOpen-weight autonomy experiment {self.night}, "
                f"attempt {rec['attempt_id']}; prompt sha256 {rec['prompt_sha256']}.\n")
         email = run(["git", "config", "--global", "user.email"]).stdout.strip() or "ow-autonomy@localhost"
-        run(["git", "-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "-q",
+        run(["git", "-c", "core.hooksPath=/dev/null", "-c", f"user.name={name}", "-c",
+             f"user.email={email}", "commit", "-q",
              "--no-verify", "-m", msg], cwd=wt, check=True)
         rec["commit"] = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
         if self.args.dry_run:
             rec.update(outcome="dry_run_committed", reason="--dry-run: no push, no PR")
-            self.state.release_pr(nwo)
+            self.state.release_pr(nwo, wave=wv)
             return
         remote = self.cache.remote_url(nwo)
         exists = run(["git", "ls-remote", "--heads", remote, branch], cwd=wt, timeout=120)
         if exists.returncode != 0 or exists.stdout.strip():
-            self.state.release_pr(nwo)
+            self.state.release_pr(nwo, wave=wv)
             rec.update(outcome="push_refused", reason=f"remote branch exists or ls-remote failed: {exists.stderr[-300:]}")
             return
-        push = run(["git", "push", "--no-verify", remote, f"HEAD:refs/heads/{branch}"], cwd=wt, timeout=300)
+        push = run(["git", "-c", "core.hooksPath=/dev/null", "push", "--no-verify", remote, f"HEAD:refs/heads/{branch}"], cwd=wt, timeout=300)
         rec["push_rc"] = push.returncode
         if push.returncode != 0:
-            self.state.release_pr(nwo)
+            self.state.release_pr(nwo, wave=wv)
             rec.update(outcome="push_failed", reason=push.stderr[-500:])
             return
         run(["gh", "label", "create", ow.PR_LABEL, "-R", nwo, "--color", "5319e7", "--description",
@@ -590,7 +597,7 @@ class Wave:
         bf = self.attempt_dir / rec["attempt_id"] / "pr_body.md"
         bf.write_text(body)
         pr = run(["gh", "pr", "create", "-R", nwo, "--draft", "--base", base, "--head", branch,
-                  "--title", f"[open-weight] {proposal.title}"[:200], "--body-file", str(bf),
+                  "--title", f"[open-weight] {ow.neutralize_mentions(proposal.title)}"[:200], "--body-file", str(bf),
                   "--label", ow.PR_LABEL], timeout=120)
         if pr.returncode != 0:
             rec.update(outcome="pr_create_failed", reason=pr.stderr[-500:])
@@ -636,6 +643,11 @@ def cmd_wave(args: argparse.Namespace) -> int:
                 w.summary["skipped"] = f"GPU lease busy for {wait_s}s: {lease.mod.status()}"
                 return 0
             resident = loaded_models(args.ollama_url)
+            t_res = time.time()
+            res_wait = max(0.0, min(args.resident_wait_minutes * 60, w.remaining() - 15 * 60))
+            while resident and time.time() - t_res < res_wait:
+                time.sleep(min(30.0, res_wait))  # an idle model from the last job expires on its own
+                resident = loaded_models(args.ollama_url)
             if resident:
                 w.summary["skipped"] = f"Ollama models already resident (never evict/share): {resident}"
                 return 0
@@ -658,8 +670,13 @@ def cmd_wave(args: argparse.Namespace) -> int:
                     break
                 nwo = repo["name_with_owner"]
                 st = w.state.snapshot()
+                if st["wave_prs"].get(f"w{args.wave}", 0) >= w.wave_budget:
+                    w.summary["stopped"] = f"wave PR budget {w.wave_budget} reached"
+                    active = []
+                    break
                 if (not w.state.can_open_pr(nwo)
                         or st["attempts"].get(nwo, 0) >= args.max_attempts_per_repo
+                        or st["wave_attempts"].get(f"w{args.wave}:{nwo}", 0) >= args.max_attempts_per_repo_per_wave
                         or nwo in w.summary.get("fetch_errors", {})):
                     active.remove(repo)
                     continue
@@ -669,8 +686,11 @@ def cmd_wave(args: argparse.Namespace) -> int:
                         w.summary["stopped"] = f"VRAM headroom {free} MiB < {VRAM_HEADROOM_MIB}"
                         active = []
                         break
-                    lease.mod.try_acquire(HOLDER, f"open-weight autonomy wave {args.wave}",
-                                          int(w.remaining() + 600), pid=os.getpid())  # renew
+                    if not lease.mod.try_acquire(HOLDER, f"open-weight autonomy wave {args.wave}",
+                                                 int(w.remaining() + 600), pid=os.getpid()):  # renew
+                        w.summary["stopped"] = "lost the GPU lease"
+                        active = []
+                        break
                 log(f"attempt {seq} on {nwo}")
                 rec = w.attempt(repo, seq)
                 log(f"  -> {rec.get('outcome')} {rec.get('pr_url') or rec.get('reason', '')[:200]}")
@@ -679,14 +699,19 @@ def cmd_wave(args: argparse.Namespace) -> int:
                 seq += 1
         return 0
     finally:
+        unload_ok = True
         if w.loaded and not args.fake_responses:
             try:
                 w.client.unload()
                 w.summary["unloaded"] = True
             except Exception as exc:  # noqa: BLE001
+                unload_ok = False
                 w.summary["unload_error"] = str(exc)
         if lease is not None:
-            lease.release()
+            if unload_ok:
+                lease.release()
+            else:  # keep the lease so ExecStopPost (holder == ow-autonomy) unloads, then releases
+                w.summary["lease_kept_for_stop_post"] = True
         w.summary["finished"] = iso()
         w.summary["night_state"] = w.state.snapshot()
         summary_path.write_text(json.dumps(w.summary, indent=1, default=str))
@@ -715,6 +740,9 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--lease-wait-minutes", type=float, default=30)
     w.add_argument("--min-attempt-minutes", type=float, default=8)
     w.add_argument("--max-attempts-per-repo", type=int, default=MAX_ATTEMPTS_PER_REPO_PER_NIGHT)
+    w.add_argument("--max-attempts-per-repo-per-wave", type=int, default=MAX_ATTEMPTS_PER_REPO_PER_WAVE)
+    w.add_argument("--wave-pr-budget", type=int, default=None, help="default: 4 / 3 / 3 for waves 1 / 2 / 3")
+    w.add_argument("--resident-wait-minutes", type=float, default=10)
     w.add_argument("--remote-base", default="https://github.com")
     w.add_argument("--dry-run", action="store_true", help="commit locally, never push or open a PR")
     w.add_argument("--no-gpu", action="store_true", help="tests: skip lease/VRAM guards")
