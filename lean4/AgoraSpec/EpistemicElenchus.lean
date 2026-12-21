@@ -42,6 +42,7 @@ inductive EvidenceKind where
   | conjecture
   | citation
   | exactArithmetic
+  | ballArithmetic
   | lean4Kernel
   deriving Repr, DecidableEq
 
@@ -67,6 +68,7 @@ def qualifyTier (kind : EvidenceKind) (r : ProofGateReport) (constructiveOnly : 
   | .conjecture => if r.stubPenalty == 0 then .C else .X
   | .citation => if r.stubPenalty == 0 then .L else .X
   | .exactArithmetic => if (r.stubPenalty == 0) && r.negativeControlFailed then .B else .X
+  | .ballArithmetic => if (r.stubPenalty == 0) && r.negativeControlFailed then .B else .X
   | .lean4Kernel => if qualifiesTierA r constructiveOnly then .A else .X
 
 /-- Theorem 1.1: Any LLM output (local or frontier) is unconditionally capped at Tier X. -/
@@ -102,6 +104,21 @@ theorem tierB_requires_negative_control_failure (r : ProofGateReport) (c : Bool)
   unfold qualifyTier at h
   cases hs : (r.stubPenalty == 0) <;> cases hn : r.negativeControlFailed <;> simp [hs, hn] at h
   exact ⟨rfl, beq_iff_eq.mp hs⟩
+
+/-- Theorem 1.4b: validated ball arithmetic (Arb) reaches Tier B on exactly the terms of exact
+arithmetic, and on no weaker ones: the negative control must still be demonstrated to fail. -/
+theorem tierB_ball_requires_negative_control_failure (r : ProofGateReport) (c : Bool)
+    (h : qualifyTier .ballArithmetic r c = .B) :
+    r.negativeControlFailed = true ∧ r.stubPenalty = 0 := by
+  unfold qualifyTier at h
+  cases hs : (r.stubPenalty == 0) <;> cases hn : r.negativeControlFailed <;> simp [hs, hn] at h
+  exact ⟨rfl, beq_iff_eq.mp hs⟩
+
+/-- Theorem 1.4c: the two computational instruments are interchangeable for tier purposes, so no
+claim can be promoted by relabelling an exact computation as a ball computation or the reverse. -/
+theorem ball_and_exact_arithmetic_qualify_alike (r : ProofGateReport) (c : Bool) :
+    qualifyTier .ballArithmetic r c = qualifyTier .exactArithmetic r c := by
+  rfl
 
 /-- Gate status & Elenchus Absence-Check Rule E5 (never report clean when 0 subjects scanned or tool missing). -/
 inductive GateStatus where
