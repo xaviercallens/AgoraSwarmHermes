@@ -1,0 +1,16 @@
+{
+  "schema": "agora.openweight_pack_manifest/1",
+  "name": "hermes-openweight",
+  "registry": "/mnt/disks/disk-socrateai-local-1/hivemind_lean4_jepa/jepa_x2_adapter_registry.json",
+  "hivemind_root": "~/HiveMind",
+  "adapter": {
+    "select": "none",
+    "acknowledge_unreplicated": false,
+    "base_model_path": "",
+    "llama_cpp": "~/gwaya-lite/llama.cpp",
+    "quant": "Q4_K_M"
+  },
+  "gateway": {"host": "127.0.0.1", "port": 8099, "ladder": "1.5b,3b,7b", "ctx": 4096, "max_rounds": 3, "max_resident_mib": 7500, "ollama_url": "http://127.0.0.1:11434"},
+  "ollama_parameters": {"temperature": 0.2, "top_p": 0.95, "num_ctx": 4096, "seed": 20261221, "repeat_penalty": 1.05, "num_predict": 512},
+  "hermes": {"home": "/mnt/disks/disk-socrateai-local-1/agora_control/hermes_home_openweight", "tools": "off"}
+}
