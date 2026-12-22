@@ -114,6 +114,19 @@ theorem tierB_ball_requires_negative_control_failure (r : ProofGateReport) (c : 
   cases hs : (r.stubPenalty == 0) <;> cases hn : r.negativeControlFailed <;> simp [hs, hn] at h
   exact ⟨rfl, beq_iff_eq.mp hs⟩
 
+/-- Non-vacuity witness for 1.4b: Tier B by ball arithmetic is actually reachable, so the theorem
+above constrains a non-empty set of reports rather than holding vacuously. -/
+example : qualifyTier .ballArithmetic
+    { sorryCount := 0, customAxiomCount := 0, vacuityAuditPassed := true, stubPenalty := 0,
+      usesClassicalChoice := false, negativeControlFailed := true } false = .B := by
+  rfl
+
+/-- ... and it is not reachable without the negative control, so the hypothesis does real work. -/
+example : qualifyTier .ballArithmetic
+    { sorryCount := 0, customAxiomCount := 0, vacuityAuditPassed := true, stubPenalty := 0,
+      usesClassicalChoice := false, negativeControlFailed := false } false = .X := by
+  rfl
+
 /-- Theorem 1.4c: the two computational instruments are interchangeable for tier purposes, so no
 claim can be promoted by relabelling an exact computation as a ball computation or the reverse. -/
 theorem ball_and_exact_arithmetic_qualify_alike (r : ProofGateReport) (c : Bool) :

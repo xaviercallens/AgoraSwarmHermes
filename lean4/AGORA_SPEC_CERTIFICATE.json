@@ -1,6 +1,6 @@
 {
   "schema": "agora.lean4.certificate/1.0",
-  "generated_utc": "2026-12-21T23:10:12+00:00",
+  "generated_utc": "2026-12-22T06:45:39+00:00",
   "lean_version": "Lean (version 4.34.0-rc2, x86_64-unknown-linux-gnu, commit 6a10ac8c22beadecabdbb0919c2b50214762f91d, Release)",
   "root_module": "AgoraSpec.lean",
   "epistemic_tier": "A",
@@ -185,7 +185,7 @@
   "source_sha256": {
     "AgoraControlSpec.lean": "a3a03331fed31fa85174d7fd52addc1ef1dd4f9ebda3c9755dd91ab48898f5a9",
     "AgoraSpec.lean": "c0bed9c9c57a643c737d2cc0748843e90dd466e0debc49e6e964946ed6670975",
-    "AgoraSpec/EpistemicElenchus.lean": "828a4878959218d972694c8bc399332a8b364db54e945b4c6b69bd69d3772468",
+    "AgoraSpec/EpistemicElenchus.lean": "e4273682b76aca71c013dad20533f1de626a507c5eda85f8f2d9a138167015f7",
     "AgoraSpec/GovernanceAmcp.lean": "af3daa9c18a73b450b5304d2bf406c3d4f6afca1b03104a2c360647318249d28",
     "AgoraSpec/HardwareFinOpsNightly.lean": "29dd45597e87836f0d2c85d588450e8a25fd724fe901023a38d8dd970e1ef4f7",
     "AgoraSpec/QuantumVerificationGate.lean": "2fad17a1e9dce38aa47a3226a01f2018aa30cdcc07c2dcd573f54e3b12124de5",
@@ -196,12 +196,12 @@
   },
   "olean_sha256": {
     ".lake/build/lib/lean/AgoraSpec.olean": "7e1faa3f910ee42526be3eb996a29949cbb5ba27a298ea3be8793c475ddca253",
-    ".lake/build/lib/lean/AgoraSpec/EpistemicElenchus.olean": "7b5ba47c9ff034d6c21f5a8d1b91f5e6d27d26800eac8ab1a53c97c6c1bc513f",
+    ".lake/build/lib/lean/AgoraSpec/EpistemicElenchus.olean": "4063ac4d2d3fccc1e2022760da13d03a472a1472a2a66eeab216c24640a753ea",
     ".lake/build/lib/lean/AgoraSpec/GovernanceAmcp.olean": "24c727b604d72e63dbf825880fec0e75ed983434e2b5ea9b9a0fe6dcfc6006a3",
     ".lake/build/lib/lean/AgoraSpec/HardwareFinOpsNightly.olean": "f0665bc5d76f7dcc73656aaabe45d41150f8f5984d1b7504a90aa2bd2ffcd735",
     ".lake/build/lib/lean/AgoraSpec/QuantumVerificationGate.olean": "d35f0ab439b1ffb023dff20aa1aba54c5146371868e203164164c5229d8b9e2a",
     ".lake/build/lib/lean/AgoraSpec/Routing4060.olean": "54d75ebbaed4e982f25bb296b000d13a7b117e5de4e8cf6b8be15be934c47d5f",
     ".lake/build/lib/lean/AgoraSpec/SecondBrainWiki.olean": "2776e79f5472bf741c3f7385a15787c5b3ee608088e3782181cb026a24709091"
   },
-  "certificate_sha256": "c7d6518c25b98051f19957d25353c4beef3afd375050c48ebfb4e4ad5ebd302b"
+  "certificate_sha256": "69a7d3392fd439b55b3142b15e24f66cc22fb92c0d523c567899dbac2c77c605"
 }
