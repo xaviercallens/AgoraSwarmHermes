@@ -8,6 +8,7 @@ local remote only.
 from __future__ import annotations
 
 import importlib.util
+import datetime as dt
 import json
 import subprocess
 import sys
@@ -188,7 +189,7 @@ def test_bad_relative_paths(path):
 
 
 def test_branch_names():
-    assert ow.check_branch_name("auto/ow-20261221-3")
+    assert ow.check_branch_name(f"auto/ow-{_NIGHT}-3")
     for bad in ("main", "master", "auto/ow-x", "feature/x", "auto/ow-20261221-3;rm"):
         with pytest.raises(ow.PolicyViolation):
             ow.check_branch_name(bad)
@@ -365,10 +366,18 @@ def fake_remote(tmp_path):
     return base, bare, run_dir
 
 
+# The wave deadline is min(start + --max-minutes, "<night> <hard-stop-utc>" as a wall clock). A night
+# fixed in the past puts that stop behind us, every wave then aborts with stop_reason "deadline", and
+# the twelve tests below fail for good. Pinning "20261221 23:59" did exactly that at 23:59 UTC on
+# 21 December 2026. Taking tomorrow keeps the stop out of reach, so --max-minutes alone sets the
+# deadline, which is what these tests are about.
+_NIGHT = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)).strftime("%Y%m%d")
+
+
 def _wave(mod, tmp_path, base, run_dir, responses, *extra):
     rf = tmp_path / "responses.json"
     rf.write_text(json.dumps(responses))
-    return mod.main(["wave", "--wave", "1", "--night", "20261221", "--run-dir", str(run_dir),
+    return mod.main(["wave", "--wave", "1", "--night", _NIGHT, "--run-dir", str(run_dir),
                      "--cache", str(tmp_path / "cache"), "--remote-base", str(base),
                      "--no-gpu", "--fake-responses", str(rf), "--hard-stop-utc", "23:59",
                      "--max-minutes", "30", "--min-attempt-minutes", "0.1",
@@ -436,11 +445,11 @@ def test_wave_python_fix_with_passing_test_pushes_branch(tmp_path, fake_remote, 
     assert rc == 0
     rec = _receipt(run_dir)
     assert rec["outcome"] == "draft_pr_opened", rec
-    assert rec["branch"] == "auto/ow-20261221-1" and rec["pr_url"] == "https://example.invalid/pr/1"
+    assert rec["branch"] == f"auto/ow-{_NIGHT}-1" and rec["pr_url"] == "https://example.invalid/pr/1"
     names = {c["name"]: c["status"] for c in rec["checks"]}
     assert names == {"py_compile": "passed", "pytest(related)": "passed"}
-    assert "auto/ow-20261221-1" in _git(bare, "branch", "--list", "auto/*")
-    assert _git(bare, "log", "-1", "--format=%an", "auto/ow-20261221-1").strip() == \
+    assert f"auto/ow-{_NIGHT}-1" in _git(bare, "branch", "--list", "auto/*")
+    assert _git(bare, "log", "-1", "--format=%an", f"auto/ow-{_NIGHT}-1").strip() == \
         "ow-autonomy (qwen2.5-coder:7b-instruct)"
     pr_cmd = [c for c in calls if c[1:3] == ["pr", "create"]][0]
     assert "--draft" in pr_cmd and "open-weight-autonomy" in pr_cmd and "main" in pr_cmd
@@ -496,7 +505,7 @@ def test_wave_respects_pause_and_caps(tmp_path, fake_remote, wave_mod, monkeypat
     monkeypatch.setattr(wave_mod, "PAUSE_FILE", pause)
     rf = tmp_path / "r.json"
     rf.write_text(json.dumps(["x"]))
-    rc = wave_mod.main(["wave", "--wave", "2", "--night", "20261221", "--run-dir", str(run_dir),
+    rc = wave_mod.main(["wave", "--wave", "2", "--night", _NIGHT, "--run-dir", str(run_dir),
                         "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--no-gpu",
                         "--fake-responses", str(rf), "--hard-stop-utc", "23:59", "--dry-run"])
     assert rc == 0
@@ -512,7 +521,7 @@ def test_wave_respects_pause_and_caps(tmp_path, fake_remote, wave_mod, monkeypat
 
 
 def test_fake_requires_no_gpu_and_freeze(tmp_path, wave_mod):
-    assert wave_mod.main(["wave", "--wave", "1", "--night", "20261221", "--run-dir", str(tmp_path),
+    assert wave_mod.main(["wave", "--wave", "1", "--night", _NIGHT, "--run-dir", str(tmp_path),
                           "--fake-responses", "x"]) == 2
     snap = tmp_path / "raw.json"
     snap.write_text(json.dumps([
@@ -545,7 +554,7 @@ def test_collector_builds_scoreboard_and_baseline_tasks(tmp_path):
     spec = importlib.util.spec_from_file_location("ow_collect", ROOT / "scripts" / "ow_autonomy_collect.py")
     col = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(col)
-    run_dir = tmp_path / "ow_autonomy_20261221"
+    run_dir = tmp_path / f"ow_autonomy_{_NIGHT}"
     (run_dir / "attempts" / "w1-01-a").mkdir(parents=True)
     (run_dir / "manifest.json").write_text(json.dumps({"repos": [{"name_with_owner": "o/a"}]}))
     base = {"repo": "o/a", "wave": 1, "model": "m", "base_sha": "abc", "context_files": ["README.md"]}
@@ -585,7 +594,7 @@ def test_three_waves_share_the_night_without_wave1_eating_it(tmp_path, fake_remo
     rf = tmp_path / "r.json"
     for wave in (1, 2, 3):
         rf.write_text(json.dumps(["FILE: README.md", answer.format(wave)]))
-        rc = wave_mod.main(["wave", "--wave", str(wave), "--night", "20261221", "--run-dir", str(run_dir),
+        rc = wave_mod.main(["wave", "--wave", str(wave), "--night", _NIGHT, "--run-dir", str(run_dir),
                             "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--no-gpu",
                             "--fake-responses", str(rf), "--hard-stop-utc", "23:59",
                             "--min-attempt-minutes", "0.1", "--ignore-pause-for-tests", "--dry-run"])
@@ -603,7 +612,7 @@ def test_wave_pr_budget_stops_the_wave(tmp_path, fake_remote, wave_mod):
     ow.NightState(run_dir / "night_state.json").reserve_pr("other/x", wave=1, wave_budget=1)
     rf = tmp_path / "r.json"
     rf.write_text(json.dumps(["x"]))
-    wave_mod.main(["wave", "--wave", "1", "--night", "20261221", "--run-dir", str(run_dir), "--cache",
+    wave_mod.main(["wave", "--wave", "1", "--night", _NIGHT, "--run-dir", str(run_dir), "--cache",
                    str(tmp_path / "cache"), "--remote-base", str(base), "--no-gpu", "--fake-responses", str(rf),
                    "--hard-stop-utc", "23:59", "--ignore-pause-for-tests", "--dry-run", "--wave-pr-budget", "1"])
     s = json.loads((run_dir / "wave1_summary.json").read_text())
@@ -683,7 +692,7 @@ def _gpu_wave(wave_mod, monkeypatch, tmp_path, base, run_dir, ollama, free_seq, 
             released.append(self.holder)
 
     monkeypatch.setattr(wave_mod, "Lease", FakeLease)
-    rc = wave_mod.main(["wave", "--wave", "1", "--night", "20261221", "--run-dir", str(run_dir), "--cache",
+    rc = wave_mod.main(["wave", "--wave", "1", "--night", _NIGHT, "--run-dir", str(run_dir), "--cache",
                         str(tmp_path / "cache"), "--remote-base", str(base), "--ollama-url", ollama["url"],
                         "--hard-stop-utc", "23:59", "--min-attempt-minutes", "0.1", "--max-attempts-per-repo", "1",
                         "--resident-wait-minutes", "0", "--lease-wait-minutes", "0", "--ignore-pause-for-tests",
