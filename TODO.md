@@ -23,6 +23,10 @@
 - [ ] Boucle de distillation : tâches résolues par le frontier et vérifiées par GWAYA → données du junior (pré-enregistrer)
 - [ ] Mesurer la part de tâches prises en charge par le junior (cible 20 % à 40 %), en bout de chaîne Hermes
 
+## Modèle en boucle (décision du 23/12)
+- [ ] Pré-enregistrer la comparaison profondeur fixe + KV terminal contre modèle ordinaire (3 graines chacun, seuils modestes)
+- [ ] Si elle tient : essai à plus grande échelle, puis étude d'un cœur en boucle pour le compagnon junior
+
 ## Plus tard
 - [ ] Réseaux et compression (A2, E8, Leech, E24) — voir ROADMAP.md
 - [ ] Qwen 4 35B-A3B : quantification E8 / Leech Λ24 maison (OptimalEnergyAI, Optimisation frustrée), puis essai sur carte FPGA

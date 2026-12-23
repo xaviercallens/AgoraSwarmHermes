@@ -26,6 +26,14 @@ Phase actuelle : **stabilisation et amélioration modeste**. Cibles : JEPA-X ≈
   JEPA-X² DPO v4 en cours sur des données neutres en longueur ; JEPA-X³ révisé (vues « difficiles en surface ») pré-enregistré.
 - Seuils modestes, fixés avant chaque essai ; contrôles honnêtes gardés.
 
+## Évolution retenue (23/12) — modèle en boucle à profondeur fixe + cache KV terminal
+- Résultat E7b-2 (100M tokens, 120M paramètres) : les deux bras en boucle ont une perplexité **7 à 12 % plus basse** que le modèle
+  ordinaire de même mémoire, sur code, maths et prose ; le partage du cache KV terminal divise sa mémoire par **3** sans coût mesurable.
+  Le prior de profondeur appris, lui, est rejeté (moins bon que la profondeur fixe sur les 2 graines).
+- Limite : le modèle ordinaire n'a qu'une graine et la comparaison n'était pas une porte de l'essai : à confirmer.
+- Suite proposée : comparaison dédiée pré-enregistrée (profondeur fixe + KV terminal contre modèle ordinaire, 3 graines chacun, seuils
+  modestes), puis essai à plus grande échelle ; à terme, un tel cœur pourrait servir le compagnon junior en laissant plus de place sur la T4.
+
 ## Plus tard — réseaux et compression (A2, E8, Leech, E24)
 - Quantification E8 / Leech (OptimalEnergyAI H1.5, LLVQ arXiv 2603.11021, QuIP#) pour libérer de la VRAM sur le T4.
 - A2 comme régulariseur de géométrie latente JEPA.
