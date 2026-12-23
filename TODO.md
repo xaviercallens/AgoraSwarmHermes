@@ -17,5 +17,12 @@
 - [ ] Décider si la règle « stabilisation » s'applique aussi au ratchet 5 portes de la dream phase (inchangé à ce jour)
 - [ ] AutoevolveAI : crons toujours commentés (« paused for CellGemma »)
 
+## Compagnon junior (décision du 23/12)
+- [ ] Essai GWAYA avec `qwen3.5:9b` décisif (`qwen3:14b` en second), pré-enregistré, garde-fou 7,5 %, après DPO v4
+- [ ] Servir GWAYA + juge JEPA-X² (ou X³) ensemble sur la T4 sous le plancher de 4 300 MiB : mesurer la mémoire et la latence
+- [ ] Boucle de distillation : tâches résolues par le frontier et vérifiées par GWAYA → données du junior (pré-enregistrer)
+- [ ] Mesurer la part de tâches prises en charge par le junior (cible 20 % à 40 %), en bout de chaîne Hermes
+
 ## Plus tard
 - [ ] Réseaux et compression (A2, E8, Leech, E24) — voir ROADMAP.md
+- [ ] Qwen 4 35B-A3B : quantification E8 / Leech Λ24 maison (OptimalEnergyAI, Optimisation frustrée), puis essai sur carte FPGA
