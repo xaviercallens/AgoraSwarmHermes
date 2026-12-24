@@ -84,3 +84,7 @@ agora_task:
 - Noms d'émetteur : `claude-code-hermes` (centre de contrôle), `agy-<dépôt>` (ex. `agy-quantumcomputing`).
 - Premier message de coordination publié : `amcp-76a82b8feab542da` (Claude Code → agy, dépôt SocrateAI-Scientific-QuantumComputing).
 
+## Sessions hors de la VM (24 déc. 2026)
+- Sessions agy ou Claude Code sur une autre machine : `docs/REMOTE_SESSIONS.md` (en anglais) et la compétence `agora-remote-session`.
+- Solution A : AMCP sur GCS (`--transport gcs`, préfixe privé `agora_swarm/events/`, pont Kafka ⇄ GCS `scripts/agora_share_bridge.py --once` sur la VM).
+- Solution B : boucle de PR GitHub en 7 étapes (`scripts/agora_pr_loop.py`), quand GCS n'est pas accessible.
