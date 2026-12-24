@@ -60,6 +60,10 @@ def test_epistemic_tier_qualification_and_ledger_soundness() -> None:
     assert qualify_epistemic_tier(evidence_kind="citation", gate_passed=True) == "L"
     assert qualify_epistemic_tier(evidence_kind="exact_arithmetic", gate_passed=True, negative_control_failed=False) == "X"
     assert qualify_epistemic_tier(evidence_kind="exact_arithmetic", gate_passed=True, negative_control_failed=True) == "B"
+    # Validated ball arithmetic (Arb) reaches B on the same terms, and on no weaker ones.
+    assert qualify_epistemic_tier(evidence_kind="ball_arithmetic", gate_passed=True, negative_control_failed=True) == "B"
+    assert qualify_epistemic_tier(evidence_kind="ball_arithmetic", gate_passed=True, negative_control_failed=False) == "X"
+    assert qualify_epistemic_tier(evidence_kind="ball_arithmetic", gate_passed=False, negative_control_failed=True) == "X"
     assert qualify_epistemic_tier(evidence_kind="lean4_kernel", gate_passed=True, axioms=ALLOWED_LEAN_AXIOMS) == "A"
     assert (
         qualify_epistemic_tier(

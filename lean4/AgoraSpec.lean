@@ -13,13 +13,15 @@ import AgoraSpec.GovernanceAmcp
 import AgoraSpec.HardwareFinOpsNightly
 import AgoraSpec.QuantumVerificationGate
 
--- Module 1: EpistemicElenchus (11 theorems)
+-- Module 1: EpistemicElenchus (13 theorems)
 #print axioms AgoraSpec.EpistemicElenchus.tier_chain_strict
 #print axioms AgoraSpec.EpistemicElenchus.tier_le_trans
 #print axioms AgoraSpec.EpistemicElenchus.llm_output_capped_at_X
 #print axioms AgoraSpec.EpistemicElenchus.tierA_requires_kernel_and_axioms_clean
 #print axioms AgoraSpec.EpistemicElenchus.constructive_crypto_forbids_classical_choice
 #print axioms AgoraSpec.EpistemicElenchus.tierB_requires_negative_control_failure
+#print axioms AgoraSpec.EpistemicElenchus.tierB_ball_requires_negative_control_failure
+#print axioms AgoraSpec.EpistemicElenchus.ball_and_exact_arithmetic_qualify_alike
 #print axioms AgoraSpec.EpistemicElenchus.absence_check_e5_refuses_zero_subjects
 #print axioms AgoraSpec.EpistemicElenchus.absence_check_e5_refuses_missing_tool
 #print axioms AgoraSpec.EpistemicElenchus.gate_pass_guarantees_evidence

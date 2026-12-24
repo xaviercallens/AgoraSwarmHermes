@@ -326,20 +326,29 @@ def run_gate_on_files(paths: list[Path]) -> GateResult:
 
 def qualify_epistemic_tier(
     *,
-    evidence_kind: Literal["llm_output", "conjecture", "citation", "exact_arithmetic", "lean4_kernel"],
+    evidence_kind: Literal[
+        "llm_output", "conjecture", "citation", "exact_arithmetic", "ball_arithmetic", "lean4_kernel"
+    ],
     gate_passed: bool,
     negative_control_failed: bool = False,
     axioms: frozenset[str] = frozenset(),
     constructive_only: bool = False,
 ) -> EpistemicTier:
-    """Deterministically compute the highest legal Elenchus tier (X < C < L < B < A)."""
+    """Deterministically compute the highest legal Elenchus tier (X < C < L < B < A).
+
+    `ball_arithmetic` is validated interval/ball arithmetic (Arb, python-flint): not exact in
+    the sense of Q/Z, but every operation carries a rigorous enclosure, so a statement whose
+    enclosure excludes the alternative is proved. It qualifies for B on exactly the same terms as
+    `exact_arithmetic` -- the negative control must be demonstrated to fail -- and never on weaker
+    ones. Float64 outward-rounded intervals are **not** this kind: they stay at X.
+    """
     if not gate_passed or evidence_kind == "llm_output":
         return "X"
     if evidence_kind == "conjecture":
         return "C"
     if evidence_kind == "citation":
         return "L"
-    if evidence_kind == "exact_arithmetic":
+    if evidence_kind in ("exact_arithmetic", "ball_arithmetic"):
         return "B" if negative_control_failed else "X"
     if evidence_kind == "lean4_kernel":
         allowed = CONSTRUCTIVE_LEAN_AXIOMS if constructive_only else ALLOWED_LEAN_AXIOMS
