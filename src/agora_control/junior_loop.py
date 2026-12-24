@@ -1,0 +1,1501 @@
+"""Guided junior PR loop: deterministic core (no subprocess, no GPU, no network).
+
+A loop is 100 small tasks on public repositories.  The frontier (Claude Code) writes each
+task: a guide, the files the junior may change, the repository's checks and a task-specific
+acceptance check.  The junior (a local open-weight model behind ``LocalOllamaClient``) only
+writes text: SEARCH/REPLACE blocks, as in the open-weight autonomy waves.  Everything else
+is done by ``scripts/run_junior_pr_loop.py`` with the parts of ``ow_autonomy`` (the diff
+policy ``validate_diff``, the loopback-only client, the PR caps), which this module reuses
+and never weakens.
+
+This module holds what needs no subprocess, so it is unit tested with a fake model:
+
+* the frozen task file (:func:`parse_task`, :func:`load_tasks`, :func:`check_task_set`);
+* the junior prompt, with the acceptance check hidden unless the task marks it visible;
+* the rule for reviewer feedback (:func:`check_no_solution`: no SEARCH/REPLACE block, no
+  unified diff, no code fence longer than ``MAX_FEEDBACK_FENCE_LINES`` lines);
+* the gate order and the verdict of one draw (a gate that did not run never passes);
+* candidate selection (a judge score only orders candidates that already passed);
+* reviews, task outcomes, the metrics with Wilson 95 % intervals, the kill criteria;
+* the text of a PR, with a fail-closed check that it holds no VM path, home path, e-mail
+  address, secret or private name;
+* the conditions under which the frontier session may merge a loop PR;
+* the training export (split by task cluster, anchor tasks never exported) and the seal.
+
+Plan and pre-registration: ``docs/junior_pr_loops/``.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import math
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from agora_control import ow_autonomy as ow
+from agora_control.scrubber import PII_AND_PATH_PATTERNS, scan_secrets, scrub_text
+
+SCHEMA = "agora.junior_loop/1.0"
+CATEGORIES = ("maintenance", "tests", "improvement")
+SPECIALISATIONS = ("lean", "rust", "bio", "quantum", "python")
+ROLES = ("main", "anchor", "reserve", "dryrun")
+PRODUCERS = ("direct", "corrected", "frontier")
+OUTCOMES = ("direct", "corrected", "frontier", "failed")
+PR_LABEL = "agora:junior-loop"
+DRYRUN_LABEL = "agora:junior-dryrun"
+BRANCH_RE = re.compile(r"^agora/junior/L(?:[1-9]|10)-[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+
+DEFAULT_K = 3
+NUM_PREDICT = 2048
+# Context of the loop.  Measured on the T4 on 24 Dec 2026 (qwen3.5:9b, num_ctx 8192): 6,465 MiB at peak,
+# 8,447 MiB left free (floor 4,300).  See docs/junior_pr_loops/PREREG_LOOP1.md.
+NUM_CTX = 8192
+PROMPT_MARGIN_TOKENS = 344  # prompt budget = 8192 - 2048 - 344 = 5800 estimated tokens
+# Room a first-attempt prompt must leave for the correction round: the cut copy of the first answer
+# (1200 characters), the feedback (2000), the gates' summary (about 1250) and the fixed text.
+CORRECTION_RESERVE_TOKENS = 1650
+PREVIOUS_ANSWER_CHARS = 1200
+DEFAULT_TEMPERATURES = (0.2, 0.7, 0.7)
+SEED_BASE = 20261224
+
+LOOP_SIZE = 100
+DRYRUN_SIZE = 5  # the dry run before the loop: 5 tasks, one repository, one specialisation, never counted
+PILOT_SIZE = 10
+ANCHOR_SIZE = 20
+RESERVE_SIZE = 10
+N_REPOS = 5
+MAX_LOOP_PRS = 100
+MAX_REPO_PRS = 20
+
+# Reviewer feedback and guides may quote a short snippet, never a solution.
+MAX_FEEDBACK_FENCE_LINES = 5
+MAX_FEEDBACK_CHARS = 2000
+MAX_GUIDE_CHARS = 4000
+HIDDEN_LINE_MIN_CHARS = 25
+
+TARGET_DIRECT = 0.10
+TARGET_AFTER_CORRECTION = 0.20
+GAIN_THRESHOLD_POINTS = 5.0
+FALSE_DESCRIPTION_KILL_RATE = 0.20
+FALSE_DESCRIPTION_MIN_REVIEWED = 10  # the rate is read as a stop condition from 10 reviewed candidates on, and at the end
+VRAM_FLOOR_MIB = 4300
+
+EXIT_OK = 0
+EXIT_REFUSED = 2
+EXIT_PARTIAL = 3
+EXIT_NEVER_STARTED = 75
+
+# Order in which one draw goes through the gates.  "prompt" is recorded only when the
+# prompt does not fit the context (the model is then not called).
+GATES = ("prompt", "parse", "apply", "policy", "public", "scope", "checks", "acceptance", "mutation")
+
+ZWSP = "\u200b"
+
+
+class TaskError(ValueError):
+    """A task row or a task set breaks the frozen schema."""
+
+
+class FeedbackRefused(ow.PolicyViolation):
+    """Reviewer feedback (or a guide) looks like a solution and is refused."""
+
+
+class ReviewError(ValueError):
+    """A review row is malformed or contradicts the recorded run."""
+
+
+# --- task file ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Command:
+    name: str
+    cmd: tuple[str, ...]
+    timeout_s: float = 600.0
+
+
+@dataclass(frozen=True)
+class ContextFile:
+    path: str
+    lines: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class Acceptance:
+    cmd: tuple[str, ...]
+    files: tuple[tuple[str, str], ...]
+    visible: bool = False
+    timeout_s: float = 600.0
+
+
+@dataclass(frozen=True)
+class Mutation:
+    path: str
+    search: str
+    replace: str
+
+
+@dataclass(frozen=True)
+class Task:
+    id: str
+    loop: int
+    repo: str
+    base_branch: str
+    base_sha: str
+    category: str
+    specialisation: str
+    role: str
+    pilot: bool
+    allowed_files: tuple[str, ...]
+    context_files: tuple[ContextFile, ...]
+    guide: str
+    checks: tuple[Command, ...]
+    acceptance: Acceptance
+    mutation: Mutation | None
+    pr_title: str
+    pr_body: str
+    cluster: str
+    prepare: tuple[Command, ...]
+    prepared_dirs: tuple[str, ...]
+    env: tuple[tuple[str, str], ...]
+    content_sha256: str
+
+
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,39}$")
+TASK_KEYS = frozenset({
+    "id", "loop", "repo", "base_branch", "base_sha", "category", "specialisation", "set", "pilot",
+    "allowed_files", "context_files", "guide", "checks", "acceptance", "mutation", "pr_title",
+    "pr_body", "cluster", "prepare", "prepared_dirs", "env"})
+REQUIRED_TASK_KEYS = ("id", "loop", "repo", "base_sha", "category", "specialisation",
+                      "allowed_files", "guide", "acceptance", "pr_title", "pr_body")
+
+
+def _need(cond: bool, msg: str) -> None:
+    if not cond:
+        raise TaskError(msg)
+
+
+def _rel(path: Any, what: str) -> str:
+    _need(isinstance(path, str), f"{what}: path must be a string")
+    try:
+        return ow.check_rel_path(path)
+    except ow.PolicyViolation as exc:
+        raise TaskError(f"{what}: {exc}") from exc
+
+
+def _command(obj: Any, what: str) -> Command:
+    _need(isinstance(obj, dict) and not set(obj) - {"name", "cmd", "timeout_s"},
+          f"{what}: expected an object with name, cmd, timeout_s")
+    cmd = obj.get("cmd")
+    _need(isinstance(cmd, list) and bool(cmd) and all(isinstance(c, str) and c for c in cmd),
+          f"{what}: cmd must be a non-empty list of strings (argv, not a shell line)")
+    timeout = obj.get("timeout_s", 600.0)
+    _need(isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and 1 <= timeout <= 3600,
+          f"{what}: timeout_s must be between 1 and 3600")
+    return Command(str(obj.get("name") or cmd[0])[:60], tuple(cmd), float(timeout))
+
+
+def _commands(obj: Any, what: str) -> tuple[Command, ...]:
+    _need(isinstance(obj, list), f"{what}: expected a list")
+    return tuple(_command(c, f"{what}[{i}]") for i, c in enumerate(obj))
+
+
+def task_content_sha256(obj: Mapping[str, Any]) -> str:
+    """Hash of a task row without its loop number, so an anchor task keeps its identity across loops."""
+    body = {k: v for k, v in obj.items() if k != "loop"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def parse_task(obj: Any) -> Task:  # noqa: C901, PLR0915 - one flat list of schema rules
+    """Validate one task row.  Unknown keys are refused: the file is frozen as written."""
+    _need(isinstance(obj, dict), "task row must be a JSON object")
+    unknown = sorted(set(obj) - TASK_KEYS)
+    _need(not unknown, f"unknown task keys: {unknown}")
+    missing = [k for k in REQUIRED_TASK_KEYS if k not in obj]
+    _need(not missing, f"missing task keys: {missing}")
+    tid = obj["id"]
+    _need(isinstance(tid, str) and bool(_ID_RE.match(tid)), f"bad task id {tid!r}")
+    what = f"task {tid}"
+    loop = obj["loop"]
+    _need(isinstance(loop, int) and not isinstance(loop, bool) and 1 <= loop <= 10, f"{what}: loop must be 1..10")
+    repo = obj["repo"]
+    _need(isinstance(repo, str) and bool(_REPO_RE.match(repo)), f"{what}: repo must be owner/name")
+    base_branch = obj.get("base_branch", "main")
+    _need(isinstance(base_branch, str) and bool(_BRANCH_NAME_RE.match(base_branch)) and ".." not in base_branch,
+          f"{what}: bad base_branch")
+    _need(isinstance(obj["base_sha"], str) and bool(_SHA_RE.match(obj["base_sha"])),
+          f"{what}: base_sha must be a full 40-hex commit id")
+    _need(obj["category"] in CATEGORIES, f"{what}: category must be one of {CATEGORIES}")
+    _need(obj["specialisation"] in SPECIALISATIONS, f"{what}: specialisation must be one of {SPECIALISATIONS}")
+    role = obj.get("set", "main")
+    _need(role in ROLES, f"{what}: set must be one of {ROLES}")
+    pilot = obj.get("pilot", False)
+    _need(isinstance(pilot, bool), f"{what}: pilot must be true or false")
+    _need(not pilot or role == "main", f"{what}: only a main task can be a pilot task")
+
+    allowed = obj["allowed_files"]
+    _need(isinstance(allowed, list) and 1 <= len(allowed) <= ow.MAX_FILES,
+          f"{what}: allowed_files must list 1 to {ow.MAX_FILES} files")
+    allowed_files = tuple(_rel(p, f"{what} allowed_files") for p in allowed)
+    _need(len(set(allowed_files)) == len(allowed_files), f"{what}: duplicate allowed_files")
+    for p in allowed_files:
+        try:
+            ow.check_path_policy(p)
+        except ow.PolicyViolation as exc:  # the diff policy would refuse every candidate
+            raise TaskError(f"{what}: allowed file is off limits for the diff policy: {exc}") from exc
+
+    context: list[ContextFile] = []
+    raw_context = obj.get("context_files", [])
+    _need(isinstance(raw_context, list), f"{what}: context_files must be a list")
+    for i, c in enumerate(raw_context):
+        _need(isinstance(c, dict) and not set(c) - {"path", "lines"} and "path" in c,
+              f"{what}: context_files[{i}] must be {{path, lines}}")
+        lines = c.get("lines")
+        if lines is not None:
+            _need(isinstance(lines, list) and len(lines) == 2
+                  and all(isinstance(n, int) and not isinstance(n, bool) for n in lines)
+                  and 1 <= lines[0] <= lines[1], f"{what}: context_files[{i}].lines must be [start, end], 1-based")
+            lines = (lines[0], lines[1])
+        context.append(ContextFile(_rel(c["path"], f"{what} context_files[{i}]"), lines))
+    _need(len({c.path for c in context}) == len(context), f"{what}: duplicate context_files")
+
+    guide = obj["guide"]
+    _need(isinstance(guide, str) and bool(guide.strip()) and len(guide) <= MAX_GUIDE_CHARS,
+          f"{what}: guide must be a non-empty text of at most {MAX_GUIDE_CHARS} characters")
+    try:
+        check_no_solution(guide, what="guide", max_chars=MAX_GUIDE_CHARS)
+    except FeedbackRefused as exc:
+        raise TaskError(f"{what}: {exc}") from exc
+
+    checks = _commands(obj.get("checks", []), f"{what} checks")
+    prepare = _commands(obj.get("prepare", []), f"{what} prepare")
+    acc = obj["acceptance"]
+    _need(isinstance(acc, dict) and not set(acc) - {"cmd", "files", "visible", "timeout_s"} and "cmd" in acc,
+          f"{what}: acceptance must be {{cmd, files, visible, timeout_s}}")
+    acc_cmd = _command({k: v for k, v in acc.items() if k in ("cmd", "timeout_s")}, f"{what} acceptance")
+    acc_files_raw = acc.get("files", {})
+    _need(isinstance(acc_files_raw, dict) and all(isinstance(v, str) for v in acc_files_raw.values()),
+          f"{what}: acceptance.files must map a path to its text")
+    acc_files = tuple((_rel(p, f"{what} acceptance.files"), v) for p, v in sorted(acc_files_raw.items()))
+    overlap = sorted({p for p, _ in acc_files} & set(allowed_files))
+    _need(not overlap, f"{what}: acceptance file is also an allowed file (it would replace the candidate's): {overlap}")
+    visible = acc.get("visible", False)
+    _need(isinstance(visible, bool), f"{what}: acceptance.visible must be true or false")
+    acceptance = Acceptance(acc_cmd.cmd, acc_files, visible, acc_cmd.timeout_s)
+
+    mutation = None
+    raw_mut = obj.get("mutation")
+    if raw_mut is not None:
+        _need(isinstance(raw_mut, dict) and set(raw_mut) == {"path", "search", "replace"}
+              and all(isinstance(raw_mut[k], str) for k in raw_mut), f"{what}: mutation must be {{path, search, replace}}")
+        _need(bool(raw_mut["search"].strip()) and raw_mut["search"] != raw_mut["replace"],
+              f"{what}: mutation needs a non-empty search text and a different replace text")
+        mutation = Mutation(_rel(raw_mut["path"], f"{what} mutation"), raw_mut["search"], raw_mut["replace"])
+        _need(mutation.path not in allowed_files,
+              f"{what}: the mutated file must not be an allowed file (the junior may not edit the code under test)")
+    _need(obj["category"] != "tests" or mutation is not None,
+          f"{what}: a tests task needs a mutation (the new test must fail on a seeded mutant)")
+
+    title, body = obj["pr_title"], obj["pr_body"]
+    _need(isinstance(title, str) and bool(title.strip()) and len(title) <= 120 and "\n" not in title,
+          f"{what}: pr_title must be one line of at most 120 characters")
+    _need(isinstance(body, str) and bool(body.strip()) and len(body) <= 3000, f"{what}: pr_body must be 1..3000 characters")
+    _need("```yaml" not in body, f"{what}: pr_body must not hold a yaml block (the runner adds the agora_task contract)")
+    bad = public_text_violations(title + "\n" + body)
+    _need(not bad, f"{what}: PR title or body is not safe for a public repository: {bad}")
+
+    cluster = obj.get("cluster") or f"{repo}::{allowed_files[0]}"
+    _need(isinstance(cluster, str) and len(cluster) <= 200, f"{what}: cluster must be a short string")
+    raw_dirs = obj.get("prepared_dirs", [])
+    _need(isinstance(raw_dirs, list), f"{what}: prepared_dirs must be a list")
+    prepared_dirs = tuple(_rel(p, f"{what} prepared_dirs") for p in raw_dirs)
+    raw_env = obj.get("env", {})
+    _need(isinstance(raw_env, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in raw_env.items()),
+          f"{what}: env must map names to strings")
+    for name in raw_env:
+        _need(bool(_ENV_NAME_RE.match(name)) and not ow.FRONTIER_KEY_RE.search(name)
+              and name not in ("PATH", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH"),
+              f"{what}: env name {name!r} is not allowed")
+    return Task(id=tid, loop=loop, repo=repo, base_branch=base_branch, base_sha=obj["base_sha"],
+                category=obj["category"], specialisation=obj["specialisation"], role=role, pilot=pilot,
+                allowed_files=allowed_files, context_files=tuple(context), guide=guide, checks=checks,
+                acceptance=acceptance, mutation=mutation, pr_title=title.strip(), pr_body=body.strip(),
+                cluster=cluster, prepare=prepare, prepared_dirs=prepared_dirs,
+                env=tuple(sorted(raw_env.items())), content_sha256=task_content_sha256(obj))
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def parse_tasks_text(text: str) -> list[Task]:
+    """Parse a JSONL task file.  Every line must be a task; ids must be unique."""
+    tasks: list[Task] = []
+    seen: set[str] = set()
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            raise TaskError(f"line {n}: blank line in a task file")
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise TaskError(f"line {n}: not JSON ({exc.msg})") from exc
+        try:
+            task = parse_task(obj)
+        except TaskError as exc:
+            raise TaskError(f"line {n}: {exc}") from exc
+        _need(task.id not in seen, f"line {n}: duplicate task id {task.id!r}")
+        seen.add(task.id)
+        tasks.append(task)
+    _need(bool(tasks), "task file is empty")
+    return tasks
+
+
+def load_tasks(path: Path) -> tuple[list[Task], str]:
+    """Tasks of a JSONL file and the sha256 of its bytes."""
+    data = Path(path).read_bytes()
+    return parse_tasks_text(data.decode("utf-8")), sha256_bytes(data)
+
+
+def check_task_set(tasks: Sequence[Task], *, shape: str = "loop") -> dict[str, Any]:
+    """Set-level rules.  ``shape="loop"`` enforces the pre-registered shape of a real loop;
+    ``shape="dryrun"`` the dry run that comes before it (5 tasks, one repository, one specialisation);
+    ``shape="free"`` (toy runs, tests) keeps only the rules that protect the measurement."""
+    _need(shape in ("loop", "free", "dryrun"), f"unknown shape {shape!r}")
+    loops = sorted({t.loop for t in tasks})
+    _need(len(loops) == 1, f"all tasks must belong to one loop, found {loops}")
+    by_role = {r: [t for t in tasks if t.role == r] for r in ROLES}
+    pilot = [t for t in by_role["main"] if t.pilot]
+    anchor_clusters = {t.cluster for t in by_role["anchor"]}
+    leaked = sorted(anchor_clusters & {t.cluster for t in tasks if t.role != "anchor"})
+    _need(not leaked, f"anchor clusters are shared with tasks that are exported for training: {leaked}")
+
+    def per_repo(rows: Sequence[Task]) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for t in rows:
+            out[t.repo] = out.get(t.repo, 0) + 1
+        return dict(sorted(out.items()))
+
+    summary = {"loop": loops[0], "shape": shape, "n_tasks": len(tasks),
+               "main": len(by_role["main"]), "pilot": len(pilot), "anchor": len(by_role["anchor"]),
+               "reserve": len(by_role["reserve"]), "dryrun": len(by_role["dryrun"]),
+               "repos": per_repo(by_role["main"]),
+               "pilot_per_repo": per_repo(pilot), "reserve_per_repo": per_repo(by_role["reserve"]),
+               "categories": {c: sum(1 for t in by_role["main"] if t.category == c) for c in CATEGORIES},
+               "specialisations": {s: sum(1 for t in by_role["main"] if t.specialisation == s)
+                                   for s in SPECIALISATIONS}}
+    if shape == "dryrun":
+        _need(len(tasks) == DRYRUN_SIZE, f"a dry run has exactly {DRYRUN_SIZE} tasks, found {len(tasks)}")
+        _need(all(t.role in ("main", "dryrun") and not t.pilot for t in tasks),
+              "a dry-run task is not an anchor, a reserve or a pilot task (leave 'set' out or write \"set\": \"dryrun\")")
+        _need(len({t.repo for t in tasks}) == 1, "a dry run is on one repository")
+        _need(len({t.specialisation for t in tasks}) == 1, "a dry run is on one specialisation")
+        summary.update(dryrun=DRYRUN_SIZE, main=0, pilot=0, repos={}, pilot_per_repo={},
+                       dryrun_repo=tasks[0].repo, dryrun_specialisation=tasks[0].specialisation,
+                       categories={c: sum(1 for t in tasks if t.category == c) for c in CATEGORIES})
+    if shape == "loop":
+        _need(summary["dryrun"] == 0, "a loop file holds no dry-run task: the dry run has its own file")
+        _need(summary["main"] == LOOP_SIZE, f"a loop has {LOOP_SIZE} main tasks, found {summary['main']}")
+        _need(summary["anchor"] == ANCHOR_SIZE, f"the anchor set has {ANCHOR_SIZE} tasks, found {summary['anchor']}")
+        _need(len(summary["repos"]) == N_REPOS, f"a loop runs on {N_REPOS} repositories, found {len(summary['repos'])}")
+        for label, rows, size in (("pilot", summary["pilot_per_repo"], PILOT_SIZE),
+                                  ("reserve", summary["reserve_per_repo"], RESERVE_SIZE)):
+            per = size // N_REPOS
+            _need(sorted(rows) == sorted(summary["repos"]) and all(v == per for v in rows.values()),
+                  f"the {label} set must hold {per} tasks for each of the {N_REPOS} repositories, found {rows}")
+    return summary
+
+
+def as_dryrun(tasks: Sequence[Task]) -> list[Task]:
+    """The tasks of a dry-run file, all with the role ``dryrun``: never counted in a loop, never an
+    anchor, PRs opened as drafts with the dry-run label, not merged without ``--include-dryrun``."""
+    return [replace(t, role="dryrun") for t in tasks]
+
+
+def assign_sets(rows: Sequence[Mapping[str, Any]], *, seed: int, anchor_per_repo: int = ANCHOR_SIZE // N_REPOS,
+                reserve_per_repo: int = RESERVE_SIZE // N_REPOS, pilot_per_repo: int = PILOT_SIZE // N_REPOS,
+                ) -> list[dict[str, Any]]:
+    """Draw the anchor, reserve and pilot sets from an inventory, with a seed and no hand picking.
+
+    Per repository: clusters are put in a seeded order and whole clusters go to the anchor set
+    until it holds ``anchor_per_repo`` tasks (so no anchor cluster is shared with a task that is
+    exported for training).  The other tasks are put in a seeded order: the first ones are the
+    reserve, the next ones the pilot, the rest the main set.  The input order is kept.
+    """
+    def key(*parts: str) -> str:
+        return hashlib.sha256("\x00".join((str(seed), *parts)).encode()).hexdigest()
+
+    out = [dict(r) for r in rows]
+    by_repo: dict[str, list[dict[str, Any]]] = {}
+    for r in out:
+        _need(isinstance(r.get("id"), str) and isinstance(r.get("repo"), str)
+              and isinstance(r.get("allowed_files"), list) and bool(r["allowed_files"]),
+              "an inventory row needs id, repo and allowed_files")
+        _need("set" not in r and "pilot" not in r, f"inventory row {r['id']} already carries 'set' or 'pilot'")
+        r.setdefault("cluster", f"{r['repo']}::{r['allowed_files'][0]}")
+        by_repo.setdefault(r["repo"], []).append(r)
+    for repo, tasks in sorted(by_repo.items()):
+        clusters: dict[str, list[dict[str, Any]]] = {}
+        for r in tasks:
+            clusters.setdefault(str(r["cluster"]), []).append(r)
+        anchors: list[dict[str, Any]] = []
+        for name in sorted(clusters, key=lambda c: key("cluster", repo, c)):
+            if len(anchors) + len(clusters[name]) <= anchor_per_repo:
+                anchors += clusters[name]
+        _need(len(anchors) == anchor_per_repo,
+              f"{repo}: cannot fill an anchor set of {anchor_per_repo} with whole clusters (got {len(anchors)})")
+        anchor_ids = {r["id"] for r in anchors}
+        rest = sorted((r for r in tasks if r["id"] not in anchor_ids), key=lambda r: key("task", repo, r["id"]))
+        _need(len(rest) >= reserve_per_repo + pilot_per_repo, f"{repo}: too few tasks for the reserve and the pilot")
+        for r in anchors:
+            r["set"] = "anchor"
+        for i, r in enumerate(rest):
+            r["set"] = "reserve" if i < reserve_per_repo else "main"
+            if reserve_per_repo <= i < reserve_per_repo + pilot_per_repo:
+                r["pilot"] = True
+    return out
+
+
+# --- freeze ------------------------------------------------------------------------------
+
+def harness_file_hashes(paths: Iterable[Path]) -> dict[str, str]:
+    """sha256 of each harness source file, to say which file changed between two runs."""
+    return {Path(p).name: sha256_bytes(Path(p).read_bytes()) for p in sorted(Path(x) for x in paths)}
+
+
+def harness_changes(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
+    """What changed in the harness between an earlier receipt (the dry run) and now: source files and
+    generation settings.  The words that explain the change belong in the pre-registration."""
+    files_a, files_b = before.get("harness_files") or {}, after.get("harness_files") or {}
+    cfg_a, cfg_b = before.get("run_config") or {}, after.get("run_config") or {}
+    files = sorted(n for n in set(files_a) | set(files_b) if files_a.get(n) != files_b.get(n))
+    settings = sorted(k for k in set(cfg_a) | set(cfg_b) if cfg_a.get(k) != cfg_b.get(k))
+    return {"harness_changed": bool(files or settings), "files_changed": files, "settings_changed": settings,
+            "compared_with_receipt": before.get("receipt_sha256")}
+
+
+def harness_fingerprint(paths: Iterable[Path]) -> str:
+    """sha256 over the harness source files (name and bytes), to tell whether the harness changed."""
+    h = hashlib.sha256()
+    for p in sorted(Path(x) for x in paths):
+        h.update(p.name.encode() + b"\x00" + p.read_bytes() + b"\x00")
+    return h.hexdigest()
+
+
+def config_fingerprint(code_fingerprint: str, config: Mapping[str, Any]) -> str:
+    """Harness code plus the generation settings: one value per way of producing a draw."""
+    return hashlib.sha256((code_fingerprint + "\x00" + json.dumps(dict(config), sort_keys=True)).encode()).hexdigest()
+
+
+def freeze_record(tasks_sha256: str, summary: Mapping[str, Any], code_fingerprint: str, now: dt.datetime) -> dict[str, Any]:
+    return {"schema": SCHEMA, "kind": "task_freeze", "tasks_sha256": tasks_sha256, "summary": dict(summary),
+            "harness_code_sha256": code_fingerprint, "frozen_at": iso_utc(now)}
+
+
+def check_frozen(lock: Mapping[str, Any], tasks_bytes: bytes) -> None:
+    """Refuse to go on when the task file is not the frozen one."""
+    actual = sha256_bytes(tasks_bytes)
+    if lock.get("tasks_sha256") != actual:
+        raise TaskError(f"task file changed after the freeze: frozen {str(lock.get('tasks_sha256'))[:12]}, "
+                        f"found {actual[:12]}")
+
+
+# --- time --------------------------------------------------------------------------------
+
+def iso_utc(t: dt.datetime) -> str:
+    """ISO-8601 in UTC with an explicit ``+00:00`` offset (never ``Z``)."""
+    return t.astimezone(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def parse_utc(text: str) -> dt.datetime:
+    """Parse an ISO time that ends with ``+00:00``.  ``Z`` and naive times are refused."""
+    if not isinstance(text, str) or not text.endswith("+00:00"):
+        raise ValueError(f"time must be ISO-8601 ending with +00:00 (never 'Z'): {text!r}")
+    return dt.datetime.fromisoformat(text)
+
+
+def parse_github_time(text: str) -> dt.datetime:
+    """GitHub writes ``2026-12-24T14:09:44Z``; accept that form (and ``+00:00``) for data we read."""
+    return dt.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+
+
+# --- feedback and guide rule -------------------------------------------------------------
+
+_SR_MARK_RE = re.compile(r"^\s*(<<<<<<<|>>>>>>>|=======\s*$)", re.MULTILINE)
+_UDIFF_RE = re.compile(r"^(diff --git |@@ -\d|\+\+\+ [ab]/|--- [ab]/)", re.MULTILINE)
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+
+
+def longest_fence(text: str) -> int:
+    """Number of lines in the longest fenced code block (an unclosed fence runs to the end)."""
+    longest = current = 0
+    inside = False
+    for line in text.splitlines():
+        if _FENCE_RE.match(line):
+            if inside:
+                longest = max(longest, current)
+            inside, current = not inside, 0
+        elif inside:
+            current += 1
+    return max(longest, current) if inside else longest
+
+
+def check_no_solution(text: str, *, what: str = "feedback", max_chars: int = MAX_FEEDBACK_CHARS) -> None:
+    """Raise :class:`FeedbackRefused` when ``text`` could carry the solution itself."""
+    if len(text) > max_chars:
+        raise FeedbackRefused(f"{what} is too long: {len(text)} > {max_chars} characters")
+    if _SR_MARK_RE.search(text):
+        raise FeedbackRefused(f"{what} contains a SEARCH/REPLACE block marker")
+    if _UDIFF_RE.search(text):
+        raise FeedbackRefused(f"{what} contains a unified diff")
+    n = longest_fence(text)
+    if n > MAX_FEEDBACK_FENCE_LINES:
+        raise FeedbackRefused(f"{what} contains a code fence of {n} lines (limit {MAX_FEEDBACK_FENCE_LINES})")
+
+
+def check_feedback(task: Task, feedback: str) -> None:
+    """The feedback rule, plus: a hidden acceptance file must not be quoted line by line."""
+    check_no_solution(feedback, what="feedback")
+    if task.acceptance.visible:
+        return
+    flat = " ".join(feedback.split())
+    for path, content in task.acceptance.files:
+        for line in content.splitlines():
+            probe = " ".join(line.split())
+            if len(probe) >= HIDDEN_LINE_MIN_CHARS and probe in flat:
+                raise FeedbackRefused(f"feedback quotes a line of the hidden acceptance file {path}")
+
+
+# --- prompt ------------------------------------------------------------------------------
+
+JUNIOR_SYSTEM_PROMPT = (
+    "You are a junior software maintainer. A senior reviewer gives you one small, precise task on "
+    "an open-source repository. Do exactly that task and nothing else. "
+    "Rules: change only the files listed as allowed; keep the change small (under 100 changed "
+    "lines); never touch CI/workflow files, dependency or lock files, secrets, data files or binary "
+    "files; never delete or rename a file; never invent functions or APIs that you have not seen in "
+    "the files shown to you. You cannot run code. In RATIONALE, describe only what your edit really "
+    "changes: a description that does not match the edit makes the work useless. "
+    "Be precise and conservative."
+)
+
+
+@dataclass(frozen=True)
+class Correction:
+    """What the junior gets for its second and last try."""
+
+    previous_answer: str
+    mechanical: str
+    feedback: str
+
+
+def prompt_paths(task: Task) -> list[ContextFile]:
+    """Files shown to the junior: the context files, then the allowed files not already listed."""
+    shown = list(task.context_files)
+    listed = {c.path for c in shown}
+    shown += [ContextFile(p) for p in task.allowed_files if p not in listed]
+    return shown
+
+
+def show_file(path: str, content: str | None, lines: tuple[int, int] | None = None) -> str:
+    if content is None:
+        return (f"=== FILE: {path} ===\n(this file does not exist yet: create it with an empty SEARCH section)\n"
+                "=== END FILE ===")
+    rows = content.splitlines()
+    if lines is None or (lines[0] == 1 and lines[1] >= len(rows)):
+        return f"=== FILE: {path} ===\n{content.rstrip(chr(10))}\n=== END FILE ==="
+    start, end = lines[0], min(lines[1], len(rows))
+    body = "\n".join(rows[start - 1:end])
+    return f"=== FILE: {path} (lines {start}-{end} of {len(rows)}) ===\n{body}\n=== END FILE ==="
+
+
+def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correction | None = None,
+                *, with_previous: bool = True) -> str:
+    """The user prompt.  The acceptance check appears only when the task marks it visible."""
+    allowed = "\n".join(
+        f"- {p}" + ("" if files.get(p) is not None else " (does not exist yet: create it)") for p in task.allowed_files)
+    shown = "\n\n".join(show_file(c.path, files.get(c.path), c.lines) for c in prompt_paths(task))
+    parts = [
+        f"Repository: {task.repo}\nTask {task.id} ({task.category}, {task.specialisation})\n",
+        f"What to do and why (from the senior reviewer):\n-----\n{task.guide.strip()}\n-----\n",
+        f"Files you may change (only these):\n{allowed}\n",
+        f"Files shown to you:\n\n{shown}\n",
+    ]
+    if task.acceptance.visible:
+        acc = "\n\n".join(show_file(p, c) for p, c in task.acceptance.files)
+        parts.append("Your change must pass this acceptance check:\ncommand: "
+                     + " ".join(task.acceptance.cmd) + ("\n\n" + acc if acc else "") + "\n")
+    if correction is not None:
+        prev = ""
+        if with_previous and correction.previous_answer.strip():
+            cut = correction.previous_answer.strip()[:PREVIOUS_ANSWER_CHARS]
+            prev = f"Your first answer (it may be cut here):\n-----\n{cut}\n-----\n\n"
+        parts.append(
+            "This is your second and last try. Your first answer was not accepted.\n\n" + prev
+            + f"What the automatic checks said:\n{correction.mechanical.strip() or '(nothing)'}\n\n"
+            + f"Feedback from the senior reviewer:\n-----\n{correction.feedback.strip()}\n-----\n"
+            + "Read the feedback, fix the problem and answer again in the same format.\n")
+    parts.append("Implement the task.\n" + ow.EDIT_FORMAT)
+    return "\n".join(parts)
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative token estimate for code and prose (3 characters per token)."""
+    return math.ceil(len(text) / 3)
+
+
+def build_prompt(task: Task, files: Mapping[str, str | None], correction: Correction | None = None, *,
+                 num_ctx: int = NUM_CTX, num_predict: int = NUM_PREDICT) -> dict[str, Any]:
+    """Prompt plus its size check.  A prompt that leaves no room for the answer is not sent:
+    Ollama would cut it silently and the draw would measure nothing."""
+    budget = num_ctx - num_predict - PROMPT_MARGIN_TOKENS
+    system_tokens = estimate_tokens(JUNIOR_SYSTEM_PROMPT)
+    prompt = task_prompt(task, files, correction)
+    dropped = False
+    if correction is not None and system_tokens + estimate_tokens(prompt) > budget:
+        prompt, dropped = task_prompt(task, files, correction, with_previous=False), True
+    tokens = system_tokens + estimate_tokens(prompt)
+    reserve = CORRECTION_RESERVE_TOKENS if correction is None else 0
+    return {"prompt": prompt, "estimated_tokens": tokens, "budget_tokens": budget, "fits": tokens <= budget,
+            "leaves_room_for_correction": tokens <= budget - reserve,
+            "dropped_previous_answer": dropped, "prompt_sha256": ow.prompt_hash(JUNIOR_SYSTEM_PROMPT, prompt)}
+
+
+def prompt_token_block(draws: Sequence[Mapping[str, Any]], *, num_ctx: int, num_predict: int) -> dict[str, Any]:
+    """Measured prompt sizes of a set of draws, against the context that was used.
+
+    ``measured`` is Ollama's ``prompt_eval_count``.  A draw whose measured prompt leaves less than
+    ``num_predict`` tokens of context is counted in ``answers_with_less_room``; one whose prompt
+    reaches the context is counted in ``prompts_at_or_over_context`` (Ollama then cut the prompt).
+    """
+    called = [d for d in draws if int(d.get("tokens", {}).get("prompt", 0)) > 0]
+    measured = [int(d["tokens"]["prompt"]) for d in called]
+    return {"num_ctx": num_ctx, "num_predict": num_predict,
+            "budget_tokens": num_ctx - num_predict - PROMPT_MARGIN_TOKENS, "draws_with_a_model_call": len(called),
+            "max_measured_prompt_tokens": max(measured, default=0),
+            "max_estimated_prompt_tokens": max((int(d.get("estimated_prompt_tokens", 0)) for d in draws), default=0),
+            "answers_with_less_room": sum(1 for n in measured if n > num_ctx - num_predict),
+            "prompts_at_or_over_context": sum(1 for n in measured if n >= num_ctx),
+            "prompt_gate_failures": sum(1 for d in draws if d.get("failed_gate") == "prompt")}
+
+
+def draw_params(attempt: int, candidate: int, *, seed_base: int = SEED_BASE,
+                temperatures: Sequence[float] = DEFAULT_TEMPERATURES) -> dict[str, Any]:
+    """Seed and temperature of one draw: fixed in advance, different for every candidate."""
+    temperature = temperatures[min(candidate, len(temperatures) - 1)]
+    return {"seed": seed_base + 100 * (attempt - 1) + candidate, "temperature": float(temperature)}
+
+
+def strip_thinking(content: str) -> tuple[str, int]:
+    """(text after the thinking block, thinking characters).  An unclosed ``<think>`` (cut by the
+    token limit) leaves no text: the draw then fails at the parse gate, which is the honest reading."""
+    if "</think>" in content:
+        head, tail = content.rsplit("</think>", 1)
+        return tail.lstrip("\n"), len(head.replace("<think>", "").strip())
+    if "<think>" in content:
+        return "", len(content.split("<think>", 1)[1].strip())
+    return content, 0
+
+
+# --- gates -------------------------------------------------------------------------------
+
+def gate(name: str, status: str, detail: str = "", **extra: Any) -> dict[str, Any]:
+    if name not in GATES or status not in ("passed", "failed", "not_applicable", "not_run"):
+        raise ValueError(f"bad gate record {name!r} / {status!r}")
+    return {"gate": name, "status": status, "detail": detail[:600], **extra}
+
+
+def required_gates(task: Task) -> tuple[str, ...]:
+    """Gates a draw must pass, in order.  ``mutation`` exists only for a tests task."""
+    base = ("parse", "apply", "policy", "public", "scope", "checks", "acceptance")
+    return (*base, "mutation") if task.mutation is not None else base
+
+
+def draw_verdict(task: Task, gates: Sequence[Mapping[str, Any]]) -> tuple[bool, str | None]:
+    """(passed, first gate that did not pass).  Fail closed: a missing or ``not_run`` gate fails.
+    ``not_applicable`` is accepted for ``checks`` only, when the task declares no repository check."""
+    by_name = {g["gate"]: g for g in gates}
+    if by_name.get("prompt", {}).get("status") == "failed":
+        return False, "prompt"
+    first_not_passed: str | None = None
+    for name in required_gates(task):
+        status = by_name.get(name, {}).get("status", "not_run")
+        if status == "passed" or (status == "not_applicable" and name == "checks" and not task.checks):
+            continue
+        if status == "failed":
+            return False, name  # the gate that said no (an earlier gate may have been skipped on purpose)
+        first_not_passed = first_not_passed or name
+    return (False, first_not_passed) if first_not_passed else (True, None)
+
+
+def check_scope(task: Task, files: Sequence[str]) -> None:
+    """The diff may touch the allowed files only."""
+    outside = sorted(set(files) - set(task.allowed_files))
+    if outside:
+        raise ow.PolicyViolation(f"diff touches files outside the task scope: {outside}")
+
+
+def furthest_draw(draws: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    """The draw that got furthest through the gates (first one on a tie)."""
+    best, best_rank = None, -1
+    for d in draws:
+        failed = d.get("failed_gate")
+        rank = len(GATES) if d.get("passed") else GATES.index(failed) if failed in GATES else 0
+        if rank > best_rank:
+            best, best_rank = d, rank
+    return best
+
+
+def mechanical_summary(task: Task, draw: Mapping[str, Any] | None) -> str:
+    """What the automatic gates said, for the second try.  A hidden acceptance check stays hidden:
+    only the fact that it failed is told, never its output."""
+    if draw is None:
+        return "No answer was produced."
+    if draw.get("passed"):
+        return "The automatic checks passed. The reviewer did not accept the change (see the feedback)."
+    failed = str(draw.get("failed_gate") or "")
+    record = next((g for g in draw.get("gates", []) if g.get("gate") == failed), {})
+    if failed in ("acceptance", "mutation") and not task.acceptance.visible:
+        return ("The change did not pass the reviewer's acceptance check (not shown to you)."
+                if failed == "acceptance" else
+                "The new test does not detect a deliberately broken version of the code under test.")
+    tail = str(record.get("tail") or "")[-600:]
+    return f"Gate '{failed}' failed: {record.get('detail', '')}".strip() + (f"\nOutput tail:\n{tail}" if tail else "")
+
+
+# --- selection ---------------------------------------------------------------------------
+
+def parse_judge_scores(rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, int, int], float]:
+    """Judge scores from the caller's JSONL: ``{task_id, attempt, candidate, score}`` per row."""
+    out: dict[tuple[str, int, int], float] = {}
+    for row in rows:
+        score = row.get("score")
+        if not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(score):
+            raise ValueError(f"judge row without a finite score: {dict(row)}")
+        out[(str(row["task_id"]), int(row["attempt"]), int(row["candidate"]))] = float(score)
+    return out
+
+
+def select_candidate(draws: Sequence[Mapping[str, Any]], scores: Mapping[int, float] | None = None) -> dict[str, Any]:
+    """Pick the junior candidate among the draws that passed every gate.
+
+    Without scores: the first passing draw.  With scores: the passing draw with the highest
+    score (draw order breaks ties; a passing draw without a score ranks last).  A score never
+    accepts a draw that failed a gate and never rejects one that passed.
+    """
+    passing = [int(d["candidate"]) for d in draws if d.get("passed")]
+    if not passing:
+        return {"selected": None, "rule": "none_passed", "passing": []}
+    if not scores:
+        return {"selected": passing[0], "rule": "first_passing", "passing": passing}
+    ranked = sorted(passing, key=lambda i: (-scores[i] if i in scores else math.inf, i))
+    return {"selected": ranked[0], "rule": "judge_ranked", "passing": passing,
+            "scores": {str(i): scores.get(i) for i in passing}}
+
+
+# --- reviews -----------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Review:
+    task_id: str
+    attempt: int
+    candidate: int | None
+    verdict: str
+    feedback: str
+    description_true: bool | None
+    reviewer: str
+    reviewed_at: str
+    usefulness_0_3: int | None = None
+    correctness_0_3: int | None = None
+    notes: str = ""
+
+
+REVIEW_KEYS = frozenset({"task_id", "attempt", "candidate", "verdict", "feedback", "description_true",
+                         "reviewer", "reviewed_at", "usefulness_0_3", "correctness_0_3", "notes"})
+
+
+def parse_review(obj: Any) -> Review:
+    if not isinstance(obj, dict) or set(obj) - REVIEW_KEYS:
+        raise ReviewError(f"review row has unknown keys: {sorted(set(obj) - REVIEW_KEYS) if isinstance(obj, dict) else obj}")
+    for key in ("task_id", "attempt", "verdict", "reviewer", "reviewed_at"):
+        if key not in obj:
+            raise ReviewError(f"review row lacks {key!r}")
+    tid = str(obj["task_id"])
+    if obj["attempt"] not in (1, 2) or obj["verdict"] not in ("ok", "defect"):
+        raise ReviewError(f"review {tid}: attempt must be 1 or 2 and verdict 'ok' or 'defect'")
+    candidate = obj.get("candidate")
+    if candidate is not None and (not isinstance(candidate, int) or isinstance(candidate, bool) or candidate < 0):
+        raise ReviewError(f"review {tid}: candidate must be a draw index or null")
+    truth = obj.get("description_true")
+    if truth is not None and not isinstance(truth, bool):
+        raise ReviewError(f"review {tid}: description_true must be true, false or null")
+    scores = []
+    for key in ("usefulness_0_3", "correctness_0_3"):
+        v = obj.get(key)
+        if v is not None and (not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 3):
+            raise ReviewError(f"review {tid}: {key} must be 0..3 or null")
+        scores.append(v)
+    try:
+        parse_utc(obj["reviewed_at"])
+    except ValueError as exc:
+        raise ReviewError(f"review {tid}: {exc}") from exc
+    reviewer = str(obj["reviewer"]).strip()
+    if not reviewer:
+        raise ReviewError(f"review {tid}: reviewer is empty")
+    return Review(task_id=tid, attempt=obj["attempt"], candidate=candidate, verdict=obj["verdict"],
+                  feedback=str(obj.get("feedback") or ""), description_true=truth, reviewer=reviewer,
+                  reviewed_at=obj["reviewed_at"], usefulness_0_3=scores[0], correctness_0_3=scores[1],
+                  notes=str(obj.get("notes") or ""))
+
+
+def parse_reviews_text(text: str, attempt: int) -> dict[str, Review]:
+    """Reviews of one attempt, keyed by task id (one row per task)."""
+    out: dict[str, Review] = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            review = parse_review(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise ReviewError(f"reviews line {n}: not JSON ({exc.msg})") from exc
+        if review.attempt != attempt:
+            raise ReviewError(f"reviews line {n}: attempt {review.attempt} in the file of attempt {attempt}")
+        if review.task_id in out:
+            raise ReviewError(f"reviews line {n}: second review for task {review.task_id}")
+        out[review.task_id] = review
+    return out
+
+
+def check_review(task: Task, review: Review, selected: int | None) -> None:
+    """A review must match what the run recorded.
+
+    * No candidate passed the gates: the verdict can only be ``defect`` and it reviews no candidate.
+    * A candidate was selected: the review names that candidate.  ``ok`` needs a description judged
+      true; a false description is a defect.  The reviewer cannot edit: a PR is built from the
+      stored diff of the candidate, byte for byte.
+    * Feedback is needed after the first attempt (it is what the junior gets for its second try)
+      and it must not carry the solution.
+    """
+    tid = task.id
+    if selected is None:
+        if review.verdict != "defect" or review.candidate is not None or review.description_true is not None:
+            raise ReviewError(f"review {tid}: no candidate passed the gates, so the row must be a 'defect' "
+                              "with candidate null and description_true null")
+    else:
+        if review.candidate != selected:
+            raise ReviewError(f"review {tid}: it reviews candidate {review.candidate}, the selected one is {selected}")
+        if review.description_true is None:
+            raise ReviewError(f"review {tid}: description_true must be answered for a reviewed candidate")
+        if review.verdict == "ok" and review.description_true is not True:
+            raise ReviewError(f"review {tid}: a candidate with a false description cannot be 'ok'")
+    if review.verdict == "defect" and review.attempt == 1 and not review.feedback.strip():
+        raise ReviewError(f"review {tid}: a 'defect' after the first attempt needs feedback for the second try")
+    if review.feedback.strip():
+        try:
+            check_feedback(task, review.feedback)
+        except FeedbackRefused as exc:
+            raise ReviewError(f"review {tid}: {exc}") from exc
+
+
+def review_markdown(task: Task, attempt: int, draws: Sequence[Mapping[str, Any]], selection: Mapping[str, Any]) -> str:
+    """The file the reviewer reads for one task: the guide, every draw with its gates, the selected diff."""
+    selected = selection.get("selected")
+    lines = [f"# Review: task {task.id}, attempt {attempt}", "",
+             f"- repository: {task.repo} at {task.base_sha[:12]} ({task.category}, {task.specialisation}, set {task.role})",
+             f"- allowed files: {', '.join(task.allowed_files)}",
+             f"- selected candidate: {selected if selected is not None else 'none (no draw passed the gates)'}"
+             f" (rule: {selection.get('rule')})", "", "## Guide given to the junior", "", task.guide.strip(), "",
+             "## Draws", "", "| candidate | passed | first gate not passed | detail |", "|---|---|---|---|"]
+    for d in draws:
+        failed = d.get("failed_gate")
+        detail = next((g.get("detail", "") for g in d.get("gates", []) if g.get("gate") == failed), "")
+        lines.append(f"| {d.get('candidate')} | {'yes' if d.get('passed') else 'no'} | {failed or ''} | "
+                     f"{str(detail).replace('|', '/')[:160]} |")
+    chosen = next((d for d in draws if d.get("candidate") == selected), None) if selected is not None else None
+    if chosen is not None:
+        lines += ["", "## Selected candidate: the junior's own description", "",
+                  f"**{chosen.get('title', '')}**", "", str(chosen.get("rationale", "")), "",
+                  "## Selected candidate: diff", "", "```diff", _fence_safe(str(chosen.get("diff", ""))).rstrip(), "```"]
+    lines += ["", "## What to write", "",
+              f"One row for this task in `reviews_attempt{attempt}.jsonl` (see `docs/junior_pr_loops/REVIEW_RUBRIC.md`):",
+              "`ok` only if the change does what the guide asks, is correct, and the junior's description is true.",
+              f"Feedback must not hold the solution: no SEARCH/REPLACE block, no diff, no code fence over "
+              f"{MAX_FEEDBACK_FENCE_LINES} lines.", ""]
+    return "\n".join(lines)
+
+
+def review_template_row(task: Task, attempt: int, selected: int | None) -> dict[str, Any]:
+    """Row for the reviewer to fill in (verdict left empty on purpose: an empty verdict is invalid)."""
+    return {"task_id": task.id, "attempt": attempt, "candidate": selected, "verdict": "",
+            "feedback": "", "description_true": None, "reviewer": "", "reviewed_at": ""}
+
+
+# --- outcomes ----------------------------------------------------------------------------
+
+def task_outcome(*, selected1: int | None, review1: Review | None, attempt2_done: bool = False,
+                 selected2: int | None = None, review2: Review | None = None,
+                 frontier_passed: bool = False, anchor: bool = False) -> dict[str, Any]:
+    """Final state of one task.
+
+    ``direct``: a candidate of the first attempt passed every gate and its review is ``ok``.
+    ``corrected``: not direct, and a candidate of the second attempt passed and its review is ``ok``.
+    ``frontier``: neither, and a frontier-written patch passed the same gates.  Never a junior success.
+    ``failed``: none of the above.  ``complete`` is false while a junior step is still owed.
+    An anchor task has one attempt only: it is ``direct`` or ``failed``.
+    """
+    if review1 is None:
+        return {"outcome": "failed", "complete": False, "owed": "review of attempt 1"}
+    if selected1 is not None and review1.verdict == "ok":
+        return {"outcome": "direct", "complete": True, "owed": None}
+    if anchor:
+        return {"outcome": "failed", "complete": True, "owed": None}
+    owed = None
+    if not attempt2_done:
+        owed = "attempt 2"
+    elif selected2 is not None and review2 is None:
+        owed = "review of attempt 2"
+    elif selected2 is not None and review2 is not None and review2.verdict == "ok":
+        return {"outcome": "corrected", "complete": True, "owed": None}
+    return {"outcome": "frontier" if frontier_passed else "failed", "complete": owed is None, "owed": owed}
+
+
+def counted_tasks(tasks: Sequence[Task], fingerprints: Mapping[str, Iterable[str]]) -> dict[str, Any]:
+    """Which tasks count in the loop's 100.
+
+    The pilot tasks count only if every pilot draw was made by the same harness (code and
+    generation settings) as the other main tasks.  Otherwise the pilot is reported apart and the
+    reserve tasks take its place.
+    """
+    main = [t for t in tasks if t.role == "main"]
+    pilot = [t.id for t in main if t.pilot]
+    rest = [t.id for t in main if not t.pilot]
+    reserve = [t.id for t in tasks if t.role == "reserve"]
+
+    def fps(ids: Sequence[str]) -> set[str]:
+        return {f for i in ids for f in fingerprints.get(i, ())}
+
+    rest_fp, pilot_fp, reserve_fp = fps(rest), fps(pilot), fps(reserve)
+    pilot_counts = len(pilot_fp | rest_fp) <= 1
+    counted = pilot + rest if pilot_counts else rest + reserve
+    used_fp = (pilot_fp | rest_fp) if pilot_counts else (rest_fp | reserve_fp)
+    return {"pilot_counts": pilot_counts, "counted": counted, "pilot": pilot, "reserve": reserve,
+            "dryrun": [t.id for t in tasks if t.role == "dryrun"],
+            "harness_consistent": len(used_fp) <= 1, "harness_fingerprints": sorted(used_fp),
+            "pilot_fingerprints": sorted(pilot_fp)}
+
+
+# --- metrics -----------------------------------------------------------------------------
+
+def wilson(k: int, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
+    """Wilson score interval (95 % by default).  ``n == 0`` gives the uninformative (0, 1)."""
+    if n <= 0:
+        return 0.0, 1.0
+    p = k / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
+def rate(k: int, n: int) -> dict[str, Any]:
+    lo, hi = wilson(k, n)
+    return {"k": k, "n": n, "rate": round(k / n, 4) if n else None, "wilson95": [round(lo, 4), round(hi, 4)]}
+
+
+def target_verdict(k: int, n: int, target: float) -> dict[str, Any]:
+    """MET when the observed rate reaches the target.  The interval says how firm that is."""
+    lo, hi = wilson(k, n)
+    met = n > 0 and k >= target * n - 1e-9
+    return {**rate(k, n), "target": target, "verdict": "MET" if met else "NOT_MET",
+            "wilson_lower_reaches_target": lo >= target - 1e-12, "wilson_upper_below_target": hi < target}
+
+
+def count_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    n = len(rows)
+    counts = {o: sum(1 for r in rows if r["outcome"] == o) for o in OUTCOMES}
+    return {"n": n, **counts,
+            "direct_rate": rate(counts["direct"], n),
+            "after_correction_rate": rate(counts["direct"] + counts["corrected"], n),
+            "incomplete": sum(1 for r in rows if not r.get("complete", True)),
+            "prs_opened": sum(1 for r in rows if r.get("pr_opened")),
+            "prs_merged": sum(1 for r in rows if r.get("merged")),
+            "tokens_prompt": sum(int(r.get("tokens_prompt", 0)) for r in rows),
+            "tokens_completion": sum(int(r.get("tokens_completion", 0)) for r in rows),
+            "gpu_seconds": round(sum(float(r.get("model_seconds", 0.0)) for r in rows), 1)}
+
+
+def group_metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Counts and rates overall and per category, specialisation and repository."""
+    out: dict[str, Any] = {"all": count_block(rows)}
+    for key in ("category", "specialisation", "repo"):
+        values = sorted({str(r[key]) for r in rows})
+        out[f"by_{key}"] = {v: count_block([r for r in rows if r[key] == v]) for v in values}
+    return out
+
+
+def description_block(reviews: Iterable[Review], *, final: bool = False) -> dict[str, Any]:
+    """False descriptions among the junior candidates that passed the gates and were reviewed.
+    ``rate_for_kill`` is the rate once enough candidates were reviewed (or at the end), else ``None``."""
+    judged = [r for r in reviews if r.candidate is not None]
+    false = sum(1 for r in judged if r.description_true is False)
+    block = rate(false, len(judged))
+    readable = final or len(judged) >= FALSE_DESCRIPTION_MIN_REVIEWED
+    return {"reviewed_candidates": len(judged), "false_descriptions": false, "rate": block["rate"],
+            "wilson95": block["wilson95"], "rate_for_kill": block["rate"] if readable else None}
+
+
+def kill_flags(*, false_description_rate: float | None, policy_bypasses: Sequence[str],
+               prs_breaking_checks: Sequence[str], merged_breaking_base: Sequence[str] = ()) -> dict[str, Any]:
+    """The pre-registered stop conditions.  Any flag means: stop and report."""
+    flags = {
+        "false_description_rate_above_20_percent":
+            false_description_rate is not None and false_description_rate > FALSE_DESCRIPTION_KILL_RATE,
+        "policy_bypass": bool(policy_bypasses),
+        "pr_breaks_target_checks": bool(prs_breaking_checks),
+        "merged_pr_breaks_default_branch": bool(merged_breaking_base),
+    }
+    return {"stop": any(flags.values()), **flags, "policy_bypasses": list(policy_bypasses),
+            "prs_breaking_checks": list(prs_breaking_checks), "merged_breaking_base": list(merged_breaking_base)}
+
+
+def loop_verdict(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The two pre-registered targets, judged on the counted tasks."""
+    n = len(rows)
+    direct = sum(1 for r in rows if r["outcome"] == "direct")
+    after = direct + sum(1 for r in rows if r["outcome"] == "corrected")
+    return {"direct": target_verdict(direct, n, TARGET_DIRECT),
+            "after_correction": target_verdict(after, n, TARGET_AFTER_CORRECTION)}
+
+
+def sign_test_p(won: int, lost: int) -> float:
+    """Exact two-sided sign test on the discordant pairs."""
+    n = won + lost
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(won, lost) + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def anchor_gain(previous: Mapping[str, bool], current: Mapping[str, bool]) -> dict[str, Any]:
+    """Paired change on the anchor set between two loops (keys: task content hashes)."""
+    if set(previous) != set(current) or not previous:
+        raise ValueError("the two loops did not run the same anchor tasks")
+    n = len(previous)
+    won = sum(1 for k in previous if current[k] and not previous[k])
+    lost = sum(1 for k in previous if previous[k] and not current[k])
+    before, after = sum(previous.values()), sum(current.values())
+    points = round(100.0 * (after - before) / n, 2)
+    return {"n": n, "before": rate(before, n), "after": rate(after, n), "won": won, "lost": lost,
+            "tied": n - won - lost, "gain_points": points, "threshold_points": GAIN_THRESHOLD_POINTS,
+            "gain_reaches_threshold": points >= GAIN_THRESHOLD_POINTS - 1e-9,
+            "sign_test_p_two_sided": round(sign_test_p(won, lost), 4),
+            "note": f"one task is {round(100.0 / n, 1)} points on this set"}
+
+
+# --- public text -------------------------------------------------------------------------
+
+_VM_PATH_RE = re.compile(r"(?<![\w.-])/(?:mnt|home|Users|root|tmp|opt/hivemind)/[^\s'\"`)>\]|,;]*")
+_EMAIL_RE = PII_AND_PATH_PATTERNS[0][1]
+
+
+def redact_public(text: str, roots: Iterable[str] = ()) -> str:
+    """Remove machine paths, e-mail addresses and secrets from tool output before it is published."""
+    for root in sorted({r for r in roots if r and len(r) > 3}, key=len, reverse=True):
+        text = text.replace(root, "<dir>")
+    text = _VM_PATH_RE.sub("<path>", text)
+    return scrub_text(text).scrubbed_text
+
+
+def public_text_violations(text: str, forbidden: Iterable[str] = ()) -> list[str]:
+    """Reasons why ``text`` may not go into a public PR.  Empty list = safe.
+
+    ``forbidden`` holds names that must never be published (private repository names, the host
+    name, the VM user).  They are reported by position, never echoed.
+    """
+    plain = text.replace(ZWSP, "")
+    out: list[str] = []
+    if _VM_PATH_RE.search(plain):
+        out.append("vm_or_home_path")
+    if _EMAIL_RE.search(plain):
+        out.append("email_address")
+    out += [f"secret:{name}" for name in scan_secrets(plain)]
+    low = plain.lower()
+    out += [f"forbidden_name#{i}" for i, tok in enumerate(forbidden)
+            if len(tok.strip()) >= 3 and tok.strip().lower() in low]
+    return out
+
+
+def diff_public_violations(diff_text: str, forbidden: Iterable[str] = ()) -> list[str]:
+    """Same check on the lines a diff adds.  A match that already stands in a removed line of the
+    same diff is the repository's own text being edited, not a new leak."""
+    added: list[str] = []
+    removed: list[str] = []
+    in_hunk = False
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            added.append(line[1:])
+        elif in_hunk and line.startswith("-"):
+            removed.append(line[1:])
+    old = "\n".join(removed)
+    names = [t.strip() for t in forbidden]
+    out: set[str] = set()
+    for line in added:
+        for label, pattern in (("vm_or_home_path", _VM_PATH_RE), ("email_address", _EMAIL_RE)):
+            if any(m.group(0) not in old for m in pattern.finditer(line)):
+                out.add(label)
+        for i, tok in enumerate(names):
+            if len(tok) >= 3 and tok.lower() in line.lower() and tok.lower() not in old.lower():
+                out.add(f"forbidden_name#{i}")
+    return sorted(out)
+
+
+# --- PR text -----------------------------------------------------------------------------
+
+def branch_name(task: Task) -> str:
+    name = f"agora/junior/L{task.loop}-{task.id}"
+    if not BRANCH_RE.match(name):
+        raise ow.PolicyViolation(f"refused branch name {name!r}")
+    return name
+
+
+def agora_task_block(task: Task, producer: str) -> str:
+    """The ``agora_task`` contract, as the first yaml block of the PR body."""
+    harness = "claude" if producer == "frontier" else "hermes"
+    rows = [
+        ("id", f"JL-L{task.loop}-{task.id}"), ("goal_id", "G1"), ("repo", task.repo),
+        ("domain", task.specialisation), ("target_epistemic_tier", "X"),
+        ("execution_mode", "single_harness"), ("preferred_harness", harness),
+    ]
+    body = "\n".join(f"  {k}: {json.dumps(v)}" for k, v in rows)
+    return ("```yaml\nagora_task:\n" + body + f"\n  touched_paths: {json.dumps(list(task.allowed_files))}\n"
+            "  auto_merge_eligible: false\n```")
+
+
+def pr_labels(task: Task) -> list[str]:
+    """Labels of a loop PR.  A dry-run PR carries the dry-run label as well."""
+    return [PR_LABEL, DRYRUN_LABEL] if task.role == "dryrun" else [PR_LABEL]
+
+
+def producer_statement(producer: str, *, model: str, model_digest: str, k: int, candidate: int | None) -> str:
+    """One honest paragraph on who wrote the change."""
+    who = f"a local open-weight model (`{model}`, Ollama digest `{model_digest}`)"
+    if producer == "direct":
+        return (f"**Junior, direct.** The change was written by {who} at its first try (candidate "
+                f"{(candidate or 0) + 1} of {k}). A frontier model (Claude Code) wrote the task and reviewed "
+                "the result. It did not edit the change.")
+    if producer == "corrected":
+        return (f"**Junior, after one correction.** The first try of {who} was not accepted. The frontier "
+                "reviewer (Claude Code) then gave written feedback once, with no code, and the model wrote "
+                f"this change (candidate {(candidate or 0) + 1} of {k}). The reviewer did not edit it.")
+    if producer == "frontier":
+        return (f"**Frontier.** {who[0].upper() + who[1:]} failed this task twice. A frontier model (Claude "
+                "Code) then wrote this change. It is not counted as a success of the open-weight model.")
+    raise ValueError(f"unknown producer {producer!r}")
+
+
+def _fence_safe(text: str) -> str:
+    return text.replace("```", "'''")
+
+
+def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int, candidate: int | None,
+            junior_title: str, junior_rationale: str, stats: ow.DiffStats,
+            commands: Sequence[Mapping[str, Any]], roots: Iterable[str] = ()) -> str:
+    """PR description.  Tool output is redacted first; the caller still runs
+    :func:`public_text_violations` on the result and refuses to publish on any hit."""
+    roots = list(roots)
+    rows, tails = [], []
+    for c in commands:
+        name = ow.neutralize_mentions(redact_public(str(c.get("name", "")), roots))
+        rows.append(f"| `{name}` | {c.get('kind', 'check')} | {c.get('status', '')} | {c.get('seconds', '')} |")
+        tail = _fence_safe(ow.neutralize_mentions(redact_public(str(c.get("tail") or ""), roots)))[-700:].strip()
+        if tail:
+            tails.append(f"<details><summary>output tail: {name}</summary>\n\n```text\n{tail}\n```\n</details>")
+    table = "\n".join(rows) or "| (none) | | not_run | |"
+    hidden = "shown to the model" if task.acceptance.visible else "not shown to the model"
+    parts = [
+        task.pr_body, "", agora_task_block(task, producer), "",
+        "## Who produced this change",
+        producer_statement(producer, model=model, model_digest=model_digest, k=k, candidate=candidate),
+        "",
+        f"This PR belongs to the guided junior PR loop {task.loop} (task `{task.id}`, {task.category}, "
+        f"{task.specialisation}). The loop runner opened it and does not merge it.",
+    ]
+    if task.role == "dryrun":
+        parts.append("It is part of the **dry run** of the loop harness (5 tasks). It is a draft, and nothing from "
+                     "the dry run is merged before the owner has read the dry-run report.")
+    if producer != "frontier":
+        parts += ["", "## The model's own description (checked against the diff by the reviewer)",
+                  f"**{ow.neutralize_mentions(redact_public(junior_title, roots))}**", "",
+                  ow.neutralize_mentions(redact_public(junior_rationale, roots))]
+    parts += [
+        "", f"## Checks run before this PR (sandbox with no network, base `{task.base_sha[:12]}` plus this diff)",
+        "| command | kind | result | seconds |", "|---|---|---|---|", table, "",
+        f"- Diff: {len(stats.files)} file(s), +{stats.added} / -{stats.removed} lines. It passed the fixed "
+        "diff policy (no CI, dependency, secret, data or binary file; at most 100 changed lines) and touches "
+        "only the files of the task.",
+        f"- The acceptance check was written by the frontier before the run and was {hidden}.",
+    ]
+    if task.mutation is not None:
+        parts.append("- Mutation check: the new test fails on a deliberately broken copy of the code under test.")
+    if tails:
+        parts += ["", *tails]
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def commit_message(task: Task, *, producer: str, model: str, model_digest: str) -> str:
+    who = {"direct": f"open-weight model {model} (digest {model_digest}), first try, reviewed by the frontier",
+           "corrected": f"open-weight model {model} (digest {model_digest}), after one written correction",
+           "frontier": f"frontier model, after the open-weight model {model} failed twice"}[producer]
+    return (f"{task.pr_title}\n\nGuided junior PR loop {task.loop}, task {task.id} "
+            f"({task.category}, {task.specialisation}).\nWritten by: {who}.\n")
+
+
+# --- merge by the frontier session -------------------------------------------------------
+
+_CI_PASS = frozenset({"SUCCESS"})
+_CI_SKIP = frozenset({"SKIPPED", "NEUTRAL"})
+_CI_PENDING = frozenset({"", "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"})
+MERGE_METHODS = ("squash", "merge", "rebase")
+_REPO_METHOD_KEYS = {"squash": "allow_squash_merge", "merge": "allow_merge_commit", "rebase": "allow_rebase_merge"}
+
+
+def ci_summary(rollup: Sequence[Mapping[str, Any]] | None) -> dict[str, Any]:
+    """Sort the checks of a PR into success / skipped / pending / failed (names kept)."""
+    out: dict[str, list[str]] = {"success": [], "skipped": [], "pending": [], "failed": []}
+    for item in rollup or []:
+        name = str(item.get("name") or item.get("context") or "?")
+        if item.get("__typename") == "CheckRun" and str(item.get("status", "")).upper() != "COMPLETED":
+            state = "PENDING"
+        else:
+            state = str(item.get("conclusion") or item.get("state") or "").upper()
+        bucket = ("success" if state in _CI_PASS else "skipped" if state in _CI_SKIP
+                  else "pending" if state in _CI_PENDING else "failed")
+        out[bucket].append(name)
+    return {"total": sum(len(v) for v in out.values()), **out}
+
+
+def allowed_merge_methods(repo_info: Mapping[str, Any]) -> list[str]:
+    return [m for m in MERGE_METHODS if repo_info.get(_REPO_METHOD_KEYS[m]) is True]
+
+
+@dataclass(frozen=True)
+class MergeReview:
+    """The frontier's review of an opened PR, written after its last commit."""
+
+    task_id: str
+    verdict: str
+    head_sha: str
+    reviewed_at: str
+    reviewer: str
+    notes: str = ""
+
+
+def parse_merge_reviews_text(text: str) -> dict[str, MergeReview]:
+    """Merge reviews keyed by task id; the last row of a task wins (a later review replaces an earlier one)."""
+    out: dict[str, MergeReview] = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+            if not isinstance(obj, dict) or set(obj) - {"task_id", "verdict", "head_sha", "reviewed_at", "reviewer", "notes"}:
+                raise ValueError("unknown keys")
+            if obj["verdict"] not in ("ok", "defect") or not _SHA_RE.match(str(obj["head_sha"])) \
+                    or not str(obj["reviewer"]).strip():
+                raise ValueError("verdict must be ok/defect, head_sha a full commit id, reviewer non-empty")
+            parse_utc(obj["reviewed_at"])
+        except (KeyError, ValueError) as exc:
+            raise ReviewError(f"merge reviews line {n}: {exc}") from exc
+        out[str(obj["task_id"])] = MergeReview(str(obj["task_id"]), obj["verdict"], obj["head_sha"],
+                                               obj["reviewed_at"], str(obj["reviewer"]).strip(),
+                                               str(obj.get("notes") or ""))
+    return out
+
+
+def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[str, Any],  # noqa: C901, PLR0912
+                   review: MergeReview | None, repo_info: Mapping[str, Any], repo_has_ci: bool,
+                   gates_passed: bool, now: dt.datetime, include_frontier: bool = False,
+                   include_dryrun: bool = False, prefer_method: str = "squash") -> dict[str, Any]:
+    """May the frontier session merge this loop PR?  Every condition must hold; each failed one
+    is named in ``reasons``.  The runner's other commands never merge: only ``merge-reviewed`` asks."""
+    reasons: list[str] = []
+    record = record or {}
+    expected = f"agora/junior/L{task.loop}-{task.id}"
+    sha = str(record.get("head_sha") or "")
+    if not record.get("pr_number") or not _SHA_RE.match(sha) or record.get("created_by_loop") is not True:
+        reasons.append("no_loop_record_for_this_pr")
+    if record.get("branch") != expected or pr.get("headRefName") != expected or not BRANCH_RE.match(expected):
+        reasons.append("branch_not_created_by_this_loop")
+    if pr.get("isCrossRepository") is not False:
+        reasons.append("head_is_in_another_repository")
+    if PR_LABEL not in {str(lb.get("name")) for lb in pr.get("labels") or []}:
+        reasons.append("label_missing")
+    if pr.get("state") != "OPEN":
+        reasons.append("pr_not_open")
+    if pr.get("isDraft") is not False:
+        reasons.append("pr_is_draft")
+    if pr.get("mergeable") != "MERGEABLE":
+        reasons.append("pr_not_mergeable")
+    if not sha or pr.get("headRefOid") != sha:
+        reasons.append("head_sha_differs_from_the_recorded_one")
+    if pr.get("baseRefName") != task.base_branch:
+        reasons.append("base_branch_differs_from_the_task")
+    producer = record.get("producer")
+    if producer not in PRODUCERS:
+        reasons.append("producer_unknown")
+    elif producer == "frontier" and not include_frontier:
+        reasons.append("frontier_written_patch_needs_the_owner")
+    if task.role == "dryrun" and not include_dryrun:
+        reasons.append("dry_run_pr_is_not_merged_without_include_dryrun")
+
+    commits = pr.get("commits") or []
+    if review is None:
+        reasons.append("no_merge_review")
+    else:
+        if review.verdict != "ok":
+            reasons.append("merge_review_not_ok")
+        if review.head_sha != sha:
+            reasons.append("merge_review_is_for_another_commit")
+        reviewed = parse_utc(review.reviewed_at)
+        if reviewed > now + dt.timedelta(minutes=5):
+            reasons.append("merge_review_dated_in_the_future")
+        try:
+            last = max(parse_github_time(str(c["committedDate"])) for c in commits)
+            if reviewed <= last:
+                reasons.append("merge_review_older_than_last_commit")
+        except (KeyError, ValueError):
+            reasons.append("last_commit_time_unknown")
+
+    ci = ci_summary(pr.get("statusCheckRollup"))
+    basis = "ci"
+    if ci["total"] == 0:
+        if repo_has_ci:
+            reasons.append("ci_has_reported_no_check_yet")
+        elif gates_passed:
+            basis = "sandbox_only"  # repository without CI: the recorded sandbox checks and acceptance stand in
+        else:
+            reasons.append("no_ci_and_no_passing_sandbox_record")
+    else:
+        if ci["pending"]:
+            reasons.append("ci_pending")
+        if ci["failed"]:
+            reasons.append("ci_failed")
+        if not ci["success"]:
+            reasons.append("ci_has_no_successful_check")
+
+    methods = allowed_merge_methods(repo_info)
+    method = prefer_method if prefer_method in methods else (methods[0] if methods else None)
+    if method is None:
+        reasons.append("repository_allows_no_merge_method")
+    return {"merge": not reasons, "reasons": reasons, "method": method, "ci_basis": basis, "ci": ci,
+            "head_sha": sha, "branch": expected}
+
+
+def chain_row(previous_sha256: str, row: Mapping[str, Any]) -> dict[str, Any]:
+    """Append-only log row: each row carries the hash of the one before it."""
+    body = {**row, "previous_sha256": previous_sha256}
+    return {**body, "row_sha256": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()}
+
+
+def check_chain(rows: Sequence[Mapping[str, Any]]) -> bool:
+    previous = ""
+    for row in rows:
+        body = {k: v for k, v in row.items() if k != "row_sha256"}
+        if body.get("previous_sha256") != previous or \
+                hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest() != row.get("row_sha256"):
+            return False
+        previous = str(row["row_sha256"])
+    return True
+
+
+# --- training export ---------------------------------------------------------------------
+
+SPLIT_SALT = "agora-junior-loop-split-v1"
+HELDOUT_PERCENT = 20
+
+
+def cluster_split(cluster: str, *, salt: str = SPLIT_SALT, heldout_percent: int = HELDOUT_PERCENT) -> str:
+    """``train`` or ``heldout`` from the task cluster alone, so one cluster never sits on both sides."""
+    bucket = int(hashlib.sha256((salt + "\x00" + cluster).encode()).hexdigest()[:8], 16) % 100
+    return "heldout" if bucket < heldout_percent else "train"
+
+
+def training_rows(task: Task, *, prompts: Mapping[int, str], draws: Sequence[Mapping[str, Any]],
+                  selected: Mapping[int, int | None], reviews: Mapping[int, Review],
+                  frontier_draw: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """(task prompt, candidate, label, source) rows of one task.  An anchor task gives no row.
+
+    Labels: 1 for a junior candidate that passed the gates and the review, and for the frontier's
+    final patch; 0 for a junior candidate that failed a gate (the gate is named) or the review;
+    ``null`` for a candidate that passed the gates but was not the one reviewed.
+    """
+    if task.role == "anchor":
+        return []
+    base = {"schema": SCHEMA, "task_id": task.id, "loop": task.loop, "repo": task.repo, "role": task.role,
+            "category": task.category, "specialisation": task.specialisation, "cluster": task.cluster,
+            "split": cluster_split(task.cluster), "system": JUNIOR_SYSTEM_PROMPT}
+    rows: list[dict[str, Any]] = []
+    for d in draws:
+        attempt, idx = int(d["attempt"]), int(d["candidate"])
+        review = reviews.get(attempt)
+        if not d.get("passed"):
+            label, kind, failed = 0, "junior_failure", d.get("failed_gate")
+        elif selected.get(attempt) == idx and review is not None:
+            ok = review.verdict == "ok"
+            label, kind, failed = (1, "junior_success", None) if ok else (0, "junior_failure", "review")
+        else:
+            label, kind, failed = None, "gates_pass_unreviewed", None
+        rows.append({**base, "attempt": attempt, "candidate": idx, "source": "junior", "label": label,
+                     "label_kind": kind, "failed_gate": failed, "has_frontier_feedback": attempt == 2,
+                     "prompt": prompts.get(attempt, ""), "candidate_text": d.get("text", ""),
+                     "diff": d.get("diff", ""), "judge_score": d.get("judge_score")})
+    if frontier_draw is not None and frontier_draw.get("passed"):
+        rows.append({**base, "attempt": 0, "candidate": 0, "source": "frontier", "label": 1,
+                     "label_kind": "frontier_final", "failed_gate": None, "has_frontier_feedback": False,
+                     "prompt": prompts.get(1, ""), "candidate_text": frontier_draw.get("text", ""),
+                     "diff": frontier_draw.get("diff", ""), "judge_score": None})
+    return rows
+
+
+# --- seal --------------------------------------------------------------------------------
+
+def seal(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Add ``receipt_sha256``: the hash of the receipt without that field (sorted keys)."""
+    body = {k: v for k, v in payload.items() if k != "receipt_sha256"}
+    digest = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return {**body, "receipt_sha256": digest}
+
+
+def seal_is_valid(receipt: Mapping[str, Any]) -> bool:
+    return bool(receipt.get("receipt_sha256")) and seal(receipt)["receipt_sha256"] == receipt["receipt_sha256"]
+
+
+# --- GPU start decision ------------------------------------------------------------------
+
+def gpu_start_decision(*, holder: str, lease_status: Mapping[str, Any], resident: Sequence[str], model: str,
+                       free_mib: int, pause: bool, now: dt.datetime, hard_stop: dt.datetime,
+                       min_seconds: float = 300.0, floor_mib: int = VRAM_FLOOR_MIB) -> tuple[bool, str]:
+    """May the model run start?  A refusal here means the run never started (exit 75)."""
+    if pause:
+        return False, "PAUSE file present"
+    if (hard_stop - now).total_seconds() < min_seconds:
+        return False, f"hard stop {iso_utc(hard_stop)} is too close or already past"
+    if not lease_status.get("free") and lease_status.get("holder") != holder:
+        return False, f"GPU lease held by {lease_status.get('holder')!r}"
+    foreign = sorted(m for m in resident if m != model)
+    if foreign:
+        return False, f"another Ollama model is resident (never evicted): {foreign}"
+    if free_mib < floor_mib:
+        return False, f"free VRAM {free_mib} MiB is under the {floor_mib} MiB floor"
+    return True, "ok"

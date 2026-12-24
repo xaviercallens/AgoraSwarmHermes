@@ -23,6 +23,14 @@
 - [ ] Boucle de distillation : tâches résolues par le frontier et vérifiées par GWAYA → données du junior (pré-enregistrer)
 - [ ] Mesurer la part de tâches prises en charge par le junior (cible 20 % à 40 %), en bout de chaîne Hermes
 
+## Boucles de 100 PR guidées (décision du 24/12) — `docs/junior_pr_loops/`
+- [ ] Propriétaire : choisir les 5 dépôts publics, le rythme (heures de GPU) et la répartition maintenance / tests / améliorations
+- [ ] Frontier : inventaire d'environ 130 tâches (guide, fichiers permis, contrôles, test d'acceptation), tirage `draw-sets`, `freeze`, `selfcheck`
+- [ ] Remplir la section 14 du pré-enregistrement (`PREREG_LOOP1.md`) avant tout appel au junior
+- [ ] Pilote de 10 tâches (valide l'outil seulement), puis la boucle 1 et son jeu d'ancrage de 20 tâches
+- [ ] Vérifier sur un vrai dépôt : build Lean / Rust préparé dans le bac à sable, commits sans adresse e-mail acceptés par GitHub
+- [ ] Après la boucle 1 : export d'entraînement, pré-enregistrements du juge et du générateur (`TRAINING_PROTOCOL.md`)
+
 ## Modèle en boucle (décision du 23/12)
 - [ ] Pré-enregistrer la comparaison profondeur fixe + KV terminal contre modèle ordinaire (3 graines chacun, seuils modestes)
 - [ ] Si elle tient : essai à plus grande échelle, puis étude d'un cœur en boucle pour le compagnon junior

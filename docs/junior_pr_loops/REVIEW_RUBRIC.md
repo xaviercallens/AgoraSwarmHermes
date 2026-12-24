@@ -1,0 +1,77 @@
+# Review rubric (guided junior PR loop)
+
+The frontier reviews one candidate per task and per attempt: the one the runner selected.
+The runner writes `reviews/attempt<N>/<task id>.md` (guide, every draw with its gates, the selected
+diff, the junior's own description) and a template `reviews_attempt<N>.template.jsonl`.
+The frontier writes its rows into `reviews_attempt<N>.jsonl`, one JSON object per line.
+
+## The row
+
+```json
+{"task_id": "toy-readme-typo", "attempt": 1, "candidate": 1, "verdict": "ok", "description_true": true,
+ "feedback": "", "reviewer": "claude-code", "reviewed_at": "2026-12-25T09:10:00+00:00",
+ "usefulness_0_3": 1, "correctness_0_3": 3, "notes": ""}
+```
+
+| field | values | rule |
+|---|---|---|
+| `candidate` | the selected draw index, or `null` | `null` only when no draw passed the gates |
+| `verdict` | `ok` or `defect` | see below |
+| `description_true` | `true`, `false`, or `null` | `null` only with `candidate: null` |
+| `feedback` | text | needed for a `defect` at attempt 1; rules below |
+| `reviewed_at` | ISO time ending with `+00:00` | never `Z` |
+| `usefulness_0_3`, `correctness_0_3` | 0 to 3, optional | same scales as `docs/ow_autonomy/RUBRIC.md` |
+
+The runner checks every row against what it recorded. A row that reviews another candidate, or
+says `ok` where no draw passed, stops the next step.
+
+## `ok` means all four
+
+1. The change does what the guide asks, and nothing else.
+2. The change is correct. Passing the gates is not enough: read the diff.
+3. **The junior's title and rationale are true.** Check each statement against the diff.
+   "Fix typo" on a change that fixes no typo is false. A false description is a `defect`
+   (`description_true: false`), even if the change is right.
+4. A maintainer could merge it as it is.
+
+Otherwise the verdict is `defect`.
+
+The reviewer cannot edit the candidate. A PR is built from the stored diff.
+If you would fix it yourself, the verdict is `defect`; your fix goes through the escalation
+(`frontier --patches`) and is counted as frontier work.
+
+## Feedback: say what is wrong, not the answer
+
+The junior gets the feedback once, in the prompt of its second and last try.
+The runner refuses feedback that holds:
+
+- a SEARCH/REPLACE block, or a line of `=======`;
+- a unified diff (`diff --git`, `@@ -`, `--- a/`, `+++ b/`);
+- a code fence longer than **5 lines** (a fence that is never closed counts to the end of the text);
+- more than 2000 characters;
+- a line of 25 characters or more copied from a hidden acceptance file.
+
+Good feedback names the fault and where to look:
+"Your test never calls `sub()`. Call it with two numbers and compare with the expected value."
+Bad feedback is the patch in other words. The rule cannot catch every case; keep to its spirit.
+
+Do not paste the output of a hidden acceptance check. The runner tells the junior only that it failed.
+
+## Merge review (after a PR is open)
+
+A different file, `reviews_merge.jsonl`, read only by `merge-reviewed`:
+
+```json
+{"task_id": "toy-readme-typo", "verdict": "ok", "head_sha": "<40 hex of the PR head>",
+ "reviewed_at": "2026-12-25T10:00:00+00:00", "reviewer": "claude-code", "notes": "CI green, diff as reviewed"}
+```
+
+Write it after the last commit of the PR, for the exact head commit, once you have read the PR as
+GitHub shows it and its CI. The last row of a task wins, so a later `defect` withdraws an earlier `ok`.
+
+## Rules for the reviewer
+
+- Review the anchor set like the rest. Its feedback is never sent to the junior and never exported.
+- Do not change a task, a draw, a selection or a receipt. If a task is badly written, say so in
+  `notes`; it still counts.
+- Merging is not part of the review. See [PLAN.md](PLAN.md), "Merge policy".
