@@ -1,0 +1,6 @@
+#!/bin/bash
+# agora-share for a session that is NOT on the control-center VM: runs scripts/agora_share.py from this clone, AMCP over GCS.
+# Needs AGORA_SHARE_KEY_FILE (see docs/REMOTE_SESSIONS.md). Usage: same as agora-share (inbox | publish | pull).
+R="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+export AGORA_SHARE_TRANSPORT="${AGORA_SHARE_TRANSPORT:-gcs}"
+cd "$R" && exec uv run -q -p 3.11 python "$R/scripts/agora_share.py" "$@"

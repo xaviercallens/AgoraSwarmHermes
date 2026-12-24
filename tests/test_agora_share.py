@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,22 @@ import pytest
 _spec = importlib.util.spec_from_file_location("agora_share", Path(__file__).resolve().parents[1] / "scripts" / "agora_share.py")
 s = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(s)
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path: Path, monkeypatch) -> None:
+    """No test reaches the real broker, gcloud or key: transport is pinned, the key lives in tmp_path."""
+    monkeypatch.setenv("AGORA_CONTROL_ROOT", str(tmp_path))
+    monkeypatch.delenv("AGORA_SHARE_KEY_FILE", raising=False)
+    monkeypatch.delenv("AGORA_SHARE_INBOX", raising=False)
+    monkeypatch.setenv("AGORA_SHARE_TRANSPORT", "kafka")
+    monkeypatch.setattr(s, "on_home_vm", lambda: True)
+
+
+def _signed(secret: bytes, **kw):
+    return s.sign_amcp_event(topic_key=s.TOPIC, event_type="io.hivemind.amcp.dev.share", sender_id=kw.get("sender", "me"),
+                             sender_kind="ai_agent", payload={"kind": "doc", "summary": "s", "files": []}, secret_key=secret,
+                             ttl_s=3600, now_ts=kw.get("at"))
 
 
 def test_refuses_credentials_binaries_and_uploads_nothing(tmp_path: Path, monkeypatch) -> None:
@@ -25,12 +42,10 @@ def test_refuses_credentials_binaries_and_uploads_nothing(tmp_path: Path, monkey
 
 
 def test_only_signed_events_are_listed(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("AGORA_CONTROL_ROOT", str(tmp_path))
-    env = s.sign_amcp_event(topic_key=s.TOPIC, event_type="io.hivemind.amcp.dev.share", sender_id="me", sender_kind="ai_agent",
-                            payload={"kind": "doc", "summary": "s", "files": []}, secret_key=s.key())
+    env = _signed(s.key())
     forged = env.__dict__ | {"sender_id": "other"}
     monkeypatch.setattr(s, "kafka", lambda *a, **k: "\n".join([json.dumps(env.__dict__), json.dumps(forged), "junk"]))
-    assert [e.event_id for e in s.events()] == [env.event_id]
+    assert [e.event_id for e in s.events("kafka")] == [env.event_id]
     assert (tmp_path / "amcp_keys" / "share.key").stat().st_mode & 0o777 == 0o600
 
 
@@ -39,3 +54,133 @@ def test_pull_refuses_foreign_uri(tmp_path: Path) -> None:
                             payload={"files": [{"name": "a.md", "uri": "gs://elsewhere/a.md", "sha256": "0"}]}, secret_key=b"k")
     with pytest.raises(ValueError, match="outside"):
         s.pull(env, tmp_path)
+
+
+# --- key handling for remote sessions -------------------------------------------------------------------------------
+
+def test_remote_session_without_key_fails_and_creates_nothing(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(s, "on_home_vm", lambda: False)
+    with pytest.raises(ValueError, match="secrets versions access"):
+        s.key()
+    assert not (tmp_path / "amcp_keys").exists()
+
+
+def test_key_file_env_is_used_and_never_created(tmp_path: Path, monkeypatch) -> None:
+    kf = tmp_path / "share.key"
+    monkeypatch.setenv("AGORA_SHARE_KEY_FILE", str(kf))
+    with pytest.raises(ValueError, match="does not exist"):
+        s.key()
+    assert not kf.exists()
+    kf.write_text("abc\n")
+    kf.chmod(0o644)
+    with pytest.raises(ValueError, match="chmod 600"):
+        s.key()
+    kf.chmod(0o600)
+    assert s.key() == b"abc"
+    kf.write_text("")
+    with pytest.raises(ValueError, match="empty"):
+        s.key()
+
+
+def test_publish_fails_before_upload_without_key(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(s, "on_home_vm", lambda: False)
+    f = tmp_path / "a.md"
+    f.write_text("fine")
+    calls: list = []
+    monkeypatch.setattr(s.subprocess, "run", lambda *a, **k: calls.append(a))
+    with pytest.raises(ValueError, match="no AMCP share key"):
+        s.publish("me", "doc", "x", [f], "gcs")
+    assert calls == []
+
+
+# --- transport -------------------------------------------------------------------------------------------------------
+
+def test_resolve_transport(tmp_path: Path, monkeypatch) -> None:
+    assert s.resolve_transport("gcs") == "gcs"
+    assert s.resolve_transport(None) == "kafka"  # env pinned by the fixture
+    with pytest.raises(ValueError):
+        s.resolve_transport("smoke")
+    monkeypatch.setattr(s, "KAFKA", tmp_path)  # no kafka tools here
+    assert s.resolve_transport("auto") == "gcs"
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "kafka-console-producer.sh").write_text("")
+    monkeypatch.setattr(s, "check_kafka_broker_ready", lambda host, port: (host, port) == ("127.0.0.1", 9092))
+    assert s.resolve_transport("auto") == "kafka"
+    monkeypatch.setattr(s, "check_kafka_broker_ready", lambda host, port: False)
+    assert s.resolve_transport("auto") == "gcs"
+
+
+class FakeGCS:
+    """Stands in for `gcloud storage` (ls, cp file->gs, cp -I gs->dir)."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, str] = {}
+
+    def __call__(self, args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess:
+        ok = lambda out="", err="": subprocess.CompletedProcess(args, 0, out, err)  # noqa: E731
+        if args[0] == "ls":
+            names = [u for u in self.objects if u.startswith(args[1])]
+            return ok("\n".join(names)) if names else subprocess.CompletedProcess(args, 1, "", "ERROR: One or more URLs matched no objects.")
+        if args[:2] == ["cp", "-I"]:
+            for uri in stdin.split():
+                (Path(args[2]) / uri.rsplit("/", 1)[-1]).write_text(self.objects[uri])
+            return ok()
+        if args[:2] == ["cp", "--no-clobber"]:
+            if args[3] in self.objects:
+                return ok(err=f"Skipping existing destination item (no-clobber): {args[3]}")
+            self.objects[args[3]] = Path(args[2]).read_text()
+            return ok()
+        raise AssertionError(args)
+
+
+def test_gcs_transport_round_trip_verifies_and_orders(tmp_path: Path, monkeypatch) -> None:
+    fake = FakeGCS()
+    monkeypatch.setattr(s, "gcloud", fake)
+    secret = s.key()
+    late, early = _signed(secret, at=2_000_000_000.0), _signed(secret, at=1_900_000_000.0)
+    assert s.write_gcs_event(late) is True
+    s.publish_event(early, "gcs")
+    assert s.write_gcs_event(late) is False  # no-clobber: never overwritten
+    obj = s.event_object(early)
+    assert obj.startswith(s.EVENTS + "/1900000000000_amcp-")
+    assert json.loads(fake.objects[obj]) == early.__dict__  # stored unchanged, one line
+    # a forged body under a plausible name, a junk object and a nested path are all dropped
+    forged = late.__dict__ | {"payload": {"kind": "doc", "summary": "evil", "files": []}}
+    fake.objects[f"{s.EVENTS}/2100000000000_amcp-{'0' * 16}.json"] = json.dumps(forged)
+    fake.objects[f"{s.EVENTS}/2100000000001_amcp-{'1' * 16}.json"] = "not json"
+    fake.objects[f"{s.EVENTS}/x/readme.txt"] = "x"
+    assert [e.event_id for e in s.events("gcs")] == [early.event_id, late.event_id]
+    assert [e.event_id for e in s.events("gcs", since=1_950_000_000.0)] == [late.event_id]
+
+
+def test_gcs_empty_prefix_is_empty_and_other_errors_raise(monkeypatch) -> None:
+    monkeypatch.setattr(s, "gcloud", FakeGCS())
+    assert s.raw_gcs() == []
+    monkeypatch.setattr(s, "gcloud", lambda args, stdin=None: subprocess.CompletedProcess(args, 1, "", "403 denied"))
+    with pytest.raises(RuntimeError, match="403"):
+        s.gcs_names()
+
+
+def test_parse_since() -> None:
+    assert s.parse_since("1700000000") == 1700000000.0
+    assert s.parse_since("2026-12-24") == s.parse_since("2026-12-24T00:00:00+00:00")
+    with pytest.raises(Exception):
+        s.parse_since("yesterday")
+
+
+def test_cli_inbox_and_pull_over_gcs(tmp_path: Path, monkeypatch, capsys) -> None:
+    fake = FakeGCS()
+    monkeypatch.setattr(s, "gcloud", fake)
+    env = _signed(s.key())
+    s.write_gcs_event(env)
+    assert s.main(["--transport", "gcs", "inbox", "--kind", "doc"]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["id"] == env.event_id and row["files"] == []
+    monkeypatch.setenv("AGORA_SHARE_INBOX", str(tmp_path / "in"))
+    assert s.main(["--transport", "gcs", "pull", env.event_id]) == 0
+    assert (tmp_path / "in" / env.event_id).is_dir()
+    assert s.main(["--transport", "gcs", "pull", "amcp-nope"]) == 1
+    monkeypatch.setattr(s, "on_home_vm", lambda: False)
+    (tmp_path / "amcp_keys" / "share.key").unlink()
+    assert s.main(["--transport", "gcs", "inbox"]) == 2
+    assert "secrets versions access" in capsys.readouterr().err

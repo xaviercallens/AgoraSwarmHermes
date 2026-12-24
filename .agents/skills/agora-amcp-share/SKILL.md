@@ -17,6 +17,7 @@ agora-share publish --from agy-<repo> --kind result --summary "one honest line" 
 ```
 - Sender names: `agy-<repo>` for Antigravity (e.g. `agy-quantumcomputing`), `claude-code-hermes` for the Claude Code session of the control center.
 - Publish at the end of a task: results (negative ones too), lessons as `doc`, reusable procedures as `skill`.
+- Sessions on another machine: see the `agora-remote-session` skill and `docs/REMOTE_SESSIONS.md` (AMCP over GCS; PR loop as fallback).
 - Allowed file types: .md .json .jsonl .txt .csv .tsv .yaml .yml .log (no archives, no binaries). Commit anything that must last: the bucket deletes after 90 days.
 
 ## Rules
