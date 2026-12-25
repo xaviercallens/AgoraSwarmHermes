@@ -143,6 +143,12 @@ held by someone else, another Ollama model resident, VRAM under the floor, hard 
 `seal` and `report` take `--dryrun-receipt R`. The receipt then says what changed in the harness since the dry run,
 and the command is refused when a task id of the dry run is in the loop: a dry-run task is never counted.
 
+**Switches of loop 2.** `freeze --switches FILE` (and `validate --switches FILE`) reads a JSON object of switches and
+refuses an unknown one. `freeze` writes them into `tasks.lock.json` with the task file; they cannot change after the
+first model call (`--refreeze` before it). The first model call copies them into `run_config.json`. A run frozen
+without `--switches` has every switch off: the harness of loop 1. The switches of loop 2 are in
+[loop2_switches.json](loop2_switches.json); what each one does: [IMPLEMENTATION_PLAN_LOOP2.md](IMPLEMENTATION_PLAN_LOOP2.md).
+
 ## Launch commands
 
 Use the launcher. It starts the runner inside a capped cgroup

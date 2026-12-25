@@ -60,7 +60,11 @@ No code.
   - Python: the loop-1 causes that the checklist does not name (imports at the top of the file, no `l`, `O` or `I`
     as a name, no trailing white space, `import pytest` when `pytest` is used).
 - The prompt budget checks stay. `build_prompt` reports the tokens the heuristics add; `selfcheck` records them per
-  task. The static size of the added text per language is measured and written here at the end of stage 1.
+  task (`prompt_extras`), and so does every draw.
+- **Measured** (stage 1, estimated tokens at 3 characters per token, the runner's own estimate): the checklist alone
+  adds 173; with the Python conventions 280, Lean 287, Rust 394. Added to the first-attempt prompts that loop 1's
+  `selfcheck.json` recorded for its 130 tasks (read only): the largest goes from 3,167 to 3,447 estimated tokens, under
+  the cap of 4,000 (5,800 minus the 1,800 kept for the correction round); no task goes over.
 
 ### Stage 2: test skeleton and one few-shot example (C2, C5), switches `test_skeleton`, `fewshot`
 - **Skeleton** (tests tasks whose test file does not exist yet): taken mechanically from an existing test file of the

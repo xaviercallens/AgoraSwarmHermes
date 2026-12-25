@@ -672,9 +672,69 @@ def config_fingerprint(code_fingerprint: str, config: Mapping[str, Any]) -> str:
     return hashlib.sha256((code_fingerprint + "\x00" + json.dumps(dict(config), sort_keys=True)).encode()).hexdigest()
 
 
-def freeze_record(tasks_sha256: str, summary: Mapping[str, Any], code_fingerprint: str, now: dt.datetime) -> dict[str, Any]:
-    return {"schema": SCHEMA, "kind": "task_freeze", "tasks_sha256": tasks_sha256, "summary": dict(summary),
-            "harness_code_sha256": code_fingerprint, "frozen_at": iso_utc(now)}
+def freeze_record(tasks_sha256: str, summary: Mapping[str, Any], code_fingerprint: str, now: dt.datetime,
+                  switches: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The lock of a run.  ``switches`` (loop 2 on) is written only when given: a run frozen without it has the
+    lock of loop 1, and every switch reads as off."""
+    record = {"schema": SCHEMA, "kind": "task_freeze", "tasks_sha256": tasks_sha256, "summary": dict(summary),
+              "harness_code_sha256": code_fingerprint, "frozen_at": iso_utc(now)}
+    if switches is not None:
+        record["switches"] = dict(switches)
+        record["switches_sha256"] = switches_sha256(switches)
+    return record
+
+
+# --- switches of a run (loop 2 on) -------------------------------------------------------
+#
+# Every behaviour added for loop 2 is off unless the run's switches say otherwise.  The switches are frozen with
+# the task file (``freeze --switches FILE``, key ``switches`` of ``tasks.lock.json``) and copied into
+# ``run_config.json`` at the first model call.  A run frozen without them (loop 1) has no such key and keeps the
+# harness of loop 1: same prompts, same ``run_config.json``, same gates.  Plan:
+# ``docs/junior_pr_loops/IMPLEMENTATION_PLAN_LOOP2.md``.
+
+class SwitchError(ValueError):
+    """A switch file names an unknown switch or a bad value."""
+
+
+@dataclass(frozen=True)
+class Switches:
+    prompt_heuristics: bool = False  # C1, C3, C4: a final checklist and the conventions of the task's languages
+
+
+LOOP1_SWITCHES = Switches()
+_BOOL_SWITCHES = ("prompt_heuristics",)
+
+
+def parse_switches(obj: Any) -> Switches:
+    """Validate a switch object.  An unknown key is refused: a typo must not become a default."""
+    if not isinstance(obj, Mapping):
+        raise SwitchError("the switches must be a JSON object")
+    known = {f for f in Switches.__dataclass_fields__}
+    unknown = sorted(set(obj) - known)
+    if unknown:
+        raise SwitchError(f"unknown switches: {unknown}")
+    out: dict[str, Any] = {}
+    for name in _BOOL_SWITCHES:
+        if name in obj:
+            if not isinstance(obj[name], bool):
+                raise SwitchError(f"{name} must be true or false")
+            out[name] = obj[name]
+    return Switches(**out)
+
+
+def switches_dict(switches: Switches) -> dict[str, Any]:
+    """Every switch with its value, as written into the lock and into ``run_config.json``."""
+    return {name: getattr(switches, name) for name in sorted(Switches.__dataclass_fields__)}
+
+
+def switches_sha256(switches: Mapping[str, Any]) -> str:
+    return sha256_bytes(json.dumps(dict(switches), sort_keys=True).encode())
+
+
+def switches_from_lock(lock: Mapping[str, Any] | None) -> Switches:
+    """The switches of a frozen run: those of its lock, or every switch off (a run frozen without them)."""
+    raw = (lock or {}).get("switches")
+    return LOOP1_SWITCHES if raw is None else parse_switches(raw)
 
 
 def check_frozen(lock: Mapping[str, Any], tasks_bytes: bytes) -> None:
@@ -824,8 +884,78 @@ def show_file(path: str, content: str | None, ranges: Sequence[Any] | None = Non
     return "\n\n".join(blocks)
 
 
+# --- prompt heuristics (loop 2, switch ``prompt_heuristics``: C1, C3, C4 of LOOP2_PROPOSAL.md) -------------
+#
+# Loop 1 lost most draws to mechanical causes (an unused import, the size, the format, a lint, the edit format),
+# not to reasoning.  These texts name those causes.  They go at the end of the user prompt; the system prompt does
+# not change.
+
+CHECKLIST = (
+    "Before you answer, check each point:\n"
+    "- every name you use is defined in the file or imported;\n"
+    "- no unused import and no unused variable is left;\n"
+    "- the change has at most 100 changed lines;\n"
+    "- there is one FILE: line before EACH SEARCH/REPLACE block, also before a second block for the same file;\n"
+    "- SEARCH is copied character for character from the ORIGINAL file shown above;\n"
+    "- SEARCH is empty for a new file, and REPLACE then holds the whole file;\n"
+    "- no absolute path (a path that starts with /) in code, tests or text.\n")
+
+LANGUAGE_CONVENTIONS = {
+    "rust": (
+        "Rust conventions (rustfmt and clippy run on your change):\n"
+        "- rustfmt: lines of at most 100 characters; a method chain that does not fit on one line is broken before "
+        "each `.`, one call per line; a struct literal stays on one line when it fits;\n"
+        "- clippy, the lints seen most often: loop over the items, not over indexes (`needless_range_loop`); an "
+        "array or a slice instead of `vec![...]` when nothing is pushed (`useless_vec`); `else if` instead of "
+        "`else { if ... }` (`collapsible_else_if`); no `.clone()` of a value that is not used afterwards "
+        "(`redundant_clone`); `std::f64::consts::PI` and the other constants, never a literal close to them "
+        "(`approx_constant`).\n"),
+    "lean": (
+        "Lean conventions:\n"
+        "- every new `def`, `theorem` or `lemma` has a doc comment `/-- ... -/` right above it;\n"
+        "- a control or a sanity check is an `example`, not a named theorem;\n"
+        "- a new declaration goes next to the related ones, in the same `namespace` and `section`, after the "
+        "declarations it uses;\n"
+        "- never `sorry`, `admit` or `native_decide`.\n"),
+    "python": (
+        "Python conventions (ruff runs on your change):\n"
+        "- imports stay at the top of the file, after the module docstring (E402);\n"
+        "- never `l`, `O` or `I` as a name (E741);\n"
+        "- no trailing white space, no white space on a blank line, one newline at the end of the file (W291, W293);\n"
+        "- `import pytest` when the tests use `pytest`.\n"),
+}
+_LANGUAGE_SUFFIXES = {".rs": "rust", ".lean": "lean", ".py": "python", ".pyi": "python"}
+
+
+def task_languages(task: Task) -> list[str]:
+    """Languages whose conventions a prompt shows: those of the allowed files, and Rust or Lean when the task's
+    specialisation names it.  In a fixed order (Rust, Lean, Python)."""
+    found = {_LANGUAGE_SUFFIXES.get(Path(p).suffix) for p in task.allowed_files}
+    if task.specialisation in ("rust", "lean"):
+        found.add(task.specialisation)
+    return [lang for lang in ("rust", "lean", "python") if lang in found]
+
+
+def heuristics_text(task: Task) -> str:
+    """The conventions of the task's languages, then the final checklist."""
+    return "".join(LANGUAGE_CONVENTIONS[lang] + "\n" for lang in task_languages(task)) + CHECKLIST
+
+
+@dataclass(frozen=True)
+class PromptExtras:
+    """What the switches of a run add to a task prompt.  Empty for loop 1."""
+
+    heuristics: bool = False
+
+
+def prompt_extras(switches: Switches) -> PromptExtras | None:
+    """The prompt additions of a run's switches, or None when there are none (loop 1: the prompt of loop 1)."""
+    extras = PromptExtras(heuristics=switches.prompt_heuristics)
+    return None if extras == PromptExtras() else extras
+
+
 def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correction | None = None,
-                *, with_previous: bool = True) -> str:
+                *, with_previous: bool = True, extras: PromptExtras | None = None) -> str:
     """The user prompt.  The acceptance check appears only when the task marks it visible."""
     allowed = "\n".join(
         f"- {p}" + ("" if files.get(p) is not None else " (does not exist yet: create it with an empty SEARCH)")
@@ -856,6 +986,8 @@ def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correct
             + "Read the feedback, fix the problem and answer again in the same format, as a complete answer "
               "on the original files.\n")
     parts.append("Implement the task.\n" + EDIT_RULES + ow.EDIT_FORMAT)
+    if extras is not None and extras.heuristics:
+        parts.append("\n" + heuristics_text(task))
     return "\n".join(parts)
 
 
@@ -865,20 +997,28 @@ def estimate_tokens(text: str) -> int:
 
 
 def build_prompt(task: Task, files: Mapping[str, str | None], correction: Correction | None = None, *,
-                 num_ctx: int = NUM_CTX, num_predict: int = NUM_PREDICT) -> dict[str, Any]:
+                 num_ctx: int = NUM_CTX, num_predict: int = NUM_PREDICT,
+                 extras: PromptExtras | None = None) -> dict[str, Any]:
     """Prompt plus its size check.  A prompt that leaves no room for the answer is not sent:
-    Ollama would cut it silently and the draw would measure nothing."""
+    Ollama would cut it silently and the draw would measure nothing.
+
+    ``extras`` (the switches of loop 2): the result then also says how many estimated tokens they added
+    (``extras.heuristics_tokens``).  Without extras the result is the one of loop 1."""
     budget = num_ctx - num_predict - PROMPT_MARGIN_TOKENS
     system_tokens = estimate_tokens(JUNIOR_SYSTEM_PROMPT)
-    prompt = task_prompt(task, files, correction)
+    prompt = task_prompt(task, files, correction, extras=extras)
     dropped = False
     if correction is not None and system_tokens + estimate_tokens(prompt) > budget:
-        prompt, dropped = task_prompt(task, files, correction, with_previous=False), True
+        prompt, dropped = task_prompt(task, files, correction, with_previous=False, extras=extras), True
     tokens = system_tokens + estimate_tokens(prompt)
     reserve = CORRECTION_RESERVE_TOKENS if correction is None else 0
-    return {"prompt": prompt, "estimated_tokens": tokens, "budget_tokens": budget, "fits": tokens <= budget,
-            "leaves_room_for_correction": tokens <= budget - reserve,
-            "dropped_previous_answer": dropped, "prompt_sha256": ow.prompt_hash(JUNIOR_SYSTEM_PROMPT, prompt)}
+    out = {"prompt": prompt, "estimated_tokens": tokens, "budget_tokens": budget, "fits": tokens <= budget,
+           "leaves_room_for_correction": tokens <= budget - reserve,
+           "dropped_previous_answer": dropped, "prompt_sha256": ow.prompt_hash(JUNIOR_SYSTEM_PROMPT, prompt)}
+    if extras is not None:
+        out["extras"] = {"heuristics": extras.heuristics,
+                         "heuristics_tokens": estimate_tokens("\n" + heuristics_text(task)) if extras.heuristics else 0}
+    return out
 
 
 def prompt_token_block(draws: Sequence[Mapping[str, Any]], *, num_ctx: int, num_predict: int) -> dict[str, Any]:

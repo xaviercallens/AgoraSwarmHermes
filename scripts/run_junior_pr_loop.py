@@ -197,6 +197,11 @@ class Loop:
         except jl.TaskError as exc:
             raise Refused(str(exc)) from exc
         self.lock = lock
+        try:  # the switches of loop 2 (none: every switch off, the harness of loop 1)
+            self.switches = jl.switches_from_lock(lock)
+        except jl.SwitchError as exc:
+            raise Refused(f"tasks.lock.json: {exc}") from exc
+        self.extras = jl.prompt_extras(self.switches)
         self.shape = str(lock["summary"].get("shape", "loop"))
         if self.shape == "dryrun":
             self.tasks = jl.as_dryrun(self.tasks)
@@ -625,6 +630,16 @@ def strict_report(args: argparse.Namespace, tasks: list[jl.Task]) -> list[str]:
     return found
 
 
+def load_switches(path: str | None) -> dict[str, Any] | None:
+    """The switches of ``--switches FILE``, validated and with every switch written out; None without the option."""
+    if not path:
+        return None
+    try:
+        return jl.switches_dict(jl.parse_switches(json.loads(Path(path).read_text())))
+    except (OSError, ValueError) as exc:  # SwitchError and a JSON error alike
+        raise Refused(f"--switches {path}: {exc}") from exc
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
         tasks, sha = jl.load_tasks(Path(args.tasks))
@@ -634,7 +649,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
     if args.shape != "dryrun":
         check_dryrun_receipt(args.dryrun_receipt, [t.id for t in tasks])
     found = strict_report(args, tasks)
-    print(json.dumps({"tasks_sha256": sha, **summary, **({"strict_warnings": found} if args.strict else {})}, indent=1))
+    switches = load_switches(args.switches)
+    print(json.dumps({"tasks_sha256": sha, **summary, **({"strict_warnings": found} if args.strict else {}),
+                      **({"switches": switches} if switches is not None else {})}, indent=1))
     return jl.EXIT_OK
 
 
@@ -664,13 +681,15 @@ def cmd_freeze(args: argparse.Namespace) -> int:
         raise Refused(f"{args.tasks}: {exc}") from exc
     dry = check_dryrun_receipt(args.dryrun_receipt, [t.id for t in tasks]) if args.shape != "dryrun" else None
     found = strict_report(args, tasks)
+    switches = load_switches(args.switches)
     run_dir = run_dir_for(args, summary["loop"], dryrun=args.shape == "dryrun")
     lock_path = run_dir / "tasks.lock.json"
     old = read_json(lock_path)
     code_fp = jl.harness_fingerprint(HARNESS_FILES)
     if old is not None:
         called = (run_dir / "draws").exists() and any((run_dir / "draws").iterdir())
-        if old.get("tasks_sha256") == sha:
+        same_switches = old.get("switches") == switches  # both None for a run of loop 1
+        if old.get("tasks_sha256") == sha and same_switches:
             if called or old.get("harness_code_sha256") == code_fp:
                 log(f"already frozen with this task file ({sha[:12]}) in {run_dir}")
                 return jl.EXIT_OK
@@ -678,15 +697,17 @@ def cmd_freeze(args: argparse.Namespace) -> int:
             log(f"same task file ({sha[:12]}), but the harness code changed since the freeze and the junior was not "
                 "called yet: frozen again. Run 'selfcheck' again.")
         elif called:
-            raise Refused("the junior was already called for this run: the task file cannot change any more")
+            raise Refused("the junior was already called for this run: the task file and the switches cannot change "
+                          "any more")
         elif not args.refreeze:
-            raise Refused(f"{run_dir} is frozen with another task file; pass --refreeze (allowed before any junior call)")
+            what = "another task file" if old.get("tasks_sha256") != sha else "other switches"
+            raise Refused(f"{run_dir} is frozen with {what}; pass --refreeze (allowed before any junior call)")
     if args.dry_run:
         log(f"dry run: would freeze {len(tasks)} tasks ({sha[:12]}) into {run_dir}")
         return jl.EXIT_OK
     run_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(args.tasks, run_dir / "tasks.frozen.jsonl")
-    record = jl.freeze_record(sha, summary, code_fp, now())
+    record = jl.freeze_record(sha, summary, code_fp, now(), switches=switches)
     record["resource_caps"] = caps()
     if args.strict:
         record["strict_warnings"] = found
@@ -765,7 +786,9 @@ def tool_problems(loop: Loop, task: jl.Task, tree: Path, path_env: str) -> tuple
 def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:  # noqa: C901 - one flat list of rules
     problems: list[str] = []
     files = loop.prompt_files(task)
-    built = jl.build_prompt(task, files, num_ctx=loop.args.num_ctx, num_predict=loop.args.num_predict)
+    built = jl.build_prompt(task, files, num_ctx=loop.args.num_ctx, num_predict=loop.args.num_predict,
+                            extras=loop.extras)
+    extra: dict[str, Any] = {"prompt_extras": built["extras"]} if "extras" in built else {}
     if not built["leaves_room_for_correction"]:
         problems.append(f"prompt of about {built['estimated_tokens']} tokens does not fit the budget of "
                         f"{built['budget_tokens']} minus {jl.CORRECTION_RESERVE_TOKENS} kept for the correction round "
@@ -783,7 +806,6 @@ def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:  # noqa: C901 -
     sb = Path(tempfile.mkdtemp(prefix=f"jl-self-{task.id}-", dir=str(loop.cache / "sandbox")))
     roots = [str(sb), *loop.roots()]
     commands: list[dict[str, Any]] = []
-    extra: dict[str, Any] = {}
     try:
         tree, home = sb / "tree", sb / "home"
         home.mkdir()
@@ -893,10 +915,14 @@ def require_selfcheck(loop: Loop, tasks: list[jl.Task]) -> None:
 def run_config(loop: Loop, digest: str, k: int) -> dict[str, Any]:
     """The generation settings.  The first run of a loop freezes them; a later difference is recorded."""
     a = loop.args
-    return {"model": a.model, "model_digest": digest, "k": k, "num_ctx": a.num_ctx, "num_predict": a.num_predict,
-            "temperatures": [float(x) for x in a.temperatures.split(",")], "seed_base": a.seed_base,
-            "think": a.think, "num_gpu": a.num_gpu, "system_prompt_sha256": jl.sha256_bytes(jl.JUNIOR_SYSTEM_PROMPT.encode()),
-            "selection_rule": jl.AGREEMENT_RULE}
+    cfg = {"model": a.model, "model_digest": digest, "k": k, "num_ctx": a.num_ctx, "num_predict": a.num_predict,
+           "temperatures": [float(x) for x in a.temperatures.split(",")], "seed_base": a.seed_base,
+           "think": a.think, "num_gpu": a.num_gpu, "system_prompt_sha256": jl.sha256_bytes(jl.JUNIOR_SYSTEM_PROMPT.encode()),
+           "selection_rule": jl.AGREEMENT_RULE}
+    switches = (getattr(loop, "lock", None) or {}).get("switches")
+    if switches is not None:  # loop 2 on; a run frozen without switches keeps the dictionary of loop 1
+        cfg["switches"] = dict(switches)
+    return cfg
 
 
 def selection_rule(loop: Loop) -> str:
@@ -961,7 +987,7 @@ def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], correcti
         # prompts first (CPU and network), so the GPU is held for model work only
         for t in {t.id: t for t, _ in plan}.values():
             prompts[t.id] = jl.build_prompt(t, loop.prompt_files(t), corrections.get(t.id),
-                                            num_ctx=a.num_ctx, num_predict=a.num_predict)
+                                            num_ctx=a.num_ctx, num_predict=a.num_predict, extras=loop.extras)
             pf = loop.run_dir / "prompts" / t.id / f"a{attempt}.txt"
             pf.parent.mkdir(parents=True, exist_ok=True)
             pf.write_text(prompts[t.id]["prompt"])
@@ -1033,6 +1059,8 @@ def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], correcti
                 "dropped_previous_answer": built["dropped_previous_answer"], "judge_score": None,
                 "gates": [], "gated": False, "passed": False, "failed_gate": None, "text": "",
                 "tokens": {"prompt": 0, "completion": 0}, "model_seconds": 0.0}
+            if "extras" in built:  # what the switches of loop 2 added to the prompt (absent in loop 1)
+                draw["prompt_extras"] = built["extras"]
             if not built["fits"]:
                 draw.update(gates=[jl.gate("prompt", "failed", f"about {built['estimated_tokens']} tokens for a budget "
                                                                  f"of {built['budget_tokens']}: the model was not called")],
@@ -1878,6 +1906,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="warn about every task that has neither acceptance.expect_base nor acceptance.tool_probe")
         sp.add_argument("--dryrun-receipt", default=None,
                         help="sealed receipt of the dry run: refuse a loop file that holds one of its task ids")
+        sp.add_argument("--switches", default=None,
+                        help="JSON object of the loop-2 switches (docs/junior_pr_loops/IMPLEMENTATION_PLAN_LOOP2.md); "
+                             "frozen into tasks.lock.json. Without it every switch is off (the harness of loop 1)")
         if name == "freeze":
             common(sp, tasks_filter=False)
             sp.add_argument("--refreeze", action="store_true", help="replace the frozen file (only before any junior call)")
