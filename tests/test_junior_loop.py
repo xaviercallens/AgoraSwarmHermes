@@ -48,7 +48,7 @@ def test_parse_task_defaults_and_content_hash():
                                  env={"MPLBACKEND": "Agg"}, prepare=[{"cmd": ["cargo", "fetch"]}],
                                  prepared_dirs=[".lake"], cluster="c9", set="reserve"))
     assert t2.mutation.path == "calc.py" and t2.checks[0].name == "existing tests" and t2.checks[0].timeout_s == 120
-    assert t2.context_files[0].lines == (1, 20) and t2.context_files[1].lines is None
+    assert t2.context_files[0].ranges == ((1, 20),) and t2.context_files[1].ranges == ()
     assert t2.env == (("MPLBACKEND", "Agg"),) and t2.prepare[0].name == "cargo" and t2.role == "reserve"
     assert jl.required_gates(t2)[-1] == "mutation" and "mutation" not in jl.required_gates(t)
 
@@ -89,7 +89,6 @@ def test_parse_task_defaults_and_content_hash():
     ({"acceptance": {"cmd": ["x"], "visible": "no"}}, "visible must be"),
     ({"mutation": {"path": "calc.py", "search": "x"}}, "path, search, replace"),
     ({"mutation": {"path": "calc.py", "search": "x", "replace": "x"}}, "different replace"),
-    ({"mutation": {"path": "README.md", "search": "x", "replace": "y"}}, "must not be an allowed file"),
     ({"category": "tests"}, "needs a mutation"),
     ({"pr_title": "two\nlines"}, "pr_title"),
     ({"pr_body": ""}, "pr_body"),
@@ -960,3 +959,176 @@ def test_docs_state_the_frozen_numbers_and_the_example_file_is_valid():
     assert f"{jl.MAX_LOOP_PRS} PRs per loop, {jl.MAX_REPO_PRS} per repository" in plan
     for name in ("PLAN.md", "PREREG_LOOP1.md", "TRAINING_PROTOCOL.md", "REVIEW_RUBRIC.md", "README.md"):
         assert jl.public_text_violations((docs / name).read_text().replace("/mnt/disks/disk-socrateai-local-1", "")) == [], name
+
+
+# ------------------------------------------------------------------ after the incident of 24 Dec 2026: schema gaps
+
+def test_context_files_take_several_line_ranges_per_file():
+    one = jl.parse_task(task_row(context_files=[{"path": "calc.py", "lines": [2, 3]}]))
+    many = jl.parse_task(task_row(context_files=[{"path": "calc.py", "lines": [[1, 2], [5, 6], [9, 40]]}]))
+    assert one.context_files[0].ranges == ((2, 3),)                      # the old form is still read
+    assert many.context_files[0].ranges == ((1, 2), (5, 6), (9, 40))
+    content = "".join(f"line {n}\n" for n in range(1, 11))
+    shown = jl.show_file("calc.py", content, many.context_files[0].ranges)
+    assert shown == ("=== FILE: calc.py (lines 1-2 of 10) ===\nline 1\nline 2\n=== END FILE ===\n\n"
+                     "=== FILE: calc.py (lines 5-6 of 10) ===\nline 5\nline 6\n=== END FILE ===\n\n"
+                     "=== FILE: calc.py (lines 9-10 of 10) ===\nline 9\nline 10\n=== END FILE ===")
+    prompt = jl.task_prompt(many, {"calc.py": content, "README.md": "# Proj\n"})
+    assert "(lines 5-6 of 10)" in prompt and "line 7" not in prompt and "=== FILE: README.md ===" in prompt
+    assert jl.show_file("calc.py", content, ()) == jl.show_file("calc.py", content) == jl.show_file("calc.py", content, [(1, 99)])
+    # a range that starts after the end of the file shows nothing: selfcheck reports it
+    assert jl.range_problems(many, {"calc.py": content}) == []
+    assert jl.range_problems(many, {"calc.py": "a\nb\nc\nd\ne\nf\n"}) == [
+        "context file calc.py: lines 9-40 start after its last line (6)"]
+    assert jl.range_problems(many, {"calc.py": None}) == []             # a missing file is another problem
+    for bad, match in (([[5, 6], [1, 2]], "file order"), ([[1, 5], [5, 9]], "must not overlap"),
+                       ([[1, 2], [3]], "1-based"), ([], "1-based"), ([[0, 2]], "1-based"), ("1-2", "1-based"),
+                       ([[n, n] for n in range(1, 20, 2)], f"1 to {jl.MAX_CONTEXT_RANGES} such ranges"),
+                       ([[1, True]], "1-based")):
+        with pytest.raises(jl.TaskError, match=match):
+            jl.parse_task(task_row(context_files=[{"path": "calc.py", "lines": bad}]))
+
+
+def test_tools_give_each_task_its_own_interpreter():
+    row = mutation_row(tools={"python": "/opt/envs/py312/bin/python", "ruff": "/opt/envs/py312/bin/ruff"},
+                       prepare=[{"cmd": ["{python}", "-m", "pip", "--version"]}])
+    row["acceptance"]["tool_probe"] = ["{ruff}", "--version"]
+    t = jl.parse_task(row)
+    assert t.tools == (("python", "/opt/envs/py312/bin/python"), ("ruff", "/opt/envs/py312/bin/ruff"))
+    assert jl.resolve_argv(t, t.acceptance.cmd, "/usr/bin/python3")[0] == "/opt/envs/py312/bin/python"
+    assert jl.resolve_argv(t, ("{ruff}", "check", "--select={python}", "{unknown}"), "/usr/bin/python3") == \
+        ["/opt/envs/py312/bin/ruff", "check", "--select={python}", "/usr/bin/python3"]  # whole arguments only
+    plain = jl.parse_task(mutation_row())                                # no tools: {python} is the runner's
+    assert plain.tools == () and jl.resolve_argv(plain, plain.acceptance.cmd, "/usr/bin/python3")[0] == "/usr/bin/python3"
+    assert jl.placeholders(("{python}", "-c", "print('{x}')", "{ruff}")) == {"python", "ruff"}
+    labels = [label for label, _ in jl.task_commands(t)]
+    assert labels == ["prepare '{python}'", "check 'existing tests'", "tool probe 1", "the acceptance check"]
+    assert t.content_sha256 != plain.content_sha256
+    for over, match in (({"tools": ["python"]}, "tools must map"), ({"tools": {"Python": "/x"}}, "tool name"),
+                        ({"tools": {"python": "venv/bin/python"}}, "absolute path"),
+                        ({"tools": {"python": "/x\ny"}}, "absolute path"), ({"tools": {"python": 3}}, "tools must map"),
+                        ({"checks": [{"cmd": ["{ruff}", "check"]}]}, r"check '\{ruff\}' uses a placeholder that tools does not define: \{ruff\}"),
+                        ({"acceptance": {"cmd": ["{lake}", "build"]}}, r"the acceptance check uses a placeholder.*\{lake\}"),
+                        ({"prepare": [{"cmd": ["{cargo}", "fetch"]}]}, r"prepare .* \{cargo\}"),
+                        ({"acceptance": {"cmd": ["x"], "tool_probe": ["{ruff}", "--version"]}}, r"tool probe 1 uses.*\{ruff\}")):
+        with pytest.raises(jl.TaskError, match=match):
+            jl.parse_task(task_row(**over))
+
+
+def test_expect_base_and_tool_probe_are_optional_and_checked():
+    old = jl.parse_task(task_row())
+    assert old.acceptance.expect_base == () and old.acceptance.tool_probe == ()
+    one = jl.parse_task(task_row(acceptance={"cmd": ["x"], "expect_base": r"F401 .*imported but unused",
+                                             "tool_probe": ["{python}", "-m", "ruff", "--version"]}))
+    assert one.acceptance.expect_base == (r"F401 .*imported but unused",)
+    assert one.acceptance.tool_probe == (("{python}", "-m", "ruff", "--version"),)
+    two = jl.parse_task(task_row(acceptance={"cmd": ["x"], "expect_base": ["^FAILED", r"1 failed"],
+                                             "tool_probe": [["ruff", "--version"], ["{python}", "-m", "pytest", "--version"]]}))
+    assert len(two.acceptance.expect_base) == 2 and len(two.acceptance.tool_probe) == 2
+    # every regex must match (multi-line search); the unmatched ones are returned
+    out = "collected 2 items\nFAILED tests/test_x.py::test_a\n1 failed, 1 passed in 0.1s\n"
+    assert jl.expect_base_missing(two, out) == []
+    assert jl.expect_base_missing(two, "ENVIRONMENT ERROR: ruff is not installed\n") == ["^FAILED", "1 failed"]
+    assert jl.expect_base_missing(two, "x\nFAILED y\n") == ["1 failed"]
+    assert jl.expect_base_missing(old, "anything") == []                  # no rule declared: nothing to miss
+    assert jl.expect_base_missing(one, "F401 `math` imported but unused" + "\n." * jl.EXPECT_BASE_CHARS) == [one.acceptance.expect_base[0]]
+    # --strict names the tasks that declare neither
+    warned = jl.strict_warnings([old, one, two])
+    assert len(warned) == 1 and warned[0].startswith("task t1: neither acceptance.expect_base nor acceptance.tool_probe")
+    assert jl.strict_warnings([jl.parse_task(task_row(acceptance={"cmd": ["x"], "tool_probe": ["ruff", "--version"]}))]) == []
+    for acc, match in (({"expect_base": "("}, "is not a regex"), ({"expect_base": ".*"}, "matches an empty output"),
+                       ({"expect_base": ""}, "a regex or a list"), ({"expect_base": []}, "a regex or a list"),
+                       ({"expect_base": ["a"] * (jl.MAX_EXPECT_BASE + 1)}, "a regex or a list"),
+                       ({"expect_base": [3]}, "a regex or a list"),
+                       ({"tool_probe": "ruff --version"}, "a command"), ({"tool_probe": []}, "a command"),
+                       ({"tool_probe": [["ruff"], []]}, "a command"), ({"tool_probe": ["ruff", 3]}, "a command"),
+                       ({"tool_probe": [["x"]] * (jl.MAX_TOOL_PROBES + 1)}, "a command"),
+                       ({"expected": "x"}, "acceptance must be")):
+        with pytest.raises(jl.TaskError, match=match):
+            jl.parse_task(task_row(acceptance={"cmd": ["x"], **acc}))
+
+
+def same_file_row():
+    """A tests task whose controls live in the file of the code under test (as in a Lean module)."""
+    return task_row(id="t3", category="tests", allowed_files=["calc.py"], guide="Add a self-check of sub() to calc.py.",
+                    acceptance={"cmd": ["{python}", "-c", "import calc; calc.check_sub()"]},
+                    mutation={"path": "calc.py", "search": "    return a - b", "replace": "    return a + b"},
+                    pr_title="Add a self-check of sub", pr_body="Adds `check_sub` to `calc.py`.")
+
+
+def test_mutation_in_an_allowed_file_needs_the_untouched_region():
+    base = "def sub(a, b):\n    return a - b\n"
+    same, other = jl.parse_task(same_file_row()), jl.parse_task(mutation_row())
+    assert same.mutation.path in same.allowed_files and jl.required_gates(same)[-1] == "mutation"
+    # the candidate added its controls and left the code under test alone: the mutant is made
+    edited = base + "\n\ndef check_sub():\n    assert sub(5, 3) == 2\n"
+    mutant, refusal = jl.apply_mutation(same, edited)
+    assert refusal is None and "    return a + b\n" in mutant and "check_sub" in mutant
+    # the candidate rewrote, removed or repeated the region the mutant targets: not run, which never passes
+    for text in (base.replace("return a - b", "return -(b - a)"), "def check_sub():\n    pass\n", edited + base, None):
+        mutant, refusal = jl.apply_mutation(same, text)
+        assert mutant is None and refusal["gate"] == "mutation" and refusal["status"] == "not_run"
+        assert "must still be in the file exactly once" in refusal["detail"]
+        full = [(g, "passed") for g in jl.required_gates(same)[:-1] if g != "checks"] + [("checks", "not_applicable")]
+        assert jl.draw_verdict(same, [*_gates(*full), refusal]) == (False, "mutation")
+    # the junior may not edit the file: a mutant that does not apply is a defect of the task, as before
+    mutant, refusal = jl.apply_mutation(other, "def sub(a, b):\n    return b - a\n")
+    assert mutant is None and refusal["status"] == "failed" and "does not apply" in refusal["detail"]
+    assert jl.apply_mutation(other, base)[0] == "def sub(a, b):\n    return a + b\n"
+    with pytest.raises(ValueError, match="has no mutation"):
+        jl.apply_mutation(jl.parse_task(task_row()), base)
+    # what the junior is told for its second try: no word about the mutant itself
+    told = jl.mechanical_summary(same, {"failed_gate": "mutation", "gates": [jl.apply_mutation(same, None)[1]]})
+    assert "Leave that code exactly as it is" in told and "mutant" not in told and "return a" not in told
+    assert "deliberately broken" in jl.mechanical_summary(same, {"failed_gate": "mutation", "gates": [jl.gate("mutation", "failed")]})
+
+
+def test_dryrun_task_ids_stay_out_of_a_loop():
+    receipt = {"kind": "junior_loop_dryrun_receipt", "tasks": [{"task_id": "ONC-M01"}, {"task_id": "ONC-T04"}]}
+    assert jl.dryrun_overlap(receipt, ["ONC-M02", "ONC-I01"]) == []
+    assert jl.dryrun_overlap(receipt, ["ONC-T04", "ONC-M03", "ONC-M01"]) == ["ONC-M01", "ONC-T04"]
+    assert jl.dryrun_overlap({"kind": "junior_loop_dryrun_receipt"}, ["a"]) == []
+    with pytest.raises(ValueError, match="not the receipt of a dry run"):
+        jl.dryrun_overlap({"kind": "junior_loop_receipt", "tasks": [{"task_id": "a"}]}, ["a"])
+
+
+# ------------------------------------------------------------------ after the incident: resource caps of a run
+
+def _cgroup(tmp_path, pids, memory, line="0::/user.slice/app.slice/run-r1.scope\n"):
+    d = tmp_path / "sys" / "user.slice" / "app.slice" / "run-r1.scope"
+    d.mkdir(parents=True, exist_ok=True)
+    proc = tmp_path / "proc_cgroup"
+    proc.write_text(line)
+    for name, value in (("pids.max", pids), ("memory.max", memory)):
+        if value is not None:
+            (d / name).write_text(f"{value}\n")
+    return {"proc_cgroup": proc, "cgroup_root": tmp_path / "sys"}
+
+
+def test_resource_caps_are_read_from_the_cgroup_of_the_process(tmp_path):
+    capped = jl.resource_caps(**_cgroup(tmp_path / "a", 400, 8589934592), launcher="systemd-scope", rlimit_nproc=120058)
+    assert capped == {"capped": True, "cgroup": "/user.slice/app.slice/run-r1.scope", "pids_max": 400,
+                      "memory_max_bytes": 8589934592, "launcher": "systemd-scope", "rlimit_nproc": 120058}
+    # "max" is no cap; one of the two is not enough; the launcher's word decides nothing
+    assert jl.resource_caps(**_cgroup(tmp_path / "b", "max", "max"), launcher="systemd-scope")["capped"] is False
+    half = jl.resource_caps(**_cgroup(tmp_path / "c", 400, "max"))
+    assert half["capped"] is False and half["pids_max"] == 400 and half["memory_max_bytes"] is None
+    assert jl.resource_caps(**_cgroup(tmp_path / "d", None, None))["capped"] is False          # files missing
+    v1 = jl.resource_caps(**_cgroup(tmp_path / "e", 400, 1 << 30, line="12:pids:/user.slice\n1:name=systemd:/x\n"))
+    assert v1["capped"] is False and v1["cgroup"] is None                                      # no cgroup v2 line
+    gone = jl.resource_caps(proc_cgroup=tmp_path / "nope", cgroup_root=tmp_path)
+    assert gone == {"capped": False, "cgroup": None, "pids_max": None, "memory_max_bytes": None,
+                    "launcher": None, "rlimit_nproc": None}
+    assert set(jl.resource_caps()) == set(gone)                                                # the real files, whatever they say
+    # the receipt: this command, and every command that worked on the cache
+    rows = [{"at": "t1", "command": "selfcheck", "resource_caps": capped},
+            {"at": "t2", "command": "attempt", "resource_caps": half}, {"at": "t3", "command": "prs"}]
+    block = jl.caps_block(capped, rows)
+    assert block["invocations"] == 3 and block["every_invocation_capped"] is False and block["this_command"] == capped
+    assert block["uncapped_invocations"] == [{"at": "t2", "command": "attempt"}, {"at": "t3", "command": "prs"}]
+    assert jl.caps_block(capped, rows[:1])["every_invocation_capped"] is True
+    assert jl.caps_block(capped, [])["every_invocation_capped"] is False                       # nothing recorded: not a yes
+    # what a run left behind in its own scope
+    assert jl.scope_leftovers("101\n202\n303\n", 202) == [101, 303]
+    assert jl.scope_leftovers("202\n", 202) == [] and jl.scope_leftovers("101\n303\n", 202) == []   # not our scope
+    assert jl.EXIT_TIMEOUT not in (jl.EXIT_OK, jl.EXIT_REFUSED, jl.EXIT_PARTIAL, jl.EXIT_NEVER_STARTED)

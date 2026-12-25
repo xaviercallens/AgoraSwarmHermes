@@ -200,7 +200,7 @@ class Toy:
 
     def cli(self, cmd, *argv):
         return self.runner.main([cmd, "--run-dir", str(self.run_dir), "--cache", str(self.cache),
-                                 "--remote-base", str(self.base), *argv])
+                                 "--remote-base", str(self.base), "--allow-local-remote", *argv])
 
     def freeze(self, *argv):
         return self.cli("freeze", "--tasks", str(self.tasks_file), "--shape", "free", *argv)
@@ -575,7 +575,7 @@ def test_pr_caps_refusals_and_retry(toy4, capsys):
     # a retry whose remote branch is no longer the pushed commit creates nothing
     retry = toy.runner.retry_pr_create
     loop = toy.runner.Loop(toy.runner.build_parser().parse_args(
-        ["prs", "--run-dir", str(toy.run_dir), "--cache", str(toy.cache), "--remote-base", str(toy.base)]))
+        ["prs", "--run-dir", str(toy.run_dir), "--cache", str(toy.cache), "--remote-base", str(toy.base), "--allow-local-remote"]))
     moved = retry(loop, loop.by_id["subtest"], {**out["subtest"], "head_sha": "0" * 40})
     assert moved["outcome"] == "pr_create_failed" and "not the commit this loop pushed" in moved["reason"]
     toy.gh.fail_create = True
@@ -1047,7 +1047,8 @@ def test_stop_in_the_middle_then_resume_from_the_checkpoint(toy2, monkeypatch, c
     assert [toy.draw("readme", 1, i)["passed"] for i in range(3)] == [False, True, True]
     assert [toy.draw("subtest", 1, i)["failed_gate"] for i in range(3)] == ["mutation", "scope", "parse"]
     # a second runner on the same cache is refused while the first holds it
-    args = toy.runner.build_parser().parse_args(["report", "--run-dir", str(toy.run_dir), "--cache", str(toy.cache)])
+    args = toy.runner.build_parser().parse_args(["report", "--run-dir", str(toy.run_dir), "--cache", str(toy.cache),
+                                                 "--remote-base", str(toy.base), "--allow-local-remote"])
     first = toy.runner.Loop(args)
     first.lock_cache()
     first.lock_cache()  # idempotent

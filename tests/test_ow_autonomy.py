@@ -378,7 +378,7 @@ def _wave(mod, tmp_path, base, run_dir, responses, *extra):
     rf = tmp_path / "responses.json"
     rf.write_text(json.dumps(responses))
     return mod.main(["wave", "--wave", "1", "--night", _NIGHT, "--run-dir", str(run_dir),
-                     "--cache", str(tmp_path / "cache"), "--remote-base", str(base),
+                     "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--allow-local-remote",
                      "--no-gpu", "--fake-responses", str(rf), "--hard-stop-utc", "23:59",
                      "--max-minutes", "30", "--min-attempt-minutes", "0.1",
                      "--max-attempts-per-repo", "1", "--ignore-pause-for-tests", *extra])
@@ -506,7 +506,7 @@ def test_wave_respects_pause_and_caps(tmp_path, fake_remote, wave_mod, monkeypat
     rf = tmp_path / "r.json"
     rf.write_text(json.dumps(["x"]))
     rc = wave_mod.main(["wave", "--wave", "2", "--night", _NIGHT, "--run-dir", str(run_dir),
-                        "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--no-gpu",
+                        "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--allow-local-remote", "--no-gpu",
                         "--fake-responses", str(rf), "--hard-stop-utc", "23:59", "--dry-run"])
     assert rc == 0
     s = json.loads((run_dir / "wave2_summary.json").read_text())
@@ -595,7 +595,7 @@ def test_three_waves_share_the_night_without_wave1_eating_it(tmp_path, fake_remo
     for wave in (1, 2, 3):
         rf.write_text(json.dumps(["FILE: README.md", answer.format(wave)]))
         rc = wave_mod.main(["wave", "--wave", str(wave), "--night", _NIGHT, "--run-dir", str(run_dir),
-                            "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--no-gpu",
+                            "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--allow-local-remote", "--no-gpu",
                             "--fake-responses", str(rf), "--hard-stop-utc", "23:59",
                             "--min-attempt-minutes", "0.1", "--ignore-pause-for-tests", "--dry-run"])
         assert rc == 0
@@ -613,7 +613,7 @@ def test_wave_pr_budget_stops_the_wave(tmp_path, fake_remote, wave_mod):
     rf = tmp_path / "r.json"
     rf.write_text(json.dumps(["x"]))
     wave_mod.main(["wave", "--wave", "1", "--night", _NIGHT, "--run-dir", str(run_dir), "--cache",
-                   str(tmp_path / "cache"), "--remote-base", str(base), "--no-gpu", "--fake-responses", str(rf),
+                   str(tmp_path / "cache"), "--remote-base", str(base), "--allow-local-remote", "--no-gpu", "--fake-responses", str(rf),
                    "--hard-stop-utc", "23:59", "--ignore-pause-for-tests", "--dry-run", "--wave-pr-budget", "1"])
     s = json.loads((run_dir / "wave1_summary.json").read_text())
     assert s["stopped"] == "wave PR budget 1 reached" and s["attempts"] == []
@@ -693,7 +693,7 @@ def _gpu_wave(wave_mod, monkeypatch, tmp_path, base, run_dir, ollama, free_seq, 
 
     monkeypatch.setattr(wave_mod, "Lease", FakeLease)
     rc = wave_mod.main(["wave", "--wave", "1", "--night", _NIGHT, "--run-dir", str(run_dir), "--cache",
-                        str(tmp_path / "cache"), "--remote-base", str(base), "--ollama-url", ollama["url"],
+                        str(tmp_path / "cache"), "--remote-base", str(base), "--allow-local-remote", "--ollama-url", ollama["url"],
                         "--hard-stop-utc", "23:59", "--min-attempt-minutes", "0.1", "--max-attempts-per-repo", "1",
                         "--resident-wait-minutes", "0", "--lease-wait-minutes", "0", "--ignore-pause-for-tests",
                         "--dry-run"])

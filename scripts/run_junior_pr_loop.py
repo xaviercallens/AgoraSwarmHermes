@@ -9,13 +9,15 @@ autonomy waves: the fixed diff policy, the network-less sandbox, the loopback-on
 Subcommands, in the order of a loop
 -----------------------------------
 draw-sets       Draw the anchor, reserve and pilot sets from an inventory with a fixed seed.
-validate        Check a task file and print its sha256.  Writes nothing.
+validate        Check a task file and print its sha256.  Writes nothing.  --strict also lists the tasks
+                whose failure on the base tree selfcheck cannot tell from a missing tool.
 freeze          Copy the task file into the run directory and lock its sha256.
                 --shape dryrun: the dry run before the loop (exactly 5 tasks, one repository, one
                 specialisation), in its own run directory; its results are never counted in a loop.
 prepare         Run the tasks' trusted ``prepare`` commands on the base tree (network allowed).
-selfcheck       CPU only.  Per task: the repository checks pass on the base tree, the
-                acceptance check fails on the base tree, the mutant applies, the prompt fits.
+selfcheck       CPU only.  Per task: every tool is there, the repository checks pass on the base tree,
+                the acceptance check fails on the base tree for the designed reason (acceptance.tool_probe,
+                acceptance.expect_base), the mutant applies, the prompt fits.
 attempt         --attempt 1: K draws per task from the local model (GPU lease held for the
                 model calls only), then the gates on CPU, then one review file per task.
                 The runner stops there.  --attempt 2: one more round for the tasks whose
@@ -32,9 +34,17 @@ report / seal   Metrics with Wilson intervals; ``seal`` writes the final receipt
 export-training (task prompt, candidate, label, source) rows, split by task cluster.
 gain            Compare the anchor set of two sealed receipts.
 
-Exit codes: 0 done, 2 refused (bad input, frozen file changed, missing reviews),
-3 started and stopped early (run the same command again to resume), 75 never started
-(PAUSE file, GPU lease held by someone else, another model resident, VRAM floor, hard stop).
+Exit codes: 0 done, 2 refused (bad input, frozen file changed, missing reviews, a local remote),
+3 started and stopped early (run the same command again to resume), 4 a git, gh, rsync or prepare
+command timed out and its process group was killed (do not run again before reading the kernel log
+and ``pgrep -c git``), 75 never started (PAUSE file, GPU lease held by someone else, another model
+resident, VRAM floor, hard stop).
+
+Guards added after the incident of 24 Dec 2026 (docs/junior_pr_loops/README.md): a --remote-base that
+is a local path or a file:// URL is refused without --allow-local-remote, is then cloned whole (never
+with --filter) and must be a complete repository; every git, gh, rsync and sandbox command runs in its
+own session with a timeout and is killed as a process group; every record says whether the run was
+inside a capped cgroup (the launcher scripts/run_junior_pr_loop.sh sets MemoryMax and TasksMax).
 
 The junior never gets a shell, git or gh.  No frontier model is called by this script.
 Plan and pre-registration: ``docs/junior_pr_loops/``.
@@ -48,8 +58,11 @@ import fcntl
 import getpass
 import json
 import os
+import resource
 import shutil
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -73,6 +86,8 @@ DEFAULT_MODEL = "qwen3.5:9b"
 TEST_PYTHON = Path.home() / "venv" / "bin" / "python"
 HARNESS_FILES = [_HERE.parent / "src" / "agora_control" / n for n in ("junior_loop.py", "ow_autonomy.py", "scrubber.py")] \
     + [_HERE / "run_junior_pr_loop.py", _HERE / "run_ow_autonomy_wave.py"]
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC_CGROUP = Path("/proc/self/cgroup")
 PR_VIEW_FIELDS = ("number,state,isDraft,mergeable,headRefName,headRefOid,baseRefName,labels,"
                   "isCrossRepository,mergeCommit,statusCheckRollup,commits,url")
 
@@ -95,6 +110,37 @@ def log(msg: str) -> None:
 def run(cmd: list[str], **kw: Any):
     """Trusted wrapper command (git, gh, rsync).  Never used on model output."""
     return wave.run(cmd, **kw)
+
+
+def caps() -> dict[str, Any]:
+    """Resource caps of this process, measured from its own cgroup (see ``jl.resource_caps``)."""
+    soft = resource.getrlimit(resource.RLIMIT_NPROC)[0]
+    return jl.resource_caps(proc_cgroup=PROC_CGROUP, cgroup_root=CGROUP_ROOT,
+                            launcher=os.environ.get("JUNIOR_LOOP_CAP") or None,
+                            rlimit_nproc=None if soft == resource.RLIM_INFINITY else int(soft))
+
+
+def is_executable(path: str | Path) -> bool:
+    return Path(path).is_file() and os.access(path, os.X_OK)
+
+
+def check_dryrun_receipt(path: str | None, ids: Any) -> dict[str, Any] | None:
+    """The sealed receipt of the dry run, after the check that none of its tasks is among ``ids``
+    (a loop's task file or inventory): a dry-run task is never counted in a loop."""
+    if not path:
+        return None
+    receipt = read_json(Path(path))
+    if not receipt or not jl.seal_is_valid(receipt):
+        raise Refused(f"--dryrun-receipt {path}: not a sealed receipt")
+    if ids is not None:
+        try:
+            both = jl.dryrun_overlap(receipt, ids)
+        except ValueError as exc:
+            raise Refused(f"--dryrun-receipt {path}: {exc}") from exc
+        if both:
+            raise Refused(f"task ids of the dry run are also in this loop: {both}. A dry-run task is never counted "
+                          "in a loop and its branch name would collide: take these tasks out of the loop")
+    return receipt
 
 
 def write_json(path: Path, obj: Any) -> None:
@@ -153,7 +199,17 @@ class Loop:
             raise Refused(f"--loop {args.loop} but {self.run_dir} holds loop {self.loop}")
         self.by_id = {t.id: t for t in self.tasks}
         self.cache = Path(args.cache)
-        self.repos = wave.RepoCache(self.cache, args.remote_base)
+        allow_local = bool(getattr(args, "allow_local_remote", False))
+        if wave.is_local_remote(args.remote_base) and not allow_local:
+            raise Refused(f"--remote-base {args.remote_base} is a local path or a file:// URL; it needs "
+                          f"--allow-local-remote ({wave.INCIDENT})")
+        self.repos = wave.RepoCache(self.cache, args.remote_base, allow_local_remote=allow_local)
+        try:  # a local remote must be a complete repository: said before anything is cloned or run
+            for repo in sorted({t.repo for t in self.tasks}):
+                self.repos.check_remote(repo)
+        except wave.LocalRemoteRefused as exc:
+            raise Refused(str(exc)) from exc
+        self.caps = caps()
         self.code_fp = jl.harness_fingerprint(HARNESS_FILES)
         self._review_cache: dict[int, dict[str, jl.Review]] = {}
         self._ensured: set[tuple[str, str]] = set()
@@ -263,12 +319,21 @@ class Loop:
             raise Refused(f"another junior-loop runner is using {self.cache}") from exc
         self._cache_lock = fh
         _OPEN_LOCKS.append(fh)
+        if not self.caps["capped"]:
+            log("WARNING: this run is not inside a capped cgroup (no pids.max / memory.max of its own): start it "
+                "with scripts/run_junior_pr_loop.sh, which sets MemoryMax and TasksMax. Recorded in the receipts.")
+        with (self.run_dir / "invocations.jsonl").open("a") as fh2:  # every command that works on the cache
+            fh2.write(json.dumps({"at": jl.iso_utc(now()), "command": self.args.cmd, "pid": os.getpid(),
+                                  "resource_caps": self.caps, "harness": self.code_fp}, sort_keys=True) + "\n")
 
     def ensure_repo(self, task: jl.Task) -> Path:
         clone = self.repos.clone_dir(task.repo)
         key = (task.repo, task.base_sha)
         if key not in self._ensured:
-            self.repos.ensure(task.repo, task.base_branch)
+            try:
+                self.repos.ensure(task.repo, task.base_branch)
+            except wave.LocalRemoteRefused as exc:
+                raise Refused(str(exc)) from exc
             if run(["git", "cat-file", "-e", f"{task.base_sha}^{{commit}}"], cwd=clone).returncode != 0:
                 run(["git", "fetch", "--quiet", "origin", task.base_sha], cwd=clone, timeout=900)
             if run(["git", "cat-file", "-e", f"{task.base_sha}^{{commit}}"], cwd=clone).returncode != 0:
@@ -384,12 +449,17 @@ class Loop:
         env["PYTHONPATH"] = f"{tree}:{tree}/src"
         return ow.job_environment({}, extra={**env, **dict(task.env)})  # re-checked: no provider key name
 
+    def argv(self, task: jl.Task, cmd: tuple[str, ...]) -> list[str]:
+        """The command with the task's own tool paths; ``{python}`` falls back to --test-python."""
+        return jl.resolve_argv(task, cmd, str(self.args.test_python))
+
     def sandboxed(self, task: jl.Task, cmd: tuple[str, ...], tree: Path, home: Path, timeout_s: float,
-                  roots: list[str]) -> dict[str, Any]:
-        argv = [str(self.args.test_python) if c == "{python}" else c for c in cmd]
-        r = wave.sandboxed(argv, cwd=tree, env=self.sandbox_env(task, tree, home), timeout_s=timeout_s,
-                           use_unshare=not self.args.no_unshare)
-        return {"rc": r["rc"], "seconds": r["seconds"], "tail": jl.redact_public(r["tail"], roots)[-1500:]}
+                  roots: list[str], *, keep_output: bool = False) -> dict[str, Any]:
+        rc, seconds, out = wave.sandboxed_raw(self.argv(task, cmd), cwd=tree, env=self.sandbox_env(task, tree, home),
+                                              timeout_s=timeout_s, use_unshare=not self.args.no_unshare)
+        tail = wave.scrub_text(out[-2500:]).scrubbed_text
+        r = {"rc": rc, "seconds": seconds, "tail": jl.redact_public(tail, roots)[-1500:]}
+        return {**r, "output": out} if keep_output else r
 
     def copy_tree(self, src: Path, dst: Path, task: jl.Task) -> None:
         run(["rsync", "-a", "--exclude", ".git", f"{src}/", f"{dst}/"], check=True, timeout=1800)
@@ -440,11 +510,11 @@ class Loop:
             mutant = sb / "mutant"
             self.copy_tree(tree, mutant, task)
             target = mutant / task.mutation.path
-            source = target.read_text() if target.is_file() else ""
-            if source.count(task.mutation.search) != 1:
-                gates.append(jl.gate("mutation", "failed", "the seeded mutant does not apply to the code under test"))
+            mutated, refusal = jl.apply_mutation(task, target.read_text() if target.is_file() else None)
+            if mutated is None:  # not_run when the candidate edited the region the mutant targets: never a pass
+                gates.append(refusal)
                 return gates, commands
-            target.write_text(source.replace(task.mutation.search, task.mutation.replace, 1))
+            target.write_text(mutated)
             r = self.sandboxed(task, task.acceptance.cmd, mutant, home, task.acceptance.timeout_s, roots)
             killed = r["rc"] not in (0, None)
             detail = ("the new test fails on the mutant" if killed else
@@ -467,10 +537,19 @@ class Loop:
         return {"gates": gates, "commands": commands, "passed": passed, "failed_gate": failed, "gated": True,
                 "diff": m["diff"], "files": m["files"], "added": m.get("added", 0), "removed": m.get("removed", 0),
                 "title": m["title"], "rationale": m["rationale"], "gate_harness": self.code_fp,
+                "gate_caps": {k: self.caps[k] for k in ("capped", "pids_max", "memory_max_bytes")},
                 "gated_at": jl.iso_utc(now())}
 
 
 # --------------------------------------------------------------------------- validate / freeze
+
+def strict_report(args: argparse.Namespace, tasks: list[jl.Task]) -> list[str]:
+    """--strict: say which tasks have neither ``acceptance.expect_base`` nor ``acceptance.tool_probe``."""
+    found = jl.strict_warnings(tasks) if args.strict else []
+    for w in found:
+        print(f"WARNING: {w}", file=sys.stderr)
+    return found
+
 
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
@@ -478,13 +557,17 @@ def cmd_validate(args: argparse.Namespace) -> int:
         summary = jl.check_task_set(tasks, shape=args.shape)
     except jl.TaskError as exc:
         raise Refused(f"{args.tasks}: {exc}") from exc
-    print(json.dumps({"tasks_sha256": sha, **summary}, indent=1))
+    if args.shape != "dryrun":
+        check_dryrun_receipt(args.dryrun_receipt, [t.id for t in tasks])
+    found = strict_report(args, tasks)
+    print(json.dumps({"tasks_sha256": sha, **summary, **({"strict_warnings": found} if args.strict else {})}, indent=1))
     return jl.EXIT_OK
 
 
 def cmd_draw_sets(args: argparse.Namespace) -> int:
     """Draw the anchor, reserve and pilot sets from an inventory with a fixed seed (no hand picking)."""
     rows = read_jsonl(Path(args.inventory))
+    check_dryrun_receipt(args.dryrun_receipt, [r.get("id") for r in rows])
     try:
         out = jl.assign_sets(rows, seed=args.seed, anchor_per_repo=args.anchor_per_repo,
                              reserve_per_repo=args.reserve_per_repo, pilot_per_repo=args.pilot_per_repo)
@@ -505,23 +588,37 @@ def cmd_freeze(args: argparse.Namespace) -> int:
         summary = jl.check_task_set(tasks, shape=args.shape)
     except jl.TaskError as exc:
         raise Refused(f"{args.tasks}: {exc}") from exc
+    dry = check_dryrun_receipt(args.dryrun_receipt, [t.id for t in tasks]) if args.shape != "dryrun" else None
+    found = strict_report(args, tasks)
     run_dir = run_dir_for(args, summary["loop"], dryrun=args.shape == "dryrun")
     lock_path = run_dir / "tasks.lock.json"
     old = read_json(lock_path)
+    code_fp = jl.harness_fingerprint(HARNESS_FILES)
     if old is not None:
+        called = (run_dir / "draws").exists() and any((run_dir / "draws").iterdir())
         if old.get("tasks_sha256") == sha:
-            log(f"already frozen with this task file ({sha[:12]}) in {run_dir}")
-            return jl.EXIT_OK
-        if (run_dir / "draws").exists() and any((run_dir / "draws").iterdir()):
+            if called or old.get("harness_code_sha256") == code_fp:
+                log(f"already frozen with this task file ({sha[:12]}) in {run_dir}")
+                return jl.EXIT_OK
+            # same file, other harness code, no junior call yet: the lock must name the harness that will run
+            log(f"same task file ({sha[:12]}), but the harness code changed since the freeze and the junior was not "
+                "called yet: frozen again. Run 'selfcheck' again.")
+        elif called:
             raise Refused("the junior was already called for this run: the task file cannot change any more")
-        if not args.refreeze:
+        elif not args.refreeze:
             raise Refused(f"{run_dir} is frozen with another task file; pass --refreeze (allowed before any junior call)")
     if args.dry_run:
         log(f"dry run: would freeze {len(tasks)} tasks ({sha[:12]}) into {run_dir}")
         return jl.EXIT_OK
     run_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(args.tasks, run_dir / "tasks.frozen.jsonl")
-    write_json(lock_path, jl.freeze_record(sha, summary, jl.harness_fingerprint(HARNESS_FILES), now()))
+    record = jl.freeze_record(sha, summary, code_fp, now())
+    record["resource_caps"] = caps()
+    if args.strict:
+        record["strict_warnings"] = found
+    if dry is not None:
+        record["no_task_of_dryrun_receipt"] = dry["receipt_sha256"]
+    write_json(lock_path, record)
     for stale in ("selfcheck.json",):
         (run_dir / stale).unlink(missing_ok=True)
     log(f"froze {len(tasks)} tasks, sha256 {sha}, into {run_dir}")
@@ -554,20 +651,44 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                "HOME": str(Path.home()), "LANG": "C.UTF-8", "CUDA_VISIBLE_DEVICES": ""}
         rows = []
         for c in cmds:
-            argv = [str(args.test_python) if x == "{python}" else x for x in c.cmd]
-            cp = run(argv, cwd=dest, timeout=c.timeout_s, env=env)
+            owner = next(t for t in tasks if c in t.prepare)  # the task whose tool paths the command uses
+            cp = run(loop.argv(owner, c.cmd), cwd=dest, timeout=c.timeout_s, env=env)
             rows.append({"name": c.name, "rc": cp.returncode})
             log(f"prepare {repo}@{sha[:12]}: {c.name} rc={cp.returncode}")
         results[f"{repo}@{sha[:12]}"] = rows
     if not args.dry_run:
-        write_json(loop.run_dir / "prepare.json", {"prepared_at": jl.iso_utc(now()), "results": results})
+        write_json(loop.run_dir / "prepare.json", {"prepared_at": jl.iso_utc(now()), "results": results,
+                                                   "resource_caps": loop.caps})
     bad = [k for k, rows in results.items() if any(r["rc"] != 0 for r in rows)]
     if bad:
         raise Refused(f"prepare failed for {bad}")
     return jl.EXIT_OK
 
 
-def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:
+def tool_problems(loop: Loop, task: jl.Task, tree: Path, path_env: str) -> tuple[list[str], dict[str, str]]:
+    """Tools a task needs and that are not there: a declared tool path, the interpreter behind
+    ``{python}``, the program of a check, of a tool probe or of the acceptance check.  Without them
+    a failure on the base tree would prove nothing.  Returns (problems, the resolved tool paths)."""
+    problems: list[str] = []
+    tools = dict(task.tools)
+    used = set().union(*(jl.placeholders(cmd) for _, cmd in jl.task_commands(task)))
+    if "python" in used and "python" not in tools:
+        tools["python"] = str(loop.args.test_python)
+    for name, path in sorted(tools.items()):
+        if not is_executable(path):
+            problems.append(f"tool {{{name}}} = {path} is not an executable file on this machine")
+    for label, cmd in jl.task_commands(task):
+        if label.startswith("prepare"):
+            continue  # run by 'prepare', outside the sandbox, with its own PATH; its return code is recorded there
+        program = loop.argv(task, cmd)[0]
+        found = is_executable(tree / program) if "/" in program else shutil.which(program, path=path_env) is not None
+        if not found and program not in tools.values():
+            problems.append(f"{label}: {program} is not an executable on this machine, so its failure on the base "
+                            "tree would prove nothing")
+    return problems, tools
+
+
+def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:  # noqa: C901 - one flat list of rules
     problems: list[str] = []
     files = loop.prompt_files(task)
     built = jl.build_prompt(task, files, num_ctx=loop.args.num_ctx, num_predict=loop.args.num_predict)
@@ -578,6 +699,7 @@ def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:
     for c in task.context_files:
         if files.get(c.path) is None:
             problems.append(f"context file {c.path} does not exist at the base commit")
+    problems += jl.range_problems(task, files)
     if task.mutation is not None:
         source = loop.file_at_base(task, task.mutation.path)
         if source is None or source.count(task.mutation.search) != 1:
@@ -586,29 +708,51 @@ def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:
     (loop.cache / "sandbox").mkdir(parents=True, exist_ok=True)
     sb = Path(tempfile.mkdtemp(prefix=f"jl-self-{task.id}-", dir=str(loop.cache / "sandbox")))
     roots = [str(sb), *loop.roots()]
-    commands = []
+    commands: list[dict[str, Any]] = []
+    extra: dict[str, Any] = {}
     try:
         tree, home = sb / "tree", sb / "home"
         home.mkdir()
         loop.copy_tree(wt, tree, task)
+        missing_tools, extra["tools"] = tool_problems(loop, task, tree, loop.sandbox_env(task, tree, home)["PATH"])
+        if missing_tools:  # nothing is run: every command would fail for the wrong reason
+            return {"ok": False, "problems": problems + missing_tools, "commands": commands,
+                    "estimated_prompt_tokens": built["estimated_tokens"], **extra}
         for c in task.checks:
             r = loop.sandboxed(task, c.cmd, tree, home, c.timeout_s, roots)
             commands.append({"name": c.name, "kind": "check", **r})
             if r["rc"] != 0:
                 problems.append(f"repository check '{c.name}' does not pass on the base tree (rc={r['rc']})")
+        for i, probe in enumerate(task.acceptance.tool_probe, 1):
+            r = loop.sandboxed(task, probe, tree, home, min(jl.PROBE_TIMEOUT_S, task.acceptance.timeout_s), roots)
+            commands.append({"name": f"tool probe {i}", "kind": "tool_probe", **r})
+            if r["rc"] != 0:
+                problems.append(f"tool probe {i} does not succeed on the base tree (rc={r['rc']}): a tool of the "
+                                "acceptance check is missing, so its failure would prove nothing")
         for rel, content in task.acceptance.files:
             (tree / rel).parent.mkdir(parents=True, exist_ok=True)
             (tree / rel).write_text(content)
-        r = loop.sandboxed(task, task.acceptance.cmd, tree, home, task.acceptance.timeout_s, roots)
+        r = loop.sandboxed(task, task.acceptance.cmd, tree, home, task.acceptance.timeout_s, roots, keep_output=True)
+        output = r.pop("output")
         commands.append({"name": "acceptance check", "kind": "acceptance", **r})
         if r["rc"] == 0:
             problems.append("the acceptance check already passes on the base tree (it would accept no change at all)")
         elif r["rc"] is None:
             problems.append("the acceptance check timed out on the base tree")
+        else:
+            unmatched = jl.expect_base_missing(task, output)
+            if task.acceptance.expect_base:
+                extra["expect_base"] = {"patterns": len(task.acceptance.expect_base), "unmatched": unmatched}
+            if unmatched:
+                problems.append("acceptance fails on the base tree for another reason than the designed one: its "
+                                f"output does not match acceptance.expect_base {unmatched}")
+            elif r["rc"] in (126, 127) and not task.acceptance.expect_base:
+                problems.append(f"the acceptance command could not start on the base tree (rc={r['rc']}: not found "
+                                "or not executable): its failure proves nothing")
     finally:
         shutil.rmtree(sb, ignore_errors=True)
     return {"ok": not problems, "problems": problems, "estimated_prompt_tokens": built["estimated_tokens"],
-            "commands": commands}
+            "commands": commands, **extra}
 
 
 def cmd_selfcheck(args: argparse.Namespace) -> int:
@@ -625,11 +769,19 @@ def cmd_selfcheck(args: argparse.Namespace) -> int:
     if record.get("tasks_sha256") != loop.lock["tasks_sha256"]:
         record = {"tasks_sha256": loop.lock["tasks_sha256"], "results": {}}
     record["settings"] = {"num_ctx": args.num_ctx, "num_predict": args.num_predict}
+    record["resource_caps"] = loop.caps
     for t in tasks:
+        t0 = time.time()
         try:
             record["results"][t.id] = selfcheck_task(loop, t)
         except (RuntimeError, OSError) as exc:
             record["results"][t.id] = {"ok": False, "problems": [f"{type(exc).__name__}: {exc}"[:400]]}
+        except subprocess.TimeoutExpired as exc:  # a git or rsync command: recorded, then the whole command stops
+            record["results"][t.id] = {"ok": False, "problems": [f"timeout: {exc}"[:400]]}
+            record["checked_at"] = jl.iso_utc(now())
+            write_json(path, record)
+            raise
+        record["results"][t.id]["seconds"] = round(time.time() - t0, 1)
         res = record["results"][t.id]
         log(f"selfcheck {t.id}: {'ok' if res['ok'] else 'PROBLEM: ' + '; '.join(res['problems'])}")
         record["checked_at"] = jl.iso_utc(now())
@@ -701,7 +853,8 @@ def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], correcti
     """Model calls only.  The GPU lease is held from the first call to the unload and for nothing else."""
     a = loop.args
     summary: dict[str, Any] = {"attempt": attempt, "planned_draws": len(plan), "draws_made": 0,
-                               "started": jl.iso_utc(now()), "hard_stop": jl.iso_utc(hard_stop)}
+                               "started": jl.iso_utc(now()), "hard_stop": jl.iso_utc(hard_stop),
+                               "resource_caps": loop.caps}
     prompts: dict[str, dict[str, Any]] = {}
     lease = None
     client: Any = None
@@ -1331,6 +1484,7 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
         "loop": loop.loop, "shape": loop.shape,
         "tasks_sha256": loop.lock["tasks_sha256"], "run_config": cfg or None,
         "harness_files": jl.harness_file_hashes(HARNESS_FILES),
+        "resource_caps": jl.caps_block(loop.caps, read_jsonl(loop.run_dir / "invocations.jsonl")),
         "counted": counted,
         # the two targets are judged on counted tasks only: a dry run or an anchor-only run has no verdict
         "verdict": jl.loop_verdict(counted_rows) if counted_rows else None,
@@ -1356,16 +1510,15 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
         "draws": draw_rows,
         "inputs": {name: file_sha(name) for name in ("tasks.frozen.jsonl", "selfcheck.json", "reviews_attempt1.jsonl",
                                                      "reviews_attempt2.jsonl", "reviews_merge.jsonl", "merges.jsonl",
-                                                     "requests.jsonl")},
+                                                     "requests.jsonl", "invocations.jsonl")},
         "tasks": list(rows.values()),
         "not_claimed": "Success here means: passed the frozen gates and one frontier review. It says nothing about "
                        "merge value, about tasks outside this file, or about the model without a guide.",
     }
-    earlier = getattr(loop.args, "dryrun_receipt", None)
-    if earlier:
-        before = read_json(Path(earlier))
-        if not before or not jl.seal_is_valid(before):
-            raise Refused(f"--dryrun-receipt {earlier}: not a sealed receipt")
+    # the dry run's tasks are never counted in a loop: enforced here, not left to a sentence in a document
+    before = check_dryrun_receipt(getattr(loop.args, "dryrun_receipt", None),
+                                  None if loop.shape == "dryrun" else [t.id for t in loop.tasks])
+    if before is not None:
         payload["since_dryrun"] = jl.harness_changes(before, payload)
     return payload
 
@@ -1485,6 +1638,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--run-dir", default=None, help=f"default: {DEFAULT_RUNS}/junior_loop_L<loop>")
         sp.add_argument("--cache", default=str(DEFAULT_CACHE))
         sp.add_argument("--remote-base", default="https://github.com")
+        sp.add_argument("--allow-local-remote", action="store_true",
+                        help="accept a --remote-base that is a local path or a file:// URL (tests): it is cloned "
+                             "whole, never with --filter, and refused when it is a shallow or a partial clone")
         sp.add_argument("--dry-run", action="store_true", help="list what a real run would do; change nothing")
         if tasks_filter:
             sp.add_argument("--only", choices=("all", "main", "pilot", "anchor", "reserve", "dryrun"), default="all")
@@ -1502,6 +1658,10 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--shape", choices=("loop", "dryrun", "free"), default="loop",
                         help="loop: 100 main (10 pilot), 20 anchor, 10 reserve on 5 repositories; dryrun: exactly 5 "
                              "tasks on one repository and one specialisation, never counted; free: toy runs")
+        sp.add_argument("--strict", action="store_true",
+                        help="warn about every task that has neither acceptance.expect_base nor acceptance.tool_probe")
+        sp.add_argument("--dryrun-receipt", default=None,
+                        help="sealed receipt of the dry run: refuse a loop file that holds one of its task ids")
         if name == "freeze":
             common(sp, tasks_filter=False)
             sp.add_argument("--refreeze", action="store_true", help="replace the frozen file (only before any junior call)")
@@ -1513,6 +1673,8 @@ def build_parser() -> argparse.ArgumentParser:
     ds.add_argument("--reserve-per-repo", type=int, default=jl.RESERVE_SIZE // jl.N_REPOS)
     ds.add_argument("--pilot-per-repo", type=int, default=jl.PILOT_SIZE // jl.N_REPOS)
     ds.add_argument("--shape", choices=("loop", "free"), default="loop")
+    ds.add_argument("--dryrun-receipt", default=None,
+                    help="sealed receipt of the dry run: refuse an inventory that holds one of its task ids")
     for name in ("prepare", "selfcheck"):
         sp = sub.add_parser(name)
         common(sp)
@@ -1555,7 +1717,8 @@ def build_parser() -> argparse.ArgumentParser:
         common(sp)
         if name in ("seal", "report"):
             sp.add_argument("--dryrun-receipt", default=None,
-                            help="sealed receipt of the dry run: the receipt then says what changed in the harness since")
+                            help="sealed receipt of the dry run: the receipt then says what changed in the harness "
+                                 "since; refused when one of its task ids is in this loop")
         if name == "seal":
             sp.add_argument("--export-training", action="store_true", help="also write the training export")
         if name == "export-training":
@@ -1583,6 +1746,40 @@ COMMANDS = {"validate": cmd_validate, "draw-sets": cmd_draw_sets, "freeze": cmd_
             "export-training": cmd_export_training, "gain": cmd_gain}
 
 
+def kill_scope_leftovers() -> list[int]:
+    """Under the launcher, the scope of this run holds this process and what it started.  When the
+    command ends, anything still there was left behind (a daemon of a test, a stray git): kill it.
+    Does nothing outside a scope made by the launcher."""
+    own = caps()
+    cgroup = str(own.get("cgroup") or "")
+    if own.get("launcher") != "systemd-scope" or not cgroup.rsplit("/", 1)[-1].endswith(".scope"):
+        return []
+    try:
+        text = (CGROUP_ROOT / cgroup.lstrip("/") / "cgroup.procs").read_text()
+    except OSError:
+        return []
+    left = jl.scope_leftovers(text, os.getpid())
+    for pid in left:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if left:
+        log(f"WARNING: {len(left)} process(es) were still in the scope of this run at its end and were killed: {left}")
+    return left
+
+
+def _stop_on_signal(signum: int, _frame: Any) -> None:
+    """SIGTERM or SIGHUP becomes an exception, so the command being waited for is killed with its
+    process group (``wave.communicate_or_kill``) and every ``finally`` runs (unload, lease release)."""
+    raise SystemExit(128 + signum)
+
+
+def install_signal_handlers() -> None:
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _stop_on_signal)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -1590,10 +1787,18 @@ def main(argv: list[str] | None = None) -> int:
     except Refused as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return jl.EXIT_REFUSED
+    except subprocess.TimeoutExpired as exc:
+        what = " ".join(str(c) for c in exc.cmd[:6]) if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd)
+        print(f"STOPPED: '{what} ...' did not end within {exc.timeout:.0f} s; its process group was killed. Do not run "
+              "the command again before reading: pgrep -c git ; sudo -n journalctl -k --since \"-20 min\" | "
+              "grep -i -E \"oom|Killed process\"", file=sys.stderr)
+        return jl.EXIT_TIMEOUT
     finally:
         while _OPEN_LOCKS:
             _OPEN_LOCKS.pop().close()
+        kill_scope_leftovers()
 
 
 if __name__ == "__main__":
+    install_signal_handlers()
     raise SystemExit(main())

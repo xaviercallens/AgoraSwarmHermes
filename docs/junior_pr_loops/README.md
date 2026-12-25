@@ -3,11 +3,12 @@
 - Plan: [PLAN.md](PLAN.md). Pre-registration of loop 1: [PREREG_LOOP1.md](PREREG_LOOP1.md).
 - After a loop: [TRAINING_PROTOCOL.md](TRAINING_PROTOCOL.md). Reviewing: [REVIEW_RUBRIC.md](REVIEW_RUBRIC.md).
 - Code: `src/agora_control/junior_loop.py` (rules, no subprocess), `scripts/run_junior_pr_loop.py` (runner),
-  `scripts/run_junior_pr_loop.sh` (launcher with a cleared environment).
+  `scripts/run_junior_pr_loop.sh` (launcher: a capped cgroup and a cleared environment).
 - It reuses the open-weight autonomy waves (`docs/ow_autonomy/README.md`): the SEARCH/REPLACE path,
   `validate_diff`, the network-less sandbox, the loopback-only `LocalOllamaClient`. None of them is weakened.
 
-Nothing has been run with the real model yet.
+The harness was changed after the incident of 24 Dec 2026: see [Incident of 24 Dec 2026 and guards](#incident-of-24-dec-2026-and-guards).
+Nothing has been run with the real model on this version of the harness.
 
 ## The task file
 
@@ -22,37 +23,67 @@ One JSON object per line. Example with two invented tasks: [example_tasks.jsonl]
 | `specialisation` | `lean`, `rust`, `bio`, `quantum` or `python` |
 | `set`, `pilot` | `main` (default), `anchor` or `reserve`; `pilot: true` for a pilot task. Written by `draw-sets`. In a dry-run file: leave `set` out, or write `dryrun` |
 | `allowed_files` | 1 to 5 files the junior may change. Each must be allowed by the diff policy |
-| `context_files` | optional `{path, lines: [start, end]}` excerpts shown to the junior, to keep the prompt small |
+| `context_files` | optional `{path, lines}` excerpts shown to the junior, to keep the prompt small. `lines` is `[start, end]` or several ranges `[[s1, e1], [s2, e2]]` (1-based, in file order, not overlapping, at most 8) |
 | `guide` | what to change and why. No solution in it (same rule as feedback) |
 | `checks` | the repository's own checks: `{name, cmd, timeout_s}`. `cmd` is a list, not a shell line |
-| `acceptance` | `{cmd, files, visible, timeout_s}`. `files` are written into the sandbox only. Hidden unless `visible: true` |
-| `mutation` | needed for `tests`: `{path, search, replace}`, a seeded mutant of the code under test |
+| `acceptance` | `{cmd, files, visible, timeout_s, expect_base, tool_probe}`. `files` are written into the sandbox only. Hidden unless `visible: true`. `expect_base` and `tool_probe` are optional: see "The designed failure" below |
+| `mutation` | needed for `tests`: `{path, search, replace}`, a seeded mutant of the code under test. `path` may be an allowed file: see "Controls in the file of the code under test" below |
 | `pr_title`, `pr_body` | written by the frontier. The runner adds who produced the change, the checks and the contract |
 | `cluster` | repository plus file or function; default `<repo>::<first allowed file>`. Used for the anchor set and the training split |
 | `prepare`, `prepared_dirs` | trusted set-up commands on the base tree, and the directories they build (linked into the sandbox) |
 | `env` | extra variables for the sandbox. No provider key name, no `PATH`, no `HOME` |
+| `tools` | optional `{name: absolute path}`: the task's own executables. `{name}` as a whole argument of a command is replaced by the path |
 
-`{python}` in a command is replaced by `--test-python` (default `~/venv/bin/python`).
+**Tools per task.** A repository may need its own interpreter or toolchain. `"tools": {"python": "<venv>/bin/python"}`
+makes `{python}` mean that interpreter in the task's `checks`, `acceptance`, `tool_probe` and `prepare` commands.
+Without it, `{python}` is `--test-python` (default `~/venv/bin/python`). A placeholder other than `{python}` must be
+defined in `tools`, or the file is refused. `selfcheck` refuses a task when a tool path, or the program of a check,
+of a probe or of the acceptance check, is not an executable on the machine: nothing is run for that task.
 The sandbox has no network, a temporary `HOME` and `PYTHONPATH=<tree>:<tree>/src`.
+
+**The designed failure.** `selfcheck` needs the acceptance check to fail on the base tree. A check also fails when
+its tool is missing, and that proves nothing. Two optional fields close this gap:
+
+- `acceptance.expect_base`: a regex, or a list of regexes. When the check fails on the base tree, every one must match
+  its output (stdout and stderr together, the last 20,000 characters, multi-line search). Without a match the task is
+  refused with "acceptance fails on the base tree for another reason than the designed one".
+  A regex that matches an empty output is refused in the file.
+- `acceptance.tool_probe`: a command (a list of strings), or a list of commands, that must succeed on the base tree
+  before the acceptance check runs. Example: `["{python}", "-m", "ruff", "--version"]`.
+
+Both are hidden from the junior. Old task files stay valid. `validate --strict` and `freeze --strict` print a warning
+for each task that has neither, and `freeze --strict` writes the list into `tasks.lock.json`. It is a warning, not a refusal.
+Without `expect_base`, `selfcheck` still refuses a check that ends with return code 126 or 127 (command not found).
+
+**Controls in the file of the code under test.** In a Lean module the controls sit next to the definitions, so a
+`tests` task may have to edit the file that the mutant changes. `mutation.path` may therefore be an allowed file.
+The rule is then: the mutation's `search` text is the region the candidate must leave alone. After the candidate's
+edit it must still be in the file exactly once. If it is not (rewritten, removed or repeated), no mutant is made,
+the `mutation` gate is recorded as `not_run`, and a gate that did not run never passes. Make `search` as long as the
+region to protect. When `mutation.path` is not an allowed file, nothing changes: a `search` text that does not
+apply is a defect of the task and the gate is `failed`.
 
 The prompt holds the guide, the context files and the allowed files. It must fit the context:
 `--num-ctx` (default 8192) minus `--num-predict` (default 2048) minus a margin gives a budget of
 5800 estimated tokens, of which 1650 are kept for the correction round. Use `context_files` with
-line ranges to show a part of a large file. `selfcheck` reports a task whose prompt is too large.
+line ranges to show a part of a large file. Several ranges of one file are shown as several blocks, each with
+its own line numbers. `selfcheck` reports a task whose prompt is too large, and a range that starts after the last line.
 
 ## Commands
 
 All of them take `--loop N` or `--run-dir DIR` (default
 `/mnt/disks/disk-socrateai-local-1/agora_control/verified_runs/junior_loop_L<N>`), `--cache`,
 and most take `--only all|main|pilot|anchor|reserve`, `--task-ids a,b` and `--dry-run`.
+`--remote-base` is `https://github.com` by default. A local path or a `file://` URL is refused unless
+`--allow-local-remote` is given (tests).
 
 | command | what it does | changes |
 |---|---|---|
-| `draw-sets --inventory F --out T --seed S` | draws anchor, reserve and pilot from an inventory | writes T once |
-| `validate --tasks T` | checks the file, prints its sha256 | nothing |
-| `freeze --tasks T` | copies T into the run directory, locks its sha256. `--shape dryrun` for the 5-task dry run | run directory |
+| `draw-sets --inventory F --out T --seed S` | draws anchor, reserve and pilot from an inventory. `--dryrun-receipt R`: refuses an inventory that holds a task id of the dry run | writes T once |
+| `validate --tasks T` | checks the file, prints its sha256. `--strict`, `--dryrun-receipt R` as for `freeze` | nothing |
+| `freeze --tasks T` | copies T into the run directory, locks its sha256. `--shape dryrun` for the 5-task dry run. `--strict`: warns about tasks without `expect_base` and `tool_probe`. `--dryrun-receipt R`: refuses a loop file that holds a task id of the dry run. Freezing the same file again does nothing, unless the harness code changed and the junior was not called yet: the lock is then renewed and `selfcheck` is to run again | run directory |
 | `prepare` | runs the tasks' `prepare` commands on the base tree (network allowed) | cache |
-| `selfcheck` | checks pass, acceptance fails, mutant applies, prompt fits: on the base tree | `selfcheck.json` |
+| `selfcheck` | tools are there, checks pass, tool probes succeed, acceptance fails for the designed reason, mutant applies, prompt fits: on the base tree | `selfcheck.json` |
 | `attempt --attempt 1 --hard-stop ISO` | K draws per task, then the gates, then the review files. Stops | draws, selections, review files |
 | `attempt --attempt 2 --hard-stop ISO` | one more round for tasks reviewed `defect`, with the feedback | same |
 | `frontier --patches DIR` | applies `<task id>.patch` or `<task id>.proposal` through the same gates | `draws/<task>/frontier.json` |
@@ -68,13 +99,20 @@ and most take `--only all|main|pilot|anchor|reserve`, `--task-ids a,b` and `--dr
 `--dry-run` lists what the command would do and changes nothing.
 For `attempt` it calls no model, takes no lease and clones nothing.
 
-Exit codes: `0` done. `2` refused (bad input, changed frozen file, missing or wrong reviews).
-`3` started and stopped early: run the same command again. `75` never started (PAUSE file, GPU lease
+Exit codes: `0` done. `2` refused (bad input, changed frozen file, missing or wrong reviews, a local remote).
+`3` started and stopped early: run the same command again. `4` a git, gh, rsync or prepare command did not end
+in time and its process group was killed: do **not** run the command again before the two checks of the
+incident section. `75` never started (PAUSE file, GPU lease
 held by someone else, another Ollama model resident, VRAM under the floor, hard stop past).
+
+`seal` and `report` take `--dryrun-receipt R`. The receipt then says what changed in the harness since the dry run,
+and the command is refused when a task id of the dry run is in the loop: a dry-run task is never counted.
 
 ## Launch commands
 
-Use the launcher: it clears the environment, so no provider key can reach the run.
+Use the launcher. It starts the runner inside a capped cgroup
+(`systemd-run --user --scope -p MemoryMax=8G -p TasksMax=400`; change with `JUNIOR_LOOP_MEM`, `JUNIOR_LOOP_TASKS`)
+and clears the environment, so no provider key can reach the run.
 Set a hard stop in UTC with `+00:00`. Stop everything with `touch ~/ops/PAUSE`.
 
 First the dry run of 5 tasks (one repository, one specialisation), in its own run directory.
@@ -157,6 +195,9 @@ In the run directory:
 
 - `tasks.frozen.jsonl`, `tasks.lock.json`: the frozen task file and its sha256.
 - `selfcheck.json`, `prepare.json`, `run_config.json` (the generation settings of the first run).
+- `invocations.jsonl`: one row per command that worked on the cache (clone, sandbox, push), with the resource
+  caps it ran under. `resource_caps` is also in `tasks.lock.json`, `selfcheck.json`, `prepare.json`, each phase
+  summary, each draw (`gate_caps`), `report.json` and the sealed receipt.
 - `requests.jsonl`: every model request (endpoint, model asked and returned, tokens, seconds, seed).
 - `prompts/<task>/a<attempt>.txt`: the exact prompt.
 - `draws/<task>/a<attempt>-c<i>.json`: one file per draw: text, diff, each gate, commands with their
@@ -170,7 +211,9 @@ In the run directory:
 
 ## Limits known today
 
-- Checks run with `--test-python`, not with each repository's own environment. The sandbox has no network.
+- Checks run with `--test-python` unless the task names its own interpreter in `tools`. The sandbox has no network.
+- A build that needs more than the launcher's caps (8 GB, 400 processes and threads) is killed inside the scope.
+  Raise `JUNIOR_LOOP_MEM` or `JUNIOR_LOOP_TASKS` for such a repository; the receipts record the caps that were used.
 - A prepared directory (for example `.lake`) is linked into every sandbox copy and is writable.
   A candidate's build writes into it. This is tested with a toy command only.
 - The sandbox copies the whole tree for every draw that reaches the checks. A large repository makes this slow.
@@ -179,3 +222,67 @@ In the run directory:
 - GitHub has not been asked whether it accepts the loop's commits with an empty e-mail field.
   `prs --commit-email` gives a fallback. An address given there is published.
 - The merge command was tested against a fake `gh` only.
+
+## Incident of 24 Dec 2026 and guards
+
+**What happened.** The repository cache cloned with `git clone --no-checkout --filter=blob:none <remote>`.
+On 24 Dec 2026 a helper session ran `selfcheck` with `--remote-base` set to a local directory whose repository
+was a **shallow** clone. A partial clone from a local shallow source fetches missing objects from that source,
+and each fetch started another one (git fetch, sh, git-upload-pack, pack-objects, and again). There were about
+1,050 `git`, 524 `git-upload-pack` and 524 `sh` processes and 11 GB of memory, twice (16:28 and 18:03 UTC).
+The kernel killed services of other sessions for lack of memory, the VM was restarted, and the NVIDIA driver
+could then not initialise the T4. One `git pack-objects` left behind by a stopped run used a core for 4.7 hours.
+git on the VM is 2.34.1, which has no switch to forbid these fetches (`GIT_NO_LAZY_FETCH` came later).
+No junior model was called that day, and nothing was pushed. The default remote, `https://github.com`, serves
+complete repositories and is not believed to take this path.
+
+**What now prevents it.**
+
+1. **Local remotes are refused.** A `--remote-base` that is not plainly a network address (`https://`, `http://`,
+   `ssh://`, `git://`, `host:path`) counts as local: a path, a `file://` URL, anything unknown. It is refused
+   unless `--allow-local-remote` is given. With the flag, the source must be a complete repository: a shallow clone
+   (`.git/shallow`, or `shallow` in a bare repository) or a partial clone (`remote.*.promisor`,
+   `remote.*.partialclonefilter`, `extensions.partialclone`) is refused before any git command starts, with a
+   message that names this incident. A local source is cloned whole, never with `--filter`, and with
+   `--reject-shallow`, so git refuses a shallow source too. A cached clone is checked against the `origin` it really
+   fetches from. The same guard is in `RepoCache.ensure`, which the night waves share
+   (`run_ow_autonomy_wave.py wave --allow-local-remote`, used by tests only).
+   For an `https` remote the clone command is the same as before.
+2. **Every run is capped.** `scripts/run_junior_pr_loop.sh` starts the runner with
+   `systemd-run --user --scope --quiet -p MemoryMax=${JUNIOR_LOOP_MEM:-8G} -p TasksMax=${JUNIOR_LOOP_TASKS:-400}`,
+   and keeps `env -i`, `taskset` and `-I`. A runaway command then hits the cap of its own run, not the memory of
+   the VM. Without a working `systemd-run --user` the launcher prints a warning and falls back to `prlimit --nproc`
+   (the user's processes at that moment plus `JUNIOR_LOOP_TASKS`), with no memory cap. The runner does not take the
+   launcher's word: it reads `pids.max` and `memory.max` of its own cgroup and writes `resource_caps` into every
+   record (see `invocations.jsonl` above). A command that works on the cache outside a capped cgroup logs a warning.
+3. **No orphan.** Every git, gh, rsync, prepare and sandbox command runs in its own session with a timeout. On
+   timeout, and when the runner is interrupted (Ctrl-C, SIGTERM, SIGHUP), the whole process group is killed, not the
+   first process only. A clone that failed or was killed is removed, so the next run does not take it for a good one.
+   The launcher turns off git's background garbage collection for the run (`gc.autoDetach=false`). When a command
+   started by the launcher ends, anything still in its scope is killed and logged.
+4. **A timeout is not retried blindly.** A git, gh, rsync or prepare command that times out ends the whole command
+   with exit code `4`. Before running anything again, read:
+   `pgrep -c git` and `sudo -n journalctl -k --since "-20 min" | grep -i -E "oom|Killed process"`.
+
+**Also changed then** (found while writing the first real tasks; described in "The task file" above): `selfcheck`
+tells a missing tool from the designed failure (`tools`, `tool_probe`, `expect_base`, `--strict`); `context_files`
+takes several ranges per file; a mutation may target an allowed file; `--dryrun-receipt` keeps the dry run's tasks
+out of a loop.
+
+**What these guards do not do.** They do not make a partial clone from a shallow source safe: they refuse it.
+The cap bounds one run; several runs at once each get their own 8 GB. The `prlimit` fallback caps processes only.
+A runner killed with SIGKILL cannot clean up: what it started stays inside the capped scope until it ends.
+
+## First launch of the dry run (25 Dec 2026): the GPU lease was never tried
+
+On 25 Dec 2026 at 00:31 UTC the first `attempt` of the dry run, started from commit `01f53d3`, ended at once with
+exit code `75` and no draw. Its phase summary says `never_started: "GPU lease busy: {'free': True}"`.
+No model call was made. Cause: `Lease.acquire` compared the elapsed time with the allowed wait *before* its first
+try. The runner allows a wait of 0, the clock had moved between two readings, so nothing was tried and a free lease
+was reported as busy. The earlier tests replaced the whole `Lease` class and never ran that loop.
+
+Fix: one acquisition is always tried. With a positive wait (the night waves) it is tried again every 30 s, at the
+same moments as before. `tests/test_junior_loop_lease.py` runs the real class with the real clock on a lease module
+and a state file of its own, and the start path of `attempt` through it. The pid written into the lease is the
+runner's own.
+

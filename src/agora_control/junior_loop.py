@@ -20,7 +20,11 @@ This module holds what needs no subprocess, so it is unit tested with a fake mod
 * the text of a PR, with a fail-closed check that it holds no VM path, home path, e-mail
   address, secret or private name;
 * the conditions under which the frontier session may merge a loop PR;
-* the training export (split by task cluster, anchor tasks never exported) and the seal.
+* the training export (split by task cluster, anchor tasks never exported) and the seal;
+* what the incident of 24 Dec 2026 added: the reading of the resource caps of the run
+  (:func:`resource_caps`), the designed-failure rule of ``selfcheck`` (:func:`expect_base_missing`),
+  per-task tool paths (:func:`resolve_argv`) and the mutation of a file the junior may edit
+  (:func:`apply_mutation`).
 
 Plan and pre-registration: ``docs/junior_pr_loops/``.
 """
@@ -88,6 +92,7 @@ VRAM_FLOOR_MIB = 4300
 EXIT_OK = 0
 EXIT_REFUSED = 2
 EXIT_PARTIAL = 3
+EXIT_TIMEOUT = 4  # a trusted command (git, gh, rsync, prepare) timed out and its process group was killed
 EXIT_NEVER_STARTED = 75
 
 # Order in which one draw goes through the gates.  "prompt" is recorded only when the
@@ -120,8 +125,10 @@ class Command:
 
 @dataclass(frozen=True)
 class ContextFile:
+    """A file shown to the junior: whole (``ranges`` empty) or as 1-based line ranges, in file order."""
+
     path: str
-    lines: tuple[int, int] | None = None
+    ranges: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -130,6 +137,8 @@ class Acceptance:
     files: tuple[tuple[str, str], ...]
     visible: bool = False
     timeout_s: float = 600.0
+    expect_base: tuple[str, ...] = ()  # regexes the output must match when the check fails on the base tree
+    tool_probe: tuple[tuple[str, ...], ...] = ()  # commands that must succeed on the base tree
 
 
 @dataclass(frozen=True)
@@ -163,17 +172,27 @@ class Task:
     prepared_dirs: tuple[str, ...]
     env: tuple[tuple[str, str], ...]
     content_sha256: str
+    tools: tuple[tuple[str, str], ...] = ()  # placeholder name -> absolute path of the executable
 
+
+MAX_CONTEXT_RANGES = 8
+MAX_EXPECT_BASE = 8
+MAX_TOOL_PROBES = 5
+PROBE_TIMEOUT_S = 120.0
+EXPECT_BASE_CHARS = 20000  # the end of the acceptance output that ``expect_base`` is matched against
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,39}$")
+_TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
+_PLACEHOLDER_RE = re.compile(r"^\{([a-z][a-z0-9_]{0,23})\}$")
 TASK_KEYS = frozenset({
     "id", "loop", "repo", "base_branch", "base_sha", "category", "specialisation", "set", "pilot",
     "allowed_files", "context_files", "guide", "checks", "acceptance", "mutation", "pr_title",
-    "pr_body", "cluster", "prepare", "prepared_dirs", "env"})
+    "pr_body", "cluster", "prepare", "prepared_dirs", "env", "tools"})
+ACCEPTANCE_KEYS = frozenset({"cmd", "files", "visible", "timeout_s", "expect_base", "tool_probe"})
 REQUIRED_TASK_KEYS = ("id", "loop", "repo", "base_sha", "category", "specialisation",
                       "allowed_files", "guide", "acceptance", "pr_title", "pr_body")
 
@@ -206,6 +225,46 @@ def _command(obj: Any, what: str) -> Command:
 def _commands(obj: Any, what: str) -> tuple[Command, ...]:
     _need(isinstance(obj, list), f"{what}: expected a list")
     return tuple(_command(c, f"{what}[{i}]") for i, c in enumerate(obj))
+
+
+def _line_ranges(raw: Any, what: str) -> tuple[tuple[int, int], ...]:
+    """``[start, end]`` or a list of such pairs: 1-based, increasing, not overlapping."""
+    def is_int(n: Any) -> bool:
+        return isinstance(n, int) and not isinstance(n, bool)
+
+    pairs = [raw] if isinstance(raw, list) and len(raw) == 2 and all(is_int(n) for n in raw) else raw
+    _need(isinstance(pairs, list) and 1 <= len(pairs) <= MAX_CONTEXT_RANGES
+          and all(isinstance(r, list) and len(r) == 2 and all(is_int(n) for n in r) and 1 <= r[0] <= r[1] for r in pairs),
+          f"{what}.lines must be [start, end], 1-based, or a list of 1 to {MAX_CONTEXT_RANGES} such ranges")
+    _need(all(a[1] < b[0] for a, b in zip(pairs, pairs[1:])),
+          f"{what}.lines: the ranges must be in file order and must not overlap")
+    return tuple((r[0], r[1]) for r in pairs)
+
+
+def _expect_base(raw: Any, what: str) -> tuple[str, ...]:
+    """One regex or a list of regexes; each must compile and must not match an empty output."""
+    patterns = [raw] if isinstance(raw, str) else raw
+    _need(isinstance(patterns, list) and 1 <= len(patterns) <= MAX_EXPECT_BASE
+          and all(isinstance(x, str) and x.strip() and len(x) <= 300 for x in patterns),
+          f"{what}: acceptance.expect_base must be a regex or a list of 1 to {MAX_EXPECT_BASE} regexes")
+    for pattern in patterns:
+        try:
+            vacuous = re.search(pattern, "", re.MULTILINE) is not None
+        except re.error as exc:
+            raise TaskError(f"{what}: acceptance.expect_base {pattern!r} is not a regex ({exc})") from exc
+        _need(not vacuous, f"{what}: acceptance.expect_base {pattern!r} matches an empty output: it proves nothing")
+    return tuple(patterns)
+
+
+def _tool_probe(raw: Any, what: str) -> tuple[tuple[str, ...], ...]:
+    """One command (a list of strings) or a list of commands."""
+    def is_argv(x: Any) -> bool:
+        return isinstance(x, list) and bool(x) and all(isinstance(c, str) and c for c in x)
+
+    probes = [raw] if is_argv(raw) else raw
+    _need(isinstance(probes, list) and 1 <= len(probes) <= MAX_TOOL_PROBES and all(is_argv(x) for x in probes),
+          f"{what}: acceptance.tool_probe must be a command (a list of strings) or a list of 1 to {MAX_TOOL_PROBES} commands")
+    return tuple(tuple(x) for x in probes)
 
 
 def task_content_sha256(obj: Mapping[str, Any]) -> str:
@@ -258,13 +317,8 @@ def parse_task(obj: Any) -> Task:  # noqa: C901, PLR0915 - one flat list of sche
     for i, c in enumerate(raw_context):
         _need(isinstance(c, dict) and not set(c) - {"path", "lines"} and "path" in c,
               f"{what}: context_files[{i}] must be {{path, lines}}")
-        lines = c.get("lines")
-        if lines is not None:
-            _need(isinstance(lines, list) and len(lines) == 2
-                  and all(isinstance(n, int) and not isinstance(n, bool) for n in lines)
-                  and 1 <= lines[0] <= lines[1], f"{what}: context_files[{i}].lines must be [start, end], 1-based")
-            lines = (lines[0], lines[1])
-        context.append(ContextFile(_rel(c["path"], f"{what} context_files[{i}]"), lines))
+        ranges = _line_ranges(c["lines"], f"{what}: context_files[{i}]") if c.get("lines") is not None else ()
+        context.append(ContextFile(_rel(c["path"], f"{what} context_files[{i}]"), ranges))
     _need(len({c.path for c in context}) == len(context), f"{what}: duplicate context_files")
 
     guide = obj["guide"]
@@ -278,8 +332,8 @@ def parse_task(obj: Any) -> Task:  # noqa: C901, PLR0915 - one flat list of sche
     checks = _commands(obj.get("checks", []), f"{what} checks")
     prepare = _commands(obj.get("prepare", []), f"{what} prepare")
     acc = obj["acceptance"]
-    _need(isinstance(acc, dict) and not set(acc) - {"cmd", "files", "visible", "timeout_s"} and "cmd" in acc,
-          f"{what}: acceptance must be {{cmd, files, visible, timeout_s}}")
+    _need(isinstance(acc, dict) and not set(acc) - ACCEPTANCE_KEYS and "cmd" in acc,
+          f"{what}: acceptance must be {{cmd, files, visible, timeout_s, expect_base, tool_probe}}")
     acc_cmd = _command({k: v for k, v in acc.items() if k in ("cmd", "timeout_s")}, f"{what} acceptance")
     acc_files_raw = acc.get("files", {})
     _need(isinstance(acc_files_raw, dict) and all(isinstance(v, str) for v in acc_files_raw.values()),
@@ -289,7 +343,9 @@ def parse_task(obj: Any) -> Task:  # noqa: C901, PLR0915 - one flat list of sche
     _need(not overlap, f"{what}: acceptance file is also an allowed file (it would replace the candidate's): {overlap}")
     visible = acc.get("visible", False)
     _need(isinstance(visible, bool), f"{what}: acceptance.visible must be true or false")
-    acceptance = Acceptance(acc_cmd.cmd, acc_files, visible, acc_cmd.timeout_s)
+    expect_base = _expect_base(acc["expect_base"], what) if acc.get("expect_base") is not None else ()
+    tool_probe = _tool_probe(acc["tool_probe"], what) if acc.get("tool_probe") is not None else ()
+    acceptance = Acceptance(acc_cmd.cmd, acc_files, visible, acc_cmd.timeout_s, expect_base, tool_probe)
 
     mutation = None
     raw_mut = obj.get("mutation")
@@ -298,9 +354,9 @@ def parse_task(obj: Any) -> Task:  # noqa: C901, PLR0915 - one flat list of sche
               and all(isinstance(raw_mut[k], str) for k in raw_mut), f"{what}: mutation must be {{path, search, replace}}")
         _need(bool(raw_mut["search"].strip()) and raw_mut["search"] != raw_mut["replace"],
               f"{what}: mutation needs a non-empty search text and a different replace text")
+        # The mutated file may be an allowed file (controls in the file of the code under test, as in a
+        # Lean module).  The search text is then a region the candidate must leave as it is: see apply_mutation.
         mutation = Mutation(_rel(raw_mut["path"], f"{what} mutation"), raw_mut["search"], raw_mut["replace"])
-        _need(mutation.path not in allowed_files,
-              f"{what}: the mutated file must not be an allowed file (the junior may not edit the code under test)")
     _need(obj["category"] != "tests" or mutation is not None,
           f"{what}: a tests task needs a mutation (the new test must fail on a seeded mutant)")
 
@@ -324,12 +380,82 @@ def parse_task(obj: Any) -> Task:  # noqa: C901, PLR0915 - one flat list of sche
         _need(bool(_ENV_NAME_RE.match(name)) and not ow.FRONTIER_KEY_RE.search(name)
               and name not in ("PATH", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH"),
               f"{what}: env name {name!r} is not allowed")
-    return Task(id=tid, loop=loop, repo=repo, base_branch=base_branch, base_sha=obj["base_sha"],
+    raw_tools = obj.get("tools", {})
+    _need(isinstance(raw_tools, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in raw_tools.items()),
+          f"{what}: tools must map a placeholder name to the absolute path of an executable")
+    for name, path in raw_tools.items():
+        _need(bool(_TOOL_NAME_RE.match(name)), f"{what}: tool name {name!r} must be lower case letters, digits and '_'")
+        _need(path.startswith("/") and len(path) <= 400 and not any(ch in path for ch in "\n\r\x00"),
+              f"{what}: tools[{name!r}] must be an absolute path")
+    task = Task(id=tid, loop=loop, repo=repo, base_branch=base_branch, base_sha=obj["base_sha"],
                 category=obj["category"], specialisation=obj["specialisation"], role=role, pilot=pilot,
                 allowed_files=allowed_files, context_files=tuple(context), guide=guide, checks=checks,
                 acceptance=acceptance, mutation=mutation, pr_title=title.strip(), pr_body=body.strip(),
                 cluster=cluster, prepare=prepare, prepared_dirs=prepared_dirs,
-                env=tuple(sorted(raw_env.items())), content_sha256=task_content_sha256(obj))
+                env=tuple(sorted(raw_env.items())), content_sha256=task_content_sha256(obj),
+                tools=tuple(sorted(raw_tools.items())))
+    for label, cmd in task_commands(task):
+        unknown_tools = sorted(n for n in placeholders(cmd) if n != "python" and n not in raw_tools)
+        _need(not unknown_tools, f"{what}: {label} uses a placeholder that tools does not define: "
+                                 + ", ".join("{" + n + "}" for n in unknown_tools))
+    return task
+
+
+def placeholders(cmd: Sequence[str]) -> set[str]:
+    """Names of the ``{name}`` placeholders of a command (a whole argument, never a part of one)."""
+    return {m.group(1) for m in (_PLACEHOLDER_RE.match(c) for c in cmd) if m}
+
+
+def task_commands(task: Task) -> list[tuple[str, tuple[str, ...]]]:
+    """Every command of a task with a label: prepare, checks, tool probes, acceptance."""
+    rows = [(f"prepare '{c.name}'", c.cmd) for c in task.prepare]
+    rows += [(f"check '{c.name}'", c.cmd) for c in task.checks]
+    rows += [(f"tool probe {i + 1}", cmd) for i, cmd in enumerate(task.acceptance.tool_probe)]
+    return [*rows, ("the acceptance check", task.acceptance.cmd)]
+
+
+def resolve_argv(task: Task, cmd: Sequence[str], default_python: str) -> list[str]:
+    """Replace the ``{name}`` placeholders of a command by the task's own tool paths.  ``{python}``
+    falls back to ``default_python`` (the runner's ``--test-python``) when the task names no python."""
+    tools = dict(task.tools)
+    out = []
+    for c in cmd:
+        m = _PLACEHOLDER_RE.match(c)
+        out.append(c if m is None else tools.get(m.group(1), default_python))
+    return out
+
+
+def strict_warnings(tasks: Sequence[Task]) -> list[str]:
+    """What ``--strict`` reports: tasks whose base-tree failure ``selfcheck`` cannot tell from a missing tool."""
+    return [f"task {t.id}: neither acceptance.expect_base nor acceptance.tool_probe: selfcheck cannot tell the "
+            "designed failure on the base tree from a missing tool" for t in tasks
+            if not t.acceptance.expect_base and not t.acceptance.tool_probe]
+
+
+def expect_base_missing(task: Task, output: str) -> list[str]:
+    """The ``expect_base`` regexes that the acceptance output on the base tree does not match (all must)."""
+    text = output[-EXPECT_BASE_CHARS:]
+    return [p for p in task.acceptance.expect_base if re.search(p, text, re.MULTILINE) is None]
+
+
+def range_problems(task: Task, files: Mapping[str, str | None]) -> list[str]:
+    """Line ranges of ``context_files`` that start after the last line of the file at the base commit."""
+    out = []
+    for c in task.context_files:
+        content = files.get(c.path)
+        n = len(content.splitlines()) if content is not None else 0
+        out += [f"context file {c.path}: lines {a}-{b} start after its last line ({n})"
+                for a, b in c.ranges if content is not None and a > n]
+    return out
+
+
+def dryrun_overlap(dry_receipt: Mapping[str, Any], ids: Iterable[str]) -> list[str]:
+    """Task ids of a dry-run receipt that are also in ``ids`` (a loop's task file or inventory).
+    A dry-run task is never counted in a loop, and its branch name would collide."""
+    if dry_receipt.get("kind") != "junior_loop_dryrun_receipt":
+        raise ValueError("not the receipt of a dry run")
+    dry = {str(r.get("task_id")) for r in dry_receipt.get("tasks", [])}
+    return sorted(dry & {str(i) for i in ids})
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -604,16 +730,21 @@ def prompt_paths(task: Task) -> list[ContextFile]:
     return shown
 
 
-def show_file(path: str, content: str | None, lines: tuple[int, int] | None = None) -> str:
+def show_file(path: str, content: str | None, ranges: Sequence[Any] | None = None) -> str:
+    """One block per line range (``ranges`` is one ``(start, end)`` pair or several), or the whole file."""
     if content is None:
         return (f"=== FILE: {path} ===\n(this file does not exist yet: create it with an empty SEARCH section)\n"
                 "=== END FILE ===")
     rows = content.splitlines()
-    if lines is None or (lines[0] == 1 and lines[1] >= len(rows)):
+    pairs = [tuple(ranges)] if ranges and isinstance(ranges[0], int) else [tuple(r) for r in ranges or ()]
+    if not pairs or (len(pairs) == 1 and pairs[0][0] == 1 and pairs[0][1] >= len(rows)):
         return f"=== FILE: {path} ===\n{content.rstrip(chr(10))}\n=== END FILE ==="
-    start, end = lines[0], min(lines[1], len(rows))
-    body = "\n".join(rows[start - 1:end])
-    return f"=== FILE: {path} (lines {start}-{end} of {len(rows)}) ===\n{body}\n=== END FILE ==="
+    blocks = []
+    for first, last in pairs:
+        start, end = first, min(last, len(rows))
+        body = "\n".join(rows[start - 1:end])
+        blocks.append(f"=== FILE: {path} (lines {start}-{end} of {len(rows)}) ===\n{body}\n=== END FILE ===")
+    return "\n\n".join(blocks)
 
 
 def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correction | None = None,
@@ -621,7 +752,7 @@ def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correct
     """The user prompt.  The acceptance check appears only when the task marks it visible."""
     allowed = "\n".join(
         f"- {p}" + ("" if files.get(p) is not None else " (does not exist yet: create it)") for p in task.allowed_files)
-    shown = "\n\n".join(show_file(c.path, files.get(c.path), c.lines) for c in prompt_paths(task))
+    shown = "\n\n".join(show_file(c.path, files.get(c.path), c.ranges) for c in prompt_paths(task))
     parts = [
         f"Repository: {task.repo}\nTask {task.id} ({task.category}, {task.specialisation})\n",
         f"What to do and why (from the senior reviewer):\n-----\n{task.guide.strip()}\n-----\n",
@@ -742,6 +873,25 @@ def check_scope(task: Task, files: Sequence[str]) -> None:
         raise ow.PolicyViolation(f"diff touches files outside the task scope: {outside}")
 
 
+def apply_mutation(task: Task, source: str | None) -> tuple[str | None, dict[str, Any] | None]:
+    """(text of the mutant, None), or (None, the ``mutation`` gate record that says why there is no mutant).
+
+    ``source`` is the file under test after the candidate's edit.  The search text must be there
+    exactly once.  When the mutated file is one the junior may edit (controls in the same file as
+    the code under test), a candidate that removed, changed or repeated that text edited the region
+    it had to leave alone: the gate is then ``not_run``, which never passes.  When the junior may not
+    edit the file, a search text that does not apply is a defect of the task: ``failed``."""
+    mutation = task.mutation
+    if mutation is None:
+        raise ValueError(f"task {task.id} has no mutation")
+    if source is not None and source.count(mutation.search) == 1:
+        return source.replace(mutation.search, mutation.replace, 1), None
+    if mutation.path in task.allowed_files:
+        return None, gate("mutation", "not_run", "the candidate changed the code under test: the text the seeded mutant "
+                                                 "replaces must still be in the file exactly once after the edit")
+    return None, gate("mutation", "failed", "the seeded mutant does not apply to the code under test")
+
+
 def furthest_draw(draws: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
     """The draw that got furthest through the gates (first one on a tie)."""
     best, best_rank = None, -1
@@ -762,6 +912,9 @@ def mechanical_summary(task: Task, draw: Mapping[str, Any] | None) -> str:
         return "The automatic checks passed. The reviewer did not accept the change (see the feedback)."
     failed = str(draw.get("failed_gate") or "")
     record = next((g for g in draw.get("gates", []) if g.get("gate") == failed), {})
+    if failed == "mutation" and record.get("status") == "not_run":
+        return ("Your edit changed the existing code that the new tests are about. Leave that code exactly as it is "
+                "and only add what the task asks for.")
     if failed in ("acceptance", "mutation") and not task.acceptance.visible:
         return ("The change did not pass the reviewer's acceptance check (not shown to you)."
                 if failed == "acceptance" else
@@ -1469,6 +1622,51 @@ def training_rows(task: Task, *, prompts: Mapping[int, str], draws: Sequence[Map
 
 
 # --- seal --------------------------------------------------------------------------------
+
+def resource_caps(*, proc_cgroup: Path = Path("/proc/self/cgroup"), cgroup_root: Path = Path("/sys/fs/cgroup"),
+                  launcher: str | None = None, rlimit_nproc: int | None = None) -> dict[str, Any]:
+    """What bounds this process, read from its own cgroup (v2): ``pids.max`` and ``memory.max``.
+
+    ``capped`` is true only when both are set on the cgroup of the process itself, which is what
+    ``systemd-run --user --scope -p MemoryMax=.. -p TasksMax=..`` does.  It is measured, not taken
+    from the launcher's word: ``launcher`` (what the launcher says it did) and ``rlimit_nproc`` are
+    recorded next to it and decide nothing."""
+    path = None
+    try:
+        for line in Path(proc_cgroup).read_text().splitlines():
+            parts = line.split(":", 2)
+            if len(parts) == 3 and parts[0] == "0":
+                path = parts[2]
+    except OSError:
+        path = None
+
+    def limit(name: str) -> int | None:
+        try:
+            text = (Path(cgroup_root) / str(path).lstrip("/") / name).read_text().strip()
+        except OSError:
+            return None
+        return int(text) if text.isdigit() else None
+
+    pids, memory = (limit("pids.max"), limit("memory.max")) if path is not None else (None, None)
+    return {"capped": pids is not None and memory is not None, "cgroup": path, "pids_max": pids,
+            "memory_max_bytes": memory, "launcher": launcher, "rlimit_nproc": rlimit_nproc}
+
+
+def caps_block(this_command: Mapping[str, Any], invocations: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The receipt's account of the resource caps: this command, and every earlier command of the run
+    that worked on the cache (clone, sandbox, push)."""
+    uncapped = [{"at": r.get("at"), "command": r.get("command")} for r in invocations
+                if not (r.get("resource_caps") or {}).get("capped")]
+    return {"this_command": dict(this_command), "invocations": len(invocations),
+            "uncapped_invocations": uncapped,
+            "every_invocation_capped": bool(invocations) and not uncapped}
+
+
+def scope_leftovers(cgroup_procs_text: str, own_pid: int) -> list[int]:
+    """Process ids of a ``cgroup.procs`` text other than ``own_pid``: what a run left behind in its scope."""
+    pids = [int(x) for x in cgroup_procs_text.split() if x.isdigit()]
+    return sorted(p for p in pids if p != own_pid) if own_pid in pids else []
+
 
 def seal(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Add ``receipt_sha256``: the hash of the receipt without that field (sorted keys)."""

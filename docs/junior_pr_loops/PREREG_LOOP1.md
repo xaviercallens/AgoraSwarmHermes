@@ -287,3 +287,7 @@ No junior call before every line is filled, in a commit that changes only this s
 | harness code fingerprint at the freeze (`tasks.lock.json`) | to fill |
 | digest of `qwen3.5:9b` | recorded by the first call, copied here after the pilot |
 | date and hours of the pilot (owner) | to fill |
+
+## Amendment 1 (25 December 2026): harness changed after the incident of 24 December 2026
+
+The harness (`junior_loop.py`, `run_junior_pr_loop.py`, `run_junior_pr_loop.sh`, `run_ow_autonomy_wave.py`) was changed after the incident of 24 Dec 2026 and before any junior call with this version: nothing was run with the model on it. What happened and what changed is in [README.md](README.md), section "Incident of 24 Dec 2026 and guards". The first launch of the dry run (25 Dec 2026, 00:31 UTC, commit `01f53d3`) ended with exit code 75 before any model call, because the GPU lease was never tried; that fix is part of this change (README.md, "First launch of the dry run"). A dry run started from `01f53d3` would use the harness as it was before this change; a loop's receipt lists the files that differ from its dry run under `since_dryrun` (`seal --dryrun-receipt`).
