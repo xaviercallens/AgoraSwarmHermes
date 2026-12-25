@@ -16,8 +16,8 @@ import pytest
 
 from agora_control import junior_loop as jl
 from agora_control import junior_loop_supervisor as sup
-from junior_loop_fakes import (FAILED, GREEN, HEAD, PENDING, T0, Clock, Rig, add_merge_reviews, add_reviews, defect, make_run,
-                               ok, task, toy_rows, write)
+from junior_loop_fakes import (FAILED, GREEN, HEAD, INFRA, PENDING, T0, Clock, Rig, add_merge_reviews, add_reviews, defect,
+                               make_run, ok, task, toy_rows, write)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -199,7 +199,7 @@ def test_a_loop_runs_one_step_per_tick_and_waits_where_a_frontier_agent_is_neede
     assert "# Junior PR loop status: junior_loop_L1 (loop 1, free)" in status and "| state | **DONE**" in status
     assert "| outcomes of the scored tasks | direct 2, corrected 1, frontier 0, failed 1, not finished 0 (of 4) |" in status
     assert "| anchor set | 1 direct of 1 reviewed (1 tasks) |" in status and "| phase | done (sealed) |" in status
-    assert "| PRs with CI | opened 3, merged 2, closed 0, open 1 (CI green 1, pending 0, failed 0, no CI 0) |" in status
+    assert "| PRs with CI | opened 3, merged 2, closed 0, open 1 (CI green 1, pending 0, failed 0, ci_infra 0, no CI 0) |" in status
     assert "| agreement control (reported) | selected candidates: AGREED 7, SINGLE 0 |" in status
     assert "| GPU seconds | lease 42.0, model 31.5 |" in status and str(tmp_path) not in status
     assert "| tasks | 5 (4 main of which 2 pilot, 1 anchor, 0 reserve; the pilot counts) |" in status
@@ -669,6 +669,61 @@ def test_seal_waits_for_the_first_ci_reading_but_not_for_ever(tmp_path):
     assert sup.ci_state({}, T0) == "unread" and sup.ci_state({"collected_at": "x", "ci": FAILED}, T0) == "failed"
     old = {"collected_at": "x", "ci": {"total": 0}, "opened_at": jl.iso_utc(T0 - dt.timedelta(hours=1))}
     assert sup.ci_state(old, T0) == "none" and sup.ci_state({**old, "opened_at": jl.iso_utc(T0)}, T0) == "pending"
+
+
+def test_ci_stopped_by_github_infrastructure_waits_suggests_one_rerun_and_stops_nothing(tmp_path):
+    """rusty-SUNDIALS #107, 25 Dec 2026: a macOS job never got a runner and ended 'cancelled'.  It is not a failed
+    check: no kill criterion, no merge, a suggested re-run that the supervisor never runs."""
+    rig = reviewed_rig(tmp_path, prs="open")
+    rig.tick()                                         # prs
+    rig.runner.ci = {"t1": INFRA}
+    rig.runner.reruns = {"t1": ["gh run rerun 51767890786 --failed -R own/proj"]}
+    add_merge_reviews(rig.run, ["t1", "t2"], clock=rig.clock)
+    seen = [rig.tick() for _ in range(6)]
+    assert all(r["state"] != sup.NEEDS_HUMAN for r in seen)
+    assert sup.RunView(rig.run).kill_flags()["prs_with_ci_infra"] == ["t1"]
+    assert sup.RunView(rig.run).kill_flags()["stop"] is False
+    merges = [argv for argv in rig.runner.calls if argv[0] == "merge-reviewed"]
+    assert merges and all(argv[-1] == "t2" for argv in merges)          # t1 is never a merge candidate on infra
+    note = [n for n in seen[-1]["notes"] if n.startswith("PR of t1: CI stopped by GitHub infrastructure")]
+    assert note and "(macos)" in note[0] and "gh run rerun 51767890786 --failed -R own/proj" in note[0]
+    assert "suggested, not run" in note[0]
+    status = (rig.run / "STATUS.md").read_text()
+    assert "ci_infra 1 (t1)" in status and "failed 0" in status
+    # the seal waits for an infra check like for a pending one (within seal_ci_wait_hours)
+    assert "seal" not in [r["ran"]["step"] for r in seen if r["ran"]] and seen[-1]["phase"] == "ci before the seal"
+    # once the re-run passed (read at the next slow poll, every 60 minutes), the loop is sealed and t1 is merged
+    rig.runner.ci = {"t1": GREEN}
+    steps = [(rig.tick()["ran"] or {}).get("step") for _ in range(16)]
+    assert "seal" in steps and "merge-reviewed" in steps
+    assert any(argv[0] == "merge-reviewed" and argv[-1] == "t1" for argv in rig.runner.calls)
+    # the order of the readings: a failed check is read before an infra one, an infra one before a success
+    assert sup.ci_state({"collected_at": "x", "ci": INFRA}, T0) == "infra"
+    assert sup.ci_state({"collected_at": "x", "ci": {**INFRA, "failed": ["lint"]}}, T0) == "failed"
+    assert sup.ci_state({"collected_at": "x", "ci": {**INFRA, "pending": ["win"]}}, T0) == "pending"
+    after = {"pr_number": 1, "merged": True, "merged_at": jl.iso_utc(T0), "collected_at": jl.iso_utc(T0 + dt.timedelta(hours=2)),
+             "base_ci_after_merge": INFRA}
+    assert sup.pr_phase(after, T0 - dt.timedelta(hours=1)) == "merged_unchecked"   # not settled on an infra reading
+
+
+def test_a_moved_head_needs_a_merge_review_of_the_new_head(tmp_path):
+    """rusty-SUNDIALS #106: "Update branch" moved the head; the supervisor asks for a review of the new head."""
+    rig = reviewed_rig(tmp_path, prs="open")
+    rig.tick()                                         # prs
+    new = "e" * 40
+    rig.runner.pr_head = {"t1": new}
+    add_merge_reviews(rig.run, ["t1", "t2"], clock=rig.clock)   # reviews of the loop's own commits
+    seen = [rig.tick() for _ in range(4)]
+    assert any(n.startswith("PR of t1: its head moved after the loop's push (cccccccc -> eeeeeeee)") for n in seen[-1]["notes"])
+    assert not any(argv[0] == "merge-reviewed" and "t1" in argv[-1].split(",") for argv in rig.runner.calls)
+    items = [w for w in seen[-1]["waiting_for"] if w["kind"] == "merge_review"]
+    assert items and items[0]["task_ids"] == ["t1"]
+    assert "merge: 1" in (rig.run / "STATUS.md").read_text()
+    add_merge_reviews(rig.run, ["t1"], head=new, clock=rig.clock)
+    for _ in range(3):
+        rig.tick()
+    assert any(argv[0] == "merge-reviewed" and argv[-1] == "t1" for argv in rig.runner.calls)
+    assert json.loads((rig.run / "prs" / "t1.json").read_text())["merged"] is True
 
 
 # ------------------------------------------------------------------ pause, deadline, window, harness

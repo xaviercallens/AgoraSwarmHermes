@@ -23,6 +23,8 @@ DIFF = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@
 GREEN = {"total": 1, "success": ["ci"], "skipped": [], "pending": [], "failed": []}
 PENDING = {"total": 1, "success": [], "skipped": [], "pending": ["ci"], "failed": []}
 FAILED = {"total": 1, "success": [], "skipped": [], "pending": [], "failed": ["ci"]}
+# GitHub found no runner for one job (cancelled): the CI of rusty-SUNDIALS #107 on 25 Dec 2026, in small
+INFRA = {"total": 2, "success": ["ci"], "skipped": [], "pending": [], "failed": [], "infra": ["macos"]}
 
 
 class Clock:
@@ -108,6 +110,8 @@ class FakeRunner:
         self.pr_outcome: dict[str, str] = {}    # task id -> an outcome other than pr_opened, used once
         self.ci: dict[str, dict[str, Any]] = {}
         self.base_ci: dict[str, Any] = dict(GREEN)
+        self.pr_head: dict[str, str] = {}       # task id -> the head GitHub shows (after an "Update branch")
+        self.reruns: dict[str, list[str]] = {}  # task id -> suggested 'gh run rerun' commands of collect
         self.pids = iter(range(4000, 9000))
 
     # ---- the launcher interface
@@ -246,7 +250,8 @@ class FakeRunner:
                 continue
             merged = bool(rec.get("merged"))
             rec.update(state="MERGED" if merged else rec.get("force_state", "OPEN"), collected_at=jl.iso_utc(self.clock()),
-                       ci=dict(self.ci.get(t.id, GREEN)))
+                       ci=dict(self.ci.get(t.id, GREEN)), pr_head_sha=self.pr_head.get(t.id, rec.get("head_sha")),
+                       ci_infra_rerun=list(self.reruns.get(t.id, [])))
             if merged:
                 rec.update(merge_commit="d" * 40, base_ci_after_merge=dict(self.base_ci))
                 broke = broke or bool(self.base_ci.get("failed"))
@@ -263,7 +268,8 @@ class FakeRunner:
         for tid in [i for i in ids if i]:
             rec = view.facts()[tid].pr
             review = view.merge_reviews.get(tid)
-            good = review is not None and review.verdict == "ok" and review.head_sha == rec["head_sha"] and not rec.get("merged")
+            head = rec.get("pr_head_sha") or rec["head_sha"]
+            good = review is not None and review.verdict == "ok" and review.head_sha == head and not rec.get("merged")
             rows.append(jl.chain_row(rows[-1]["row_sha256"] if rows else "", {
                 "at": jl.iso_utc(self.clock()), "task_id": tid, "decision": "merged" if good else "refused"}))
             if good:

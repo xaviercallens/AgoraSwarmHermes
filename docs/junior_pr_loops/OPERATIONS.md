@@ -9,6 +9,7 @@ Amendment 3 (the cross-repository validation run before the freeze, and the loop
 own file, `PREREG_LOOP1_AMENDMENT_3.md`, with `loop1_sets.json` (pull request #46).
 Amendment 4 (`PREREG_LOOP1_AMENDMENT_4.md`): the harness fixes after the cross-repository run (edit rules, create
 rule, `--public-names-file`); loop 1 is frozen from the commit that holds it, and its 130 records pass `selfcheck` again.
+The cross-repository validation run (10 tasks, outside the 100) is reported in `CROSSREPO_REPORT_2026-12-25.md`.
 
 - Code: `src/agora_control/junior_loop_supervisor.py` (state machine, no subprocess),
   `src/agora_control/junior_loop_review_queue.py` (review packets and verdicts),

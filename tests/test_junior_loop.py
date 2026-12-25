@@ -855,7 +855,7 @@ def _pr(**over):
 def test_merge_allowed_only_when_every_condition_holds():
     d = jl.merge_decision(**merge_inputs())
     assert d == {"merge": True, "reasons": [], "method": "squash", "ci_basis": "ci", "head_sha": HEAD, "branch": BRANCH,
-                 "ci": {"total": 1, "success": ["ci"], "skipped": [], "pending": [], "failed": []}}
+                 "ci": {"total": 1, "success": ["ci"], "skipped": [], "pending": [], "failed": [], "infra": []}}
 
 
 @pytest.mark.parametrize("over,reason", [
@@ -915,6 +915,121 @@ def test_merge_method_ci_basis_and_frontier_switch():
     frontier = {**merge_inputs()["record"], "producer": "frontier"}
     assert jl.merge_decision(**merge_inputs(record=frontier, include_frontier=True))["merge"]
     assert jl.ci_summary(None)["total"] == 0 and jl.ci_summary([{"state": "PENDING"}])["pending"] == ["?"]
+
+
+def _check(conclusion, **extra):
+    return {"__typename": "CheckRun", "name": "macos", "status": "COMPLETED", "conclusion": conclusion, **extra}
+
+
+NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
+CAPACITY = "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+
+
+@pytest.mark.parametrize("item,bucket", [
+    (_check("CANCELLED"), "infra"),
+    (_check("STARTUP_FAILURE"), "infra"),
+    (_check("STALE"), "infra"),
+    (_check("TIMED_OUT", steps_run=0), "infra"),
+    (_check("TIMED_OUT", steps_run=4), "failed"),
+    (_check("TIMED_OUT"), "failed"),                                # steps unknown: a failed check
+    (_check("FAILURE", annotations=[CAPACITY, NOT_ACQUIRED]), "infra"),
+    (_check("FAILURE", annotations=[CAPACITY]), "failed"),          # the notice alone proves nothing
+    (_check("FAILURE"), "failed"),
+    (_check("ACTION_REQUIRED"), "failed"),
+    (_check("SUCCESS", annotations=[NOT_ACQUIRED]), "success"),
+    ({"__typename": "CheckRun", "name": "macos", "status": "QUEUED", "conclusion": ""}, "pending"),
+    ({"__typename": "StatusContext", "context": "macos", "state": "ERROR"}, "failed"),
+])
+def test_ci_summary_tells_github_infrastructure_from_a_failed_check(item, bucket):
+    ci = jl.ci_summary([item, _check("SUCCESS", name="linux")])
+    assert [k for k in ("success", "skipped", "pending", "failed", "infra") if "macos" in ci[k]] == [bucket]
+    assert ci["total"] == 2
+    assert sum(len(ci[k]) for k in ("success", "skipped", "pending", "failed", "infra")) == 2
+
+
+def test_infra_checks_block_a_merge_raise_no_kill_flag_and_get_a_suggested_rerun():
+    url = "https://github.com/own/proj/actions/runs/51767890786/job/160038063219"
+    rollup = [_check("SUCCESS", name="linux"), _check("CANCELLED", detailsUrl=url),
+              _check("FAILURE", name="win", detailsUrl=url.replace("51767890786", "12"), annotations=[NOT_ACQUIRED])]
+    d = jl.merge_decision(**merge_inputs(pr=_pr(statusCheckRollup=rollup)))
+    assert d["merge"] is False and d["reasons"] == ["ci_infra"] and d["ci"]["infra"] == ["macos", "win"]
+    assert jl.ci_infra_reruns(rollup, "own/proj") == ["gh run rerun 12 --failed -R own/proj",
+                                                      "gh run rerun 51767890786 --failed -R own/proj"]
+    assert jl.ci_infra_reruns([_check("CANCELLED")], "own/proj") == []      # no Actions link: nothing to suggest
+    assert jl.actions_job({"details_url": url}) == ("51767890786", "160038063219")
+    # a failed check next to an infra one is still a failed check
+    both = jl.merge_decision(**merge_inputs(pr=_pr(statusCheckRollup=[*rollup, _check("FAILURE", name="lint")])))
+    assert both["reasons"] == ["ci_failed", "ci_infra"]
+    kill = jl.kill_flags(false_description_rate=None, policy_bypasses=[], prs_breaking_checks=[],
+                         prs_with_ci_infra=["RS-I01"])
+    assert kill["stop"] is False and kill["pr_breaks_target_checks"] is False and kill["prs_with_ci_infra"] == ["RS-I01"]
+    assert "prs_with_ci_infra" not in {k for k, v in kill.items() if v is True}
+
+
+NEW = "e" * 40
+BASE1 = "f" * 40
+PATCH = "@@ -1,2 +1,2 @@\n # Proj\n-Hello teh world\n+Hello the world"
+FILES = [{"filename": "README.md", "status": "modified", "patch": PATCH}]
+
+
+def _merge(sha, first, second=BASE1, on_base=True):
+    return {"sha": sha, "parents": [first, second], "second_parent_on_base": on_base}
+
+
+def test_base_update_check_accepts_only_merges_of_the_base_that_keep_the_diff():
+    moved = [{**FILES[0], "patch": PATCH.replace("-1,2 +1,2", "-5,2 +5,2")}]   # lines above the change moved
+    ok = jl.base_update_check(recorded_head=HEAD, pr_head=NEW, chain=[_merge(NEW, HEAD)], loop_files=FILES, pr_files=moved)
+    assert ok == {"ok": True, "reasons": [], "recorded_head": HEAD, "head": NEW, "commits": [NEW]}
+    two = jl.base_update_check(recorded_head=HEAD, pr_head=NEW, chain=[_merge(NEW, "d" * 40), _merge("d" * 40, HEAD)],
+                               loop_files=FILES, pr_files=FILES)
+    assert two["ok"] and two["commits"] == [NEW, "d" * 40]
+
+    def reasons(**over):
+        kw = dict(recorded_head=HEAD, pr_head=NEW, chain=[_merge(NEW, HEAD)], loop_files=FILES, pr_files=FILES)
+        out = jl.base_update_check(**{**kw, **over})
+        assert out["ok"] is False
+        return out["reasons"]
+
+    assert reasons(pr_files=[*FILES, {"filename": "calc.py", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b"}]) == \
+        ["diff_against_the_base_changed"]
+    assert reasons(pr_files=[{**FILES[0], "patch": PATCH + "\n+one more line"}]) == ["diff_against_the_base_changed"]
+    assert reasons(pr_files=[{"filename": "README.md", "status": "modified"}]) == ["diff_against_the_base_not_comparable"]
+    assert reasons(loop_files=[], pr_files=[]) == ["diff_against_the_base_not_comparable"]
+    assert reasons(pr_files=None) == ["diff_against_the_base_not_comparable"]
+    assert reasons(chain=[{"sha": NEW, "parents": [HEAD]}]) == ["commit_after_the_recorded_head_is_not_a_merge_of_the_base"]
+    assert reasons(chain=[_merge(NEW, HEAD, on_base=False)]) == ["merge_parent_is_not_on_the_base_branch"]
+    assert reasons(chain=[_merge(NEW, HEAD, on_base=None)]) == ["merge_parent_is_not_on_the_base_branch"]
+    assert reasons(chain=[_merge("d" * 40, HEAD)]) == ["commits_after_the_recorded_head_unreadable"]
+    assert reasons(chain=[]) == ["commits_after_the_recorded_head_unreadable"]
+    assert reasons(chain=[_merge(NEW, "d" * 40)]) == ["recorded_head_not_reached"]
+    long = [_merge(f"{i:040x}" if i else NEW, f"{i + 1:040x}") for i in range(jl.MAX_BASE_UPDATE_MERGES)]
+    assert reasons(chain=long) == ["too_many_commits_after_the_recorded_head"]
+    assert reasons(pr_head=HEAD) == ["no_new_head_to_check"] and reasons(recorded_head="abc") == ["no_new_head_to_check"]
+    assert jl.is_commit_id(HEAD) and not jl.is_commit_id(None) and not jl.is_commit_id("B" * 40)
+
+
+def test_merge_decision_takes_the_new_head_only_with_a_passing_base_update_check():
+    upd = jl.base_update_check(recorded_head=HEAD, pr_head=NEW, chain=[_merge(NEW, HEAD)], loop_files=FILES, pr_files=FILES)
+    review = jl.MergeReview("t1", "ok", NEW, "2026-12-24T11:00:00+00:00", "claude-code")
+    d = jl.merge_decision(**merge_inputs(pr=_pr(headRefOid=NEW), review=review, base_update=upd))
+    assert d["merge"] is True and d["head_sha"] == NEW and d["recorded_head_sha"] == HEAD
+    assert d["updated_from_base"] is True and d["update_commits"] == [NEW]
+    # the review of the loop's own commit does not cover the new head
+    old = jl.merge_decision(**merge_inputs(pr=_pr(headRefOid=NEW), base_update=upd))
+    assert old["reasons"] == ["merge_review_is_for_another_commit"]
+    # a check made for another head, or a failed check, leaves the head refused with the check's reasons
+    other = {**upd, "head": "c" * 40}
+    assert "head_sha_differs_from_the_recorded_one" in jl.merge_decision(
+        **merge_inputs(pr=_pr(headRefOid=NEW), review=review, base_update=other))["reasons"]
+    bad = jl.base_update_check(recorded_head=HEAD, pr_head=NEW, chain=[{"sha": NEW, "parents": [HEAD]}],
+                               loop_files=FILES, pr_files=FILES)
+    r = jl.merge_decision(**merge_inputs(pr=_pr(headRefOid=NEW), review=review, base_update=bad))["reasons"]
+    assert r == ["head_sha_differs_from_the_recorded_one", "commit_after_the_recorded_head_is_not_a_merge_of_the_base",
+                 "merge_review_is_for_another_commit"]   # the review of the new head is no review of the loop's commit
+    # without a check the old rule holds, and an unchanged head ignores any check
+    assert "head_sha_differs_from_the_recorded_one" in jl.merge_decision(**merge_inputs(pr=_pr(headRefOid=NEW)))["reasons"]
+    same = jl.merge_decision(**merge_inputs(base_update=upd))
+    assert same["merge"] and same["head_sha"] == HEAD and "updated_from_base" not in same
 
 
 def test_merge_reviews_file_and_merge_log_chain():
