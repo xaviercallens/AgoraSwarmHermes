@@ -47,6 +47,20 @@
       (`with pytest.raises(ValueError):`) ; proposition d'amendement dans `docs/junior_pr_loops/OPERATIONS.md`, « Open points »
 - [ ] Binaires périmés : un répertoire cible Cargo par commit de base, si un fichier hors de la tâche diffère entre deux bases
 
+## Boucle 2 (décision du 25/12, outils de format activés) — `docs/junior_pr_loops/IMPLEMENTATION_PLAN_LOOP2.md`
+- [ ] Étape 0 : feuille de route, TODO, plan d'implémentation
+- [ ] Étape 1 : heuristiques de prompt (liste de contrôle, conventions Rust / Lean / Python), interrupteur `prompt_heuristics`
+- [ ] Étape 2 : squelette de test et un exemple réussi (`test_skeleton`, `fewshot`, `freeze --fewshot-file`)
+- [ ] Étape 3 : tirages par catégorie (`draws_by_category`), `think_for` en option
+- [ ] Étape 4 : bloc sans `FILE:` (`strict_blocks`), lint des nouveaux fichiers (`lint_new_files`), commentaire de doc (`doc_check`)
+- [ ] Étape 5 : outils après l'édition (`post_edit_tools`), « junior seul » et « junior + outils » dans le reçu
+- [ ] Étape 6 : auto-réparation mécanique, tentatives 2 à 5 (`self_repair`), étapes du superviseur
+- [ ] Étape 7 : brouillon de pré-enregistrement de la boucle 2 (`PREREG_LOOP2.md`)
+- [ ] Après le scellement de la boucle 1 : mettre le checkout du superviseur sur `main` fusionné
+- [ ] Vérification sur les 10 tâches de réserve de la boucle 1 (bras 0 contre bras 1, mêmes graines, revue à l'aveugle), puis décision
+- [ ] Inventaire de la boucle 2 : 100 nouvelles tâches principales + les 20 mêmes ancrages + 10 réserves ; gel, puis lancement
+- [ ] Plus tard : distillation LoRA du générateur après les boucles 1 et 2 (pré-enregistrée, ancrages et réserves tenus à l'écart)
+
 ## Modèle en boucle (décision du 23/12)
 - [ ] Pré-enregistrer la comparaison profondeur fixe + KV terminal contre modèle ordinaire (3 graines chacun, seuils modestes)
 - [ ] Si elle tient : essai à plus grande échelle, puis étude d'un cœur en boucle pour le compagnon junior
