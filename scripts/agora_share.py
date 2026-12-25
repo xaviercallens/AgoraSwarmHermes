@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Share skills, results and Markdown between coding sessions: files to a private GCS prefix, a signed AMCP event on Kafka or GCS.
 
-  agora_share.py [--transport kafka|gcs|auto] publish --from NAME --kind skill|result|doc --summary TEXT FILE...
+  agora_share.py [--transport kafka|gcs|auto] publish --from NAME --kind KIND --summary TEXT [--data FILE.json] [FILE...]
   agora_share.py [--transport ...] inbox [--kind K] [--since TIME]
   agora_share.py [--transport ...] pull EVENT_ID     (into a new directory; hashes checked)
+
+Kinds: skill, result, doc (files), and for the guided junior PR loop: loop (status of a loop), review_request (a review
+packet for another AI coding agent), review_verdict (its answer). --data puts a small JSON object into the signed event
+itself (at most 32 KiB); an event needs at least one file or --data. Events without data are read as before.
 
 Transport (env AGORA_SHARE_TRANSPORT, default auto): kafka = the broker of this VM; gcs = one object per event under
 <bucket>/events/, for sessions that are not on this VM; auto = kafka if the broker answers, else gcs.
@@ -45,6 +49,8 @@ HOME_VM = "socreateai-agora-hermes-node1"
 KID = "dev-k1"
 SUFFIXES, MAX_BYTES = {".md", ".json", ".jsonl", ".txt", ".tsv", ".csv", ".log", ".yaml", ".yml"}, 5 * 1024 * 1024
 MAX_EVENT_BYTES = 256 * 1024
+KINDS = ("skill", "result", "doc", "loop", "review_request", "review_verdict")
+MAX_DATA_BYTES = 32 * 1024
 EVENT_NAME_RE = re.compile(r"^(\d{13})_(amcp-[0-9a-f]{16})\.json$")
 SECRET_RE = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{24,}|hf_[A-Za-z0-9]{30,}|AIza[0-9A-Za-z_-]{35}")
 SECRET_HELP = ("fetch the shared key: gcloud secrets versions access latest --secret=agora-amcp-share-key > ~/.agora/share.key"
@@ -86,6 +92,20 @@ def check_file(path: Path) -> bytes:
         raise ValueError(f"{path.name}: larger than {MAX_BYTES} bytes")
     if SECRET_RE.search(data):
         raise ValueError(f"{path.name}: looks like it holds a credential; not uploaded")
+    return data
+
+
+def check_data(data: object) -> dict | None:
+    """The small JSON object an event may carry in its signed payload: an object, bounded, with no credential in it."""
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError("event data must be a JSON object")
+    raw = json.dumps(data, sort_keys=True).encode()
+    if len(raw) > MAX_DATA_BYTES:
+        raise ValueError(f"event data is larger than {MAX_DATA_BYTES} bytes: share it as a file")
+    if SECRET_RE.search(raw):
+        raise ValueError("event data looks like it holds a credential; not published")
     return data
 
 
@@ -136,17 +156,23 @@ def publish_event(env: SignedAMCPEnvelope, transport: str) -> None:
         write_gcs_event(env)
 
 
-def publish(sender: str, kind: str, summary: str, files: list[Path], transport: str = "kafka") -> str:
+def publish(sender: str, kind: str, summary: str, files: list[Path], transport: str = "kafka", data: dict | None = None) -> str:
+    if kind not in KINDS:
+        raise ValueError(f"unknown kind {kind!r} (one of {', '.join(KINDS)})")
+    if not files and data is None:
+        raise ValueError("nothing to publish: give at least one file or --data")
     blobs = [(p, check_file(p)) for p in files]  # all files are checked before anything is uploaded
+    extra = check_data(data)
     secret = key()  # fail before uploading when this machine has no key
     entries = []
-    for path, data in blobs:
-        digest = hashlib.sha256(data).hexdigest()
+    for path, blob in blobs:
+        digest = hashlib.sha256(blob).hexdigest()
         uri = f"{BUCKET}/{kind}/{digest[:16]}/{path.name}"
         subprocess.run(["gcloud", "storage", "cp", "--quiet", str(path), uri], check=True, capture_output=True, timeout=300)
         entries.append({"name": path.name, "uri": uri, "sha256": digest})
+    payload = {"kind": kind, "summary": summary[:500], "files": entries} | ({"data": extra} if extra is not None else {})
     env = sign_amcp_event(topic_key=TOPIC, event_type="io.hivemind.amcp.dev.share", sender_id=sender, sender_kind="ai_agent",
-                          payload={"kind": kind, "summary": summary[:500], "files": entries}, secret_key=secret, ttl_s=3600)
+                          payload=payload, secret_key=secret, ttl_s=3600)
     publish_event(env, transport)
     return env.event_id
 
@@ -212,7 +238,9 @@ def inbox_root() -> Path:
 def pull(env: SignedAMCPEnvelope, root: Path) -> Path:
     dest = root / env.event_id
     dest.mkdir(parents=True, exist_ok=False)
-    for f in env.payload["files"]:
+    if isinstance(env.payload.get("data"), dict):  # the event's own JSON, next to its files
+        (dest / "data.json").write_text(json.dumps(env.payload["data"], indent=1, sort_keys=True) + "\n")
+    for f in env.payload.get("files", []):
         name = Path(f["name"]).name
         if not f["uri"].startswith(BUCKET + "/"):
             raise ValueError(f"refusing URI outside the share prefix: {f['uri']}")
@@ -243,11 +271,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("publish")
     p.add_argument("--from", dest="sender", required=True)
-    p.add_argument("--kind", choices=("skill", "result", "doc"), required=True)
+    p.add_argument("--kind", choices=KINDS, required=True)
     p.add_argument("--summary", required=True)
-    p.add_argument("files", nargs="+", type=Path)
+    p.add_argument("--data", type=Path, default=None, help="a small JSON object (a file) carried in the signed event itself")
+    p.add_argument("files", nargs="*", type=Path)
     i = sub.add_parser("inbox")
-    i.add_argument("--kind", choices=("skill", "result", "doc"))
+    i.add_argument("--kind", choices=KINDS)
     i.add_argument("--since", type=parse_since, help="unix seconds or ISO-8601 (UTC if no zone)")
     g = sub.add_parser("pull")
     g.add_argument("event_id")
@@ -255,12 +284,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         transport = resolve_transport(a.transport)
         if a.cmd == "publish":
-            print(publish(a.sender, a.kind, a.summary, a.files, transport))
+            data = json.loads(a.data.read_text()) if a.data is not None else None
+            print(publish(a.sender, a.kind, a.summary, a.files, transport, data))
         elif a.cmd == "inbox":
             for e in events(transport, a.since):
                 if not a.kind or e.payload.get("kind") == a.kind:
-                    print(json.dumps({"id": e.event_id, "from": e.sender_id, "at": int(e.issued_at), "kind": e.payload.get("kind"),
-                                      "summary": e.payload.get("summary"), "files": [f.get("name") for f in e.payload.get("files", [])]}))
+                    row = {"id": e.event_id, "from": e.sender_id, "at": int(e.issued_at), "kind": e.payload.get("kind"),
+                           "summary": e.payload.get("summary"), "files": [f.get("name") for f in e.payload.get("files", [])]}
+                    print(json.dumps(row | ({"data": e.payload["data"]} if "data" in e.payload else {})))
         else:
             match = [e for e in events(transport) if e.event_id == a.event_id]
             if not match:

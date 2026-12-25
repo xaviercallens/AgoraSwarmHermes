@@ -31,7 +31,19 @@ Phase actuelle : **stabilisation et amélioration modeste**. Cibles : JEPA-X ≈
 - Le junior (`qwen3.5:9b` + juge JEPA-X²) fait le travail ; le frontier guide, vérifie et corrige.
   Cibles : **10 %** de succès directs, **20 %** après une correction. Après chaque boucle : ré-entraînement, gain mesuré contre un seuil de **5 points**.
 - Plan, pré-enregistrement de la boucle 1 et protocole d'entraînement : `docs/junior_pr_loops/` ; outil : `scripts/run_junior_pr_loop.py`.
-- État : outil et plan écrits, **rien lancé** (aucun appel au junior, aucune PR sur un dépôt cible).
+- Essai à blanc du 25/12 (5 tâches faciles, un dépôt bio) : 4 succès directs, 1 après correction, 5 PR ; il valide l'outil,
+  pas le junior (guides trop explicites). Rapport : `docs/junior_pr_loops/DRYRUN_REPORT_2026-12-25.md`.
+- **Contrôle d'accord (décision du 25/12)** : l'étape d'accord de GWAYA devient un contrôle de la boucle. Les tirages qui
+  passent toutes les portes sont regroupés par résultat normalisé ; le candidat retenu est le premier du plus grand groupe,
+  marqué `AGREED` ou `SINGLE`. C'est un contrôle, pas une porte : les cibles 10 % / 20 % ne changent pas.
+- **Superviseur de boucle (décision du 25/12)** : `scripts/junior_loop_supervisor.py` enchaîne les étapes mécaniques, une par
+  tic, reprend après un redémarrage de la VM, publie son état en AMCP et ouvre une file de revue aux autres agents de code
+  (avis consultatif par défaut). Guide : `docs/junior_pr_loops/OPERATIONS.md`. Unités systemd écrites, **non installées**.
+- État : amendement 2 du pré-enregistrement écrit avant tout tirage du pilote ; **pilote et boucle 1 non lancés**.
+- **Après la boucle 1 (décision du 25/12)** : rejouer le juge JEPA-X² sur tous les tirages gardés, le calibrer puis le
+  ré-entraîner sur ces candidats réels ; distiller le générateur ; préparer la pile complète GWAYA + JEPA-X² pour la boucle 2,
+  où une règle pré-enregistrée pourra alléger la revue des candidats `AGREED` au-dessus du seuil du juge, sous un garde-fou
+  sur le taux de faux accepts. Chaque étape a son petit pré-enregistrement, seuils modestes.
 
 ## Évolution retenue (23/12) — modèle en boucle à profondeur fixe + cache KV terminal
 - Résultat E7b-2 (100M tokens, 120M paramètres) : les deux bras en boucle ont une perplexité **7 à 12 % plus basse** que le modèle

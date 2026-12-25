@@ -2,6 +2,7 @@
 
 - Plan: [PLAN.md](PLAN.md). Pre-registration of loop 1: [PREREG_LOOP1.md](PREREG_LOOP1.md).
 - After a loop: [TRAINING_PROTOCOL.md](TRAINING_PROTOCOL.md). Reviewing: [REVIEW_RUBRIC.md](REVIEW_RUBRIC.md).
+- Running a loop for days (supervisor, restart of the VM, AMCP status, reviews by other agents): [OPERATIONS.md](OPERATIONS.md).
 - Code: `src/agora_control/junior_loop.py` (rules, no subprocess), `scripts/run_junior_pr_loop.py` (runner),
   `scripts/run_junior_pr_loop.sh` (launcher: a capped cgroup and a cleared environment).
 - It reuses the open-weight autonomy waves (`docs/ow_autonomy/README.md`): the SEARCH/REPLACE path,
@@ -240,6 +241,14 @@ In the run directory:
   reported only: selected candidates per status, and the rate of `ok` reviews for `AGREED` and for `SINGLE`
   with Wilson intervals. An older receipt has no such section and stays valid.
   The sealed receipt keeps the state at the seal. A merge made later is in `merges.jsonl` and in a later `report`.
+
+Written by the loop supervisor, when one watches the run ([OPERATIONS.md](OPERATIONS.md)); the runner reads none of them:
+
+- `supervisor_config.json`, `supervisor_state.json`, `supervisor_events.jsonl` (chained log), `supervisor.lock`,
+  `STATUS.md`, `supervisor/logs/<n>-<step>.log` (the runner's output of each step), `supervisor/outbox/` (AMCP events
+  not yet published).
+- `review_requests/` (the packets published for other reviewers) and `reviews_remote/` (their verdicts, the refused
+  ones, the reviewer agreement table). A remote verdict is advisory unless the owner's optional policy is on.
 
 ## Limits known today
 

@@ -184,3 +184,48 @@ def test_cli_inbox_and_pull_over_gcs(tmp_path: Path, monkeypatch, capsys) -> Non
     (tmp_path / "amcp_keys" / "share.key").unlink()
     assert s.main(["--transport", "gcs", "inbox"]) == 2
     assert "secrets versions access" in capsys.readouterr().err
+
+
+# --- events of the guided junior PR loop: new kinds and a small JSON object in the signed event -----------------------
+
+def test_event_data_round_trip_new_kinds_and_refusals(tmp_path: Path, monkeypatch, capsys) -> None:
+    fake = FakeGCS()
+    monkeypatch.setattr(s, "gcloud", fake)
+    calls: list = []
+    monkeypatch.setattr(s.subprocess, "run", lambda *a, **k: calls.append(a))  # an upload would land here
+    data = {"schema": "agora.junior_loop_status/1.0", "loop": 1, "state": "WAITING_FRONTIER"}
+    event_id = s.publish("junior-loop-supervisor", "loop", "loop 1: waiting", [], "gcs", data=data)
+    assert calls == []  # no file, so nothing was uploaded: the event itself carries the data
+    (env,) = s.events("gcs")
+    assert env.event_id == event_id and env.payload == {"kind": "loop", "summary": "loop 1: waiting", "files": [], "data": data}
+    # an event without data is written exactly as before (no "data" key in the signed payload)
+    doc = tmp_path / "a.md"
+    doc.write_text("fine")
+    s.publish("me", "doc", "x", [doc], "gcs")
+    plain = [e for e in s.events("gcs") if e.payload["kind"] == "doc"][0]
+    assert set(plain.payload) == {"kind", "summary", "files"} and len(calls) == 1
+    # refusals: before anything is uploaded or signed
+    for kw, match in (({"kind": "decision"}, "unknown kind"), ({"data": None, "files": []}, "nothing to publish"),
+                      ({"data": ["a"]}, "must be a JSON object"), ({"data": {"k": "x" * s.MAX_DATA_BYTES}}, "larger than"),
+                      ({"data": {"token": "ghp_" + "a" * 36}}, "credential")):
+        args = {"kind": "loop", "data": {"ok": 1}, "files": [], **kw}
+        with pytest.raises(ValueError, match=match):
+            s.publish("me", args["kind"], "x", args["files"], "gcs", data=args["data"])
+    assert len(s.events("gcs")) == 2
+
+    # the command line: --data FILE, inbox shows the data, pull writes it next to the files
+    verdict = tmp_path / "verdict.json"
+    verdict.write_text(json.dumps({"task_id": "t1", "attempt": 1, "verdict": "defect"}))
+    assert s.main(["--transport", "gcs", "publish", "--from", "agy-x", "--kind", "review_verdict", "--summary", "t1: defect",
+                   "--data", str(verdict)]) == 0
+    verdict_id = capsys.readouterr().out.strip()
+    assert s.main(["--transport", "gcs", "inbox", "--kind", "review_verdict"]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["id"] == verdict_id and row["from"] == "agy-x" and row["data"]["verdict"] == "defect" and row["files"] == []
+    assert s.main(["--transport", "gcs", "inbox", "--kind", "doc"]) == 0
+    assert "data" not in json.loads(capsys.readouterr().out)
+    monkeypatch.setenv("AGORA_SHARE_INBOX", str(tmp_path / "in"))
+    assert s.main(["--transport", "gcs", "pull", verdict_id]) == 0
+    assert json.loads((tmp_path / "in" / verdict_id / "data.json").read_text())["task_id"] == "t1"
+    assert s.main(["--transport", "gcs", "publish", "--from", "agy-x", "--kind", "review_verdict", "--summary", "x"]) == 2
+    assert "nothing to publish" in capsys.readouterr().err
