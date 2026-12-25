@@ -321,6 +321,11 @@ class RunView:
         self._facts: dict[str, TaskFacts] | None = None
         self._counted: dict[str, Any] | None = None
         self.run_config = self.read_json("run_config.json") or {}
+        try:  # the switches of loop 2, read from the lock: they are known before run_config.json exists
+            self.switches = jl.switches_from_lock(self.lock)
+        except jl.SwitchError as exc:
+            self.switches = jl.LOOP1_SWITCHES
+            self.problems.append(f"tasks.lock.json: {exc}")
         self.prepare = self.read_json("prepare.json")
         self.stop_merging = (self.run_dir / "STOP_MERGING").exists()
         self.receipt_name = (f"receipt_loop{self.loop}_dryrun.json" if self.shape == "dryrun"
@@ -349,6 +354,10 @@ class RunView:
 
     def k(self) -> int:
         return int(self.run_config.get("k", jl.DEFAULT_K))
+
+    def k_for(self, task: jl.Task) -> int:
+        """K of one task (the switch ``draws_by_category`` of loop 2, else the run's K)."""
+        return jl.draws_for(task, self.switches, self.k())
 
     def selection(self, tid: str, attempt: int) -> dict[str, Any] | None:
         return self.read_json(f"selection/a{attempt}/{tid}.json")
@@ -583,10 +592,9 @@ def _review_item(attempt: int, only: str, ids: list[str]) -> WorkItem:
 def _plan_set(view: RunView, facts: Mapping[str, TaskFacts], name: str, tasks: Sequence[jl.Task],
               p: Plan, reviews_ok: bool) -> bool:
     """Steps and items of one task set.  Returns whether the set is finished."""
-    k = view.k()
     todo1 = [t for t in tasks if facts[t.id].sel1 is None]
     if todo1:
-        gpu = any(len(view.draws(t.id, 1)) < k for t in todo1)
+        gpu = any(len(view.draws(t.id, 1)) < view.k_for(t) for t in todo1)
         p.steps.append(Step(f"attempt-1-{name}", "attempt", ("--attempt", "1", "--only", name), gpu=gpu,
                             why=f"{len(todo1)} task(s) of '{name}' have no selection for attempt 1"))
         p.phase = p.phase or f"{name}: attempt 1"
@@ -602,7 +610,7 @@ def _plan_set(view: RunView, facts: Mapping[str, TaskFacts], name: str, tasks: S
     need2 = [t for t in tasks if not (facts[t.id].sel1["selected"] is not None and facts[t.id].review1.verdict == "ok")]
     todo2 = [t for t in need2 if facts[t.id].sel2 is None]
     if todo2:
-        gpu = any(len(view.draws(t.id, 2)) < k for t in todo2)
+        gpu = any(len(view.draws(t.id, 2)) < view.k_for(t) for t in todo2)
         p.steps.append(Step(f"attempt-2-{name}", "attempt", ("--attempt", "2", "--only", name), gpu=gpu,
                             why=f"{len(todo2)} task(s) of '{name}' reviewed 'defect' have no second attempt"))
         p.phase = p.phase or f"{name}: attempt 2"

@@ -292,6 +292,10 @@ class Loop:
         cfg = read_json(self.run_dir / "run_config.json") or {}
         return int(cfg.get("k", getattr(self.args, "k", jl.DEFAULT_K)))
 
+    def k_for(self, task: jl.Task) -> int:
+        """K of one task: the run's K, or the switch ``draws_by_category`` (loop 2)."""
+        return jl.draws_for(task, self.switches, self.k())
+
     # ---- state of one task
     def checked_review(self, task: jl.Task, attempt: int) -> jl.Review | None:
         review = self.reviews(attempt).get(task.id)
@@ -1016,8 +1020,8 @@ def corrections_for(loop: Loop, tasks: list[jl.Task]) -> dict[str, jl.Correction
     return out
 
 
-def planned_draws(loop: Loop, tasks: list[jl.Task], attempt: int, k: int) -> list[tuple[jl.Task, int]]:
-    return [(t, i) for t in tasks for i in range(k) if not loop.draw_path(t.id, attempt, i).exists()]
+def planned_draws(loop: Loop, tasks: list[jl.Task], attempt: int) -> list[tuple[jl.Task, int]]:
+    return [(t, i) for t in tasks for i in range(loop.k_for(t)) if not loop.draw_path(t.id, attempt, i).exists()]
 
 
 def stop_reason(hard_stop: dt.datetime, margin_s: float) -> str | None:
@@ -1119,6 +1123,10 @@ def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], correcti
                 "tokens": {"prompt": 0, "completion": 0}, "model_seconds": 0.0}
             if "extras" in built:  # what the switches of loop 2 added to the prompt (absent in loop 1)
                 draw["prompt_extras"] = built["extras"]
+            think = think_flag(a)
+            if loop.switches.think_for:  # loop 2: thinking for some categories only, recorded per draw
+                think = jl.think_for(task, loop.switches, think)
+                draw["think"] = think
             if not built["fits"]:
                 draw.update(gates=[jl.gate("prompt", "failed", f"about {built['estimated_tokens']} tokens for a budget "
                                                                  f"of {built['budget_tokens']}: the model was not called")],
@@ -1127,7 +1135,7 @@ def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], correcti
                 r = client.chat(jl.JUNIOR_SYSTEM_PROMPT, built["prompt"],
                                 timeout_s=max(30.0, min(a.draw_timeout, (hard_stop - now()).total_seconds())),
                                 temperature=params["temperature"], seed=params["seed"], num_predict=a.num_predict,
-                                think=think_flag(a), extra_options=extra, tag=f"{task.id}:a{attempt}:c{i}")
+                                think=think, extra_options=extra, tag=f"{task.id}:a{attempt}:c{i}")
                 text, thinking = jl.strip_thinking(r.text)
                 draw.update(text=text, thinking_chars=thinking, done_reason=r.done_reason,
                             truncated=r.done_reason == "length" or r.completion_tokens >= a.num_predict,
@@ -1192,7 +1200,7 @@ def select_and_prepare_reviews(loop: Loop, tasks: list[jl.Task], attempt: int, k
     ready: list[str] = []
     for t in tasks:
         draws = loop.draws(t.id, attempt)
-        if len(draws) < k or not all(d.get("gated") for d in draws):
+        if len(draws) < loop.k_for(t) or not all(d.get("gated") for d in draws):
             continue
         if t.id not in reviewed:  # a reviewed selection is never changed
             task_scores = {int(d["candidate"]): scores[(t.id, attempt, int(d["candidate"]))] for d in draws
@@ -1240,11 +1248,13 @@ def cmd_attempt(args: argparse.Namespace) -> int:
     if attempt == 2:
         corrections = corrections_for(loop, tasks)
         tasks = [t for t in tasks if t.id in corrections]
-    plan = planned_draws(loop, tasks, attempt, k)
+    plan = planned_draws(loop, tasks, attempt)
     if args.dry_run:
         temps = [float(x) for x in args.temperatures.split(",")]
+        per = "".join(f", {c}: {n}" for c, n in loop.switches.draws_by_category)
+        per = f"{k} per task{' except by category' + per if per else ''}"
         print(f"dry run: attempt {attempt} on {len(tasks)} task(s), {len(plan)} model call(s) to make "
-              f"({k} per task, {args.num_predict} answer tokens, context {args.num_ctx}), model {args.model}")
+              f"({per}, {args.num_predict} answer tokens, context {args.num_ctx}), model {args.model}")
         print(f"  before the first call: no PAUSE file, hard stop {args.hard_stop} not reached, GPU lease free or held "
               f"by '{HOLDER}', no other Ollama model resident, free VRAM >= {jl.VRAM_FLOOR_MIB} MiB (also after load)")
         for t in tasks:
@@ -1354,7 +1364,8 @@ def open_pr(loop: Loop, task: jl.Task, st: dict[str, Any], draw: dict[str, Any],
     rec["review_source"], rec["remote_reviewers"] = ("remote" if remote else "control-center"), remote
     agreement = None if producer == "frontier" else draw.get("agreement")  # control of the selected junior draw
     rec["agreement"] = (agreement or {}).get("status")
-    body = jl.pr_body(task, producer=producer, model=model, model_digest=digest, k=int(cfg.get("k", jl.DEFAULT_K)),
+    body = jl.pr_body(task, producer=producer, model=model, model_digest=digest,
+                      k=jl.draws_for(task, loop.switches, int(cfg.get("k", jl.DEFAULT_K))),
                       candidate=draw.get("candidate"), junior_title=draw.get("title", ""),
                       junior_rationale=draw.get("rationale", ""), stats=stats, commands=draw.get("commands", []),
                       roots=loop.roots(), remote_reviewers=remote, agreement=agreement)

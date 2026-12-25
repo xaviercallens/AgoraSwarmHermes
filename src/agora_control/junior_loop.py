@@ -701,10 +701,13 @@ class Switches:
     prompt_heuristics: bool = False  # C1, C3, C4: a final checklist and the conventions of the task's languages
     test_skeleton: bool = False      # C2: a skeleton of a new test file, from a test file of the same folder
     fewshot: bool = False            # C5: one past success of the same repository and category (freeze --fewshot-file)
+    draws_by_category: tuple[tuple[str, int], ...] = ()  # C6: K per category; a category not named keeps the run's K
+    think_for: tuple[str, ...] = ()  # C7: Ollama's ``think`` for these categories only (measured apart)
 
 
 LOOP1_SWITCHES = Switches()
 _BOOL_SWITCHES = ("prompt_heuristics", "test_skeleton", "fewshot")
+MAX_DRAWS = 10
 
 
 def parse_switches(obj: Any) -> Switches:
@@ -721,12 +724,35 @@ def parse_switches(obj: Any) -> Switches:
             if not isinstance(obj[name], bool):
                 raise SwitchError(f"{name} must be true or false")
             out[name] = obj[name]
+    draws = obj.get("draws_by_category")
+    if draws is not None:
+        if not isinstance(draws, Mapping) or not set(draws) <= set(CATEGORIES) or not all(
+                isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= MAX_DRAWS for v in draws.values()):
+            raise SwitchError(f"draws_by_category must map categories of {CATEGORIES} to 1..{MAX_DRAWS}")
+        out["draws_by_category"] = tuple(sorted(draws.items()))
+    think = obj.get("think_for", [])
+    if not isinstance(think, list) or not set(think) <= set(CATEGORIES) or len(set(think)) != len(think):
+        raise SwitchError(f"think_for must be a list of distinct categories of {CATEGORIES}")
+    out["think_for"] = tuple(sorted(think))
     return Switches(**out)
 
 
 def switches_dict(switches: Switches) -> dict[str, Any]:
     """Every switch with its value, as written into the lock and into ``run_config.json``."""
-    return {name: getattr(switches, name) for name in sorted(Switches.__dataclass_fields__)}
+    out: dict[str, Any] = {name: getattr(switches, name) for name in sorted(Switches.__dataclass_fields__)}
+    out["draws_by_category"] = dict(switches.draws_by_category) or None
+    out["think_for"] = list(switches.think_for)
+    return out
+
+
+def draws_for(task: Task, switches: Switches, k: int) -> int:
+    """K of a task: from ``draws_by_category`` when it names the task's category, else the run's K."""
+    return dict(switches.draws_by_category).get(task.category, k)
+
+
+def think_for(task: Task, switches: Switches, default: bool | None) -> bool | None:
+    """Ollama's ``think`` field for a task: on for the categories of ``think_for``, else the run's setting."""
+    return True if task.category in switches.think_for else default
 
 
 def switches_sha256(switches: Mapping[str, Any]) -> str:

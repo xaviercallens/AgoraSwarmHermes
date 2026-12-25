@@ -1,5 +1,11 @@
 {
  "prompt_heuristics": true,
  "test_skeleton": true,
- "fewshot": true
+ "fewshot": true,
+ "draws_by_category": {
+  "maintenance": 3,
+  "tests": 5,
+  "improvement": 5
+ },
+ "think_for": []
 }
