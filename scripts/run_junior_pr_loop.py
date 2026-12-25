@@ -1398,13 +1398,81 @@ def cmd_prs(args: argparse.Namespace) -> int:
     return jl.EXIT_OK
 
 
+_FAILING_CONCLUSIONS = ("FAILURE", "TIMED_OUT")
+
+
+def with_check_evidence(repo: str, rollup: Any) -> list[dict[str, Any]]:
+    """The checks of a PR or commit, each failing GitHub Actions check with the evidence ``jl.check_is_infra``
+    reads: the messages of its annotations and, for ``timed_out``, the number of steps its job ran.
+
+    Source: the raw conclusion of ``statusCheckRollup`` / the check-runs API.  The ``bucket`` of ``gh pr checks``
+    is derived from it and coarser (five buckets for more conclusions), and the annotations and steps need the
+    API anyway: the check-runs and jobs APIs (read-only; a job id of GitHub Actions is its check-run id).  An
+    answer that cannot be read adds nothing: the check then stays failed."""
+    out = []
+    for raw in rollup if isinstance(rollup, list) else []:
+        item = dict(raw)
+        job = jl.actions_job(item)
+        check_id = str(item.get("id") or (job[1] if job else ""))
+        if item.get("__typename") == "CheckRun" and jl.check_state(item) in _FAILING_CONCLUSIONS and check_id.isdigit():
+            if item.get("annotations_count", 1):
+                notes = gh_json(["api", f"repos/{repo}/check-runs/{check_id}/annotations?per_page=50"])
+                if isinstance(notes, list):
+                    item["annotations"] = [str(n.get("message") or "") for n in notes if isinstance(n, dict)]
+            if jl.check_state(item) == "TIMED_OUT":
+                info = gh_json(["api", f"repos/{repo}/actions/jobs/{check_id}"])
+                if isinstance(info, dict) and isinstance(info.get("steps"), list):
+                    item["steps_run"] = len(info["steps"])
+        out.append(item)
+    return out
+
+
 def commit_checks(repo: str, ref: str) -> dict[str, Any]:
     """CI summary of one commit of a repository (read-only)."""
     data = gh_json(["api", f"repos/{repo}/commits/{ref}/check-runs?per_page=100"])
     if not isinstance(data, dict) or "check_runs" not in data:
         return {"error": str(data)[:200]}
-    return jl.ci_summary([{"__typename": "CheckRun", "name": c.get("name"), "status": str(c.get("status", "")).upper(),
-                           "conclusion": str(c.get("conclusion") or "").upper()} for c in data["check_runs"]])
+    runs = [{"__typename": "CheckRun", "name": c.get("name"), "status": str(c.get("status", "")).upper(),
+             "conclusion": str(c.get("conclusion") or "").upper(), "id": c.get("id"), "detailsUrl": c.get("details_url"),
+             "annotations_count": (c.get("output") or {}).get("annotations_count", 1)} for c in data["check_runs"]]
+    checks = with_check_evidence(repo, runs)
+    out = jl.ci_summary(checks)
+    if out["infra"]:  # suggested only: nothing runs it
+        out["infra_rerun"] = jl.ci_infra_reruns(checks, repo)
+    return out
+
+
+def base_update_evidence(task: jl.Task, rec: dict[str, Any], pr: dict[str, Any]) -> dict[str, Any]:
+    """Read-only: the commits after the loop's recorded head and the two diffs that ``jl.base_update_check``
+    compares (GitHub's commits and compare APIs; the parents are not in ``gh pr view``)."""
+    recorded, head = str(rec.get("head_sha") or ""), str(pr.get("headRefOid") or "")
+    chain: list[dict[str, Any]] = []
+    sha, base_parent = head, None
+    for _ in range(jl.MAX_BASE_UPDATE_MERGES):
+        if sha == recorded or not sha:
+            break
+        commit = gh_json(["api", f"repos/{task.repo}/commits/{sha}"])
+        if not isinstance(commit, dict) or "error" in commit:
+            break
+        parents = [str((p or {}).get("sha") or "") for p in commit.get("parents") or []]
+        on_base = None
+        if len(parents) == 2:
+            # base...parent: "behind" or "identical" means the base branch holds that parent
+            cmp = gh_json(["api", f"repos/{task.repo}/compare/{task.base_branch}...{parents[1]}"])
+            on_base = isinstance(cmp, dict) and cmp.get("status") in ("behind", "identical")
+            base_parent = base_parent or parents[1]
+        chain.append({"sha": sha, "parents": parents, "second_parent_on_base": on_base})
+        if len(parents) != 2 or not on_base:
+            break
+        sha = parents[0]
+    loop_files = pr_files = None
+    if chain and base_parent and all(r["second_parent_on_base"] for r in chain):
+        before = gh_json(["api", f"repos/{task.repo}/compare/{task.base_sha}...{recorded}"])
+        after = gh_json(["api", f"repos/{task.repo}/compare/{base_parent}...{head}"])
+        loop_files = before.get("files") if isinstance(before, dict) else None
+        pr_files = after.get("files") if isinstance(after, dict) else None
+    return jl.base_update_check(recorded_head=recorded, pr_head=head, chain=chain, loop_files=loop_files,
+                                pr_files=pr_files)
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
@@ -1419,13 +1487,16 @@ def cmd_collect(args: argparse.Namespace) -> int:
         if not isinstance(pr, dict) or "error" in pr:
             rec["collect_error"] = str(pr)[:200]
         else:
-            rec.update(state=pr.get("state"), merged=pr.get("state") == "MERGED",
-                       ci=jl.ci_summary(pr.get("statusCheckRollup")), collected_at=jl.iso_utc(now()))
+            checks = with_check_evidence(t.repo, pr.get("statusCheckRollup"))
+            # pr_head_sha: the head GitHub shows now (an "Update branch" merge moves it); head_sha stays the loop's push
+            rec.update(state=pr.get("state"), merged=pr.get("state") == "MERGED", ci=jl.ci_summary(checks),
+                       ci_infra_rerun=jl.ci_infra_reruns(checks, t.repo), pr_head_sha=pr.get("headRefOid"),
+                       collected_at=jl.iso_utc(now()))
             merge_sha = (pr.get("mergeCommit") or {}).get("oid")
             if rec["merged"] and merge_sha:
                 rec["merge_commit"] = merge_sha
                 rec["base_ci_after_merge"] = commit_checks(t.repo, merge_sha)
-                if rec["base_ci_after_merge"].get("failed"):
+                if rec["base_ci_after_merge"].get("failed"):  # an infra check is no failure: it is waited for
                     broke.append(t.id)
         if not args.dry_run:
             write_json(loop.run_dir / "prs" / f"{t.id}.json", rec)
@@ -1496,11 +1567,14 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
             decision = {"merge": False, "reasons": ["cannot_read_the_pr"], "method": None, "ci_basis": "ci",
                         "ci": {}, "head_sha": rec.get("head_sha"), "branch": rec.get("branch")}
         else:
+            pr = {**pr, "statusCheckRollup": with_check_evidence(t.repo, pr.get("statusCheckRollup"))}
+            moved = jl.is_commit_id(rec.get("head_sha")) and jl.is_commit_id(pr.get("headRefOid")) \
+                and pr.get("headRefOid") != rec.get("head_sha")  # e.g. GitHub's "Update branch": checked, never trusted
             decision = jl.merge_decision(
                 task=t, record=rec, pr=pr, review=reviews.get(t.id), repo_info=cache["info"],
                 repo_has_ci=cache["has_ci"], gates_passed=bool(draw and draw.get("passed")), now=now(),
                 include_frontier=args.include_frontier_patches, include_dryrun=args.include_dryrun,
-                prefer_method=args.prefer_method)
+                prefer_method=args.prefer_method, base_update=base_update_evidence(t, rec, pr) if moved else None)
         if st["outcome"] != rec.get("producer"):
             decision["reasons"].append("loop_outcome_differs_from_the_pr_record")
         base_ci = cache["base"][t.base_branch]
@@ -1508,10 +1582,17 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
             decision["reasons"].append("default_branch_ci_is_failing_or_unreadable")
         elif base_ci.get("pending"):  # also set after a merge of this call: one merge per repository, then wait for CI
             decision["reasons"].append("default_branch_ci_is_still_running")
+        elif base_ci.get("infra"):    # GitHub ended a check of the default branch without judging it: wait
+            decision["reasons"].append("default_branch_ci_stopped_by_github_infrastructure")
         decision["merge"] = not decision["reasons"]
         row = {"at": jl.iso_utc(now()), "task_id": t.id, "repo": t.repo, "pr_number": rec["pr_number"],
                "head_sha": decision["head_sha"], "method": decision["method"], "ci_basis": decision["ci_basis"],
                "ci_skipped": decision["ci"].get("skipped", []), "reasons": decision["reasons"]}
+        if decision["ci"].get("infra"):
+            row["ci_infra"] = decision["ci"]["infra"]
+        if decision.get("updated_from_base"):
+            row.update(updated_from_base=True, recorded_head_sha=decision["recorded_head_sha"],
+                       update_commits=decision["update_commits"])
         if not decision["merge"]:
             row["decision"] = "refused"
         elif args.dry_run:
@@ -1527,7 +1608,9 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
                 merged += 1
                 cache["base"][t.base_branch] = {"pending": ["CI of the merge just made"]}
                 write_json(loop.run_dir / "prs" / f"{t.id}.json",
-                           {**rec, "merged": True, "merged_at": row["at"], "merge_method": decision["method"]})
+                           {**rec, "merged": True, "merged_at": row["at"], "merge_method": decision["method"],
+                            **({"merged_head_sha": decision["head_sha"], "updated_from_base": True}
+                               if decision.get("updated_from_base") else {})})
         if decision["ci_basis"] == "sandbox_only" and decision["merge"]:
             log(f"{t.id}: {t.repo} has no CI at all; the merge rests on the recorded sandbox checks and acceptance")
         log(f"{t.id}: {row['decision']} {row['reasons'] or ''}")
@@ -1556,6 +1639,8 @@ def task_row(loop: Loop, task: jl.Task) -> dict[str, Any]:
             "frontier_patch_passed": bool(st["frontier"] and st["frontier"].get("passed")),
             "pr_opened": bool(rec.get("pr_url")), "pr_url": rec.get("pr_url"), "merged": bool(rec.get("merged")),
             "pr_outcome": rec.get("outcome"),
+            "ci_infra": list((rec.get("ci") or {}).get("infra") or []),
+            "ci_infra_rerun": list(rec.get("ci_infra_rerun") or []),
             "tokens_prompt": sum(d["tokens"]["prompt"] for d in draws),
             "tokens_completion": sum(d["tokens"]["completion"] for d in draws),
             "model_seconds": round(sum(d["model_seconds"] for d in draws), 2),
@@ -1578,7 +1663,8 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
         false_description_rate=descriptions["rate_for_kill"],
         policy_bypasses=[r["task_id"] for r in records if r.get("policy_bypass")],
         prs_breaking_checks=[r["task_id"] for r in records if not r.get("merged") and (r.get("ci") or {}).get("failed")],
-        merged_breaking_base=[r["task_id"] for r in records if (r.get("base_ci_after_merge") or {}).get("failed")])
+        merged_breaking_base=[r["task_id"] for r in records if (r.get("base_ci_after_merge") or {}).get("failed")],
+        prs_with_ci_infra=[r["task_id"] for r in records if not r.get("merged") and (r.get("ci") or {}).get("infra")])
     phases = [read_json(p) for p in sorted((loop.run_dir / "phases").glob("*.json"))] \
         if (loop.run_dir / "phases").exists() else []
 

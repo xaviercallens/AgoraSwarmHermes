@@ -107,6 +107,8 @@ class FakeGh:
         self.fail_create = False
         self.fail_list = False
         self.fail_api = False
+        self.annotations: dict[str, list] = {}   # check-run id -> annotations (the check-runs API)
+        self.jobs: dict[str, dict] = {}          # job id -> job (the Actions jobs API)
 
     def _out(self, obj=None, rc=0, err=""):
         text = obj if isinstance(obj, str) else json.dumps(obj) if obj is not None else ""
@@ -123,6 +125,19 @@ class FakeGh:
                 "mergeCommit": {"oid": "d" * 40} if pr["state"] == "MERGED" else None,
                 "statusCheckRollup": self.rollup, "commits": [{"committedDate": committed}],
                 "url": f"https://github.com/own/proj/pull/{number}"}
+
+    def _compare(self, base, head):
+        """GitHub's compare answer, from the bare repository: status of head against base, files of base...head."""
+        b, h = (_git(self.bare, "rev-parse", ref).strip() for ref in (base, head))
+        mb = _git(self.bare, "merge-base", b, h).strip()
+        status = "identical" if b == h else "ahead" if mb == b else "behind" if mb == h else "diverged"
+        files = []
+        names = {"A": "added", "M": "modified", "D": "removed"}
+        for line in _git(self.bare, "diff", "--no-renames", "--name-status", mb, h).splitlines():
+            code, name = line.split("\t", 1)
+            text = _git(self.bare, "diff", "--no-color", mb, h, "--", name)
+            files.append({"filename": name, "status": names[code[0]], "patch": text[text.index("@@"):].rstrip("\n")})
+        return {"status": status, "files": files}
 
     def __call__(self, cmd, **kw):
         if cmd[0] != "gh":
@@ -158,6 +173,19 @@ class FakeGh:
                 return self._out(rc=1, err="HTTP 502")
             if path.endswith("/actions/workflows?per_page=1"):
                 return self._out({"total_count": self.workflows})
+            if "/annotations" in path:
+                check = path.split("/check-runs/")[1].split("/")[0]
+                return self._out(self.annotations[check]) if check in self.annotations else self._out(rc=1, err="HTTP 404")
+            if "/actions/jobs/" in path:
+                job = path.rsplit("/", 1)[1]
+                return self._out(self.jobs[job]) if job in self.jobs else self._out(rc=1, err="HTTP 404")
+            if "/compare/" in path:
+                base, head = path.split("/compare/")[1].split("...")
+                return self._out(self._compare(base, head))
+            if "/commits/" in path and "/check-runs" not in path:
+                sha = path.split("/commits/")[1]
+                parents = _git(self.bare, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+                return self._out({"sha": sha, "parents": [{"sha": x} for x in parents]})
             if "/check-runs" in path:
                 ref = path.split("/commits/")[1].split("/")[0]
                 return self._out({"check_runs": self.merge_commit_checks if ref == "d" * 40 else self.base_checks})
@@ -809,6 +837,224 @@ def test_collect_reads_ci_and_stops_merging_when_a_merged_pr_breaks_the_default_
     assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "subtest") == 0
     assert "default_branch_ci_is_failing_or_unreadable" in merge_log(toy)[-1]["reasons"]
     assert not any(c[1:3] == ["pr", "merge"] for c in toy.gh.calls)
+
+
+# ------------------------------------------------------------------ CI stopped by GitHub infrastructure (25 Dec 2026)
+
+def _run(name, conclusion, *, run_id=900, job=7001, status="COMPLETED"):
+    """A check of the rollup of ``gh pr view``, with the details link of a GitHub Actions job."""
+    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion,
+            "detailsUrl": f"https://github.com/own/proj/actions/runs/{run_id}/job/{job}"}
+
+
+GREEN_TEN = [_run(f"job {i}", "SUCCESS", job=7100 + i) for i in range(10)]
+NOT_ACQUIRED = {"message": "The job was not acquired by Runner of type hosted even after multiple attempts",
+                "annotation_level": "failure"}
+CAPACITY = {"message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue "
+                       "times.", "annotation_level": "notice"}
+
+
+def test_a_cancelled_check_is_infra_not_a_failed_check(toy4, capsys):
+    """rusty-SUNDIALS #107: 'Build and Test (macos-latest)' cancelled after ~15 min, no runner acquired."""
+    toy = toy4
+    open_all(toy)
+    macos = _run("Build and Test (macos-latest)", "CANCELLED", run_id=51767890786, job=160038063219)
+    toy.gh.rollup = [*GREEN_TEN, macos]
+    toy.gh.annotations["160038063219"] = [NOT_ACQUIRED, CAPACITY]
+    assert toy.cli("collect") == 0
+    rec = json.loads((toy.run_dir / "prs" / "readme.json").read_text())
+    assert rec["ci"]["infra"] == ["Build and Test (macos-latest)"] and rec["ci"]["failed"] == []
+    assert len(rec["ci"]["success"]) == 10 and rec["ci"]["total"] == 11
+    assert rec["ci_infra_rerun"] == ["gh run rerun 51767890786 --failed -R own/proj"]   # suggested, never run
+    assert rec["pr_head_sha"] == rec["head_sha"]
+    assert not any(c[:3] == ["gh", "run", "rerun"] for c in toy.gh.calls)
+    # a cancelled check needs no API call: its conclusion says it all
+    assert not any("/annotations" in " ".join(c) for c in toy.gh.calls)
+    # the kill criterion 'a loop PR breaks a target repository's checks' is not raised; the receipt reports it
+    assert toy.cli("report") == 0
+    kill = json.loads((toy.run_dir / "report.json").read_text())["kill"]
+    assert kill["pr_breaks_target_checks"] is False and kill["prs_breaking_checks"] == []
+    assert sorted(kill["prs_with_ci_infra"]) == ["docstring", "readme", "subtest"] and kill["stop"] is False
+    row = {r["task_id"]: r for r in json.loads((toy.run_dir / "report.json").read_text())["tasks"]}["readme"]
+    assert row["ci_infra"] == ["Build and Test (macos-latest)"] and row["ci_infra_rerun"] == rec["ci_infra_rerun"]
+    # infra blocks a merge like pending: never merged on it, and the reason says why
+    merge_reviews(toy, ["readme"])
+    assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme") == 0
+    last = merge_log(toy)[-1]
+    assert last["decision"] == "refused" and last["reasons"] == ["ci_infra"]
+    assert last["ci_infra"] == ["Build and Test (macos-latest)"]
+    # after the re-run (done by a human) the check passes and the PR merges
+    toy.gh.rollup = [*GREEN_TEN, _run("Build and Test (macos-latest)", "SUCCESS", job=160056744989)]
+    assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme") == 0
+    assert merge_log(toy)[-1]["decision"] == "merged"
+
+
+@pytest.mark.parametrize("conclusion,evidence,bucket", [
+    ("FAILURE", {"annotations": [NOT_ACQUIRED]}, "infra"),           # the job never ran: no runner took it
+    ("FAILURE", {"annotations": [CAPACITY]}, "failed"),              # the notice alone stands on real failures too
+    ("FAILURE", {}, "failed"),                                       # annotations unreadable: stays failed
+    ("TIMED_OUT", {"job": {"steps": []}}, "infra"),                  # timed out before any step ran
+    ("TIMED_OUT", {"job": {"steps": [{"name": "Set up job", "status": "completed"}]}}, "failed"),
+    ("TIMED_OUT", {}, "failed"),                                     # job unreadable: stays failed
+    ("STARTUP_FAILURE", {}, "infra"),
+    ("STALE", {}, "infra"),
+])
+def test_infra_evidence_read_from_the_check_runs_and_jobs_apis(toy4, conclusion, evidence, bucket):
+    toy = toy4
+    open_all(toy)
+    toy.gh.rollup = [_run("ci", "SUCCESS", job=1), _run("build", conclusion, job=4242)]
+    if "annotations" in evidence:
+        toy.gh.annotations["4242"] = evidence["annotations"]
+    if "job" in evidence:
+        toy.gh.jobs["4242"] = evidence["job"]
+    assert toy.cli("collect") == 0
+    ci = json.loads((toy.run_dir / "prs" / "readme.json").read_text())["ci"]
+    assert ci[bucket] == ["build"] and ci["success"] == ["ci"]
+    assert ci["failed" if bucket == "infra" else "infra"] == []
+
+
+def test_infra_on_the_default_branch_waits_and_never_writes_stop_merging(toy4, capsys):
+    toy = toy4
+    open_all(toy)
+    merge_reviews(toy, ["readme", "subtest"])
+    # the default branch's own check was cancelled: wait (no merge), no failure
+    toy.gh.base_checks = [{"name": "ci", "status": "completed", "conclusion": "success", "id": 1},
+                          {"name": "macos", "status": "completed", "conclusion": "cancelled", "id": 2}]
+    assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme") == 0
+    assert merge_log(toy)[-1]["reasons"] == ["default_branch_ci_stopped_by_github_infrastructure"]
+    toy.gh.base_checks = FakeGh(None, None).base_checks
+    assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme") == 0
+    assert merge_log(toy)[-1]["decision"] == "merged"
+    # the merge commit's check never got a runner: not a broken default branch, so no STOP_MERGING
+    toy.gh.merge_commit_checks = [{"name": "ci", "status": "completed", "conclusion": "success", "id": 3},
+                                  {"name": "macos", "status": "completed", "conclusion": "failure", "id": 4,
+                                   "details_url": "https://github.com/own/proj/actions/runs/77/job/4",
+                                   "output": {"annotations_count": 1}}]
+    toy.gh.annotations["4"] = [NOT_ACQUIRED]
+    assert toy.cli("collect") == 0 and not (toy.run_dir / "STOP_MERGING").exists()
+    rec = json.loads((toy.run_dir / "prs" / "readme.json").read_text())
+    assert rec["base_ci_after_merge"]["infra"] == ["macos"] and rec["base_ci_after_merge"]["failed"] == []
+    assert rec["base_ci_after_merge"]["infra_rerun"] == ["gh run rerun 77 --failed -R own/proj"]   # suggested only
+    assert "infra_rerun" not in toy.runner.commit_checks("own/proj", "main")                       # nothing to re-run
+    # a check-run answer that says it has no annotation is not asked for them
+    toy.gh.merge_commit_checks[1]["output"] = {"annotations_count": 0}
+    before = len(toy.gh.calls)
+    assert toy.cli("collect") == 2 and (toy.run_dir / "STOP_MERGING").exists()   # a real failure: the kill criterion
+    assert not any("/annotations" in " ".join(c) for c in toy.gh.calls[before:])
+
+
+# ------------------------------------------------------------------ "Update branch" on a loop PR (25 Dec 2026)
+
+def _scratch(toy):
+    scratch = toy.tmp / f"upd-{len(list(toy.tmp.glob('upd-*')))}"
+    _git(toy.tmp, "clone", "-q", str(toy.bare), str(scratch))
+    return scratch
+
+
+def _commit(cwd, *args):
+    return _git(cwd, "-c", "user.name=t", "-c", "user.email=t@t", *args)
+
+
+def advance_base(toy, path="NEWS.md", text="News of the day.\n", branch="main"):
+    """A new commit on a branch of the bare repository (as another PR merged into main would make)."""
+    scratch = _scratch(toy)
+    _git(scratch, "checkout", "-q", "-B", branch, f"origin/{branch}" if branch == "main" else "origin/main")
+    (scratch / path).write_text(text)
+    _git(scratch, "add", "-A")
+    _commit(scratch, "commit", "-qm", f"change {path}")
+    _git(scratch, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+    return _git(scratch, "rev-parse", "HEAD").strip()
+
+
+def move_pr_head(toy, task, how):
+    """Build a new head on top of the loop's recorded commit, the way a person on GitHub would, and point the PR
+    branch at it (the bare repository is GitHub here; nothing is force-pushed to a real repository)."""
+    rec = json.loads((toy.run_dir / "prs" / f"{task}.json").read_text())
+    scratch = _scratch(toy)
+    _git(scratch, "checkout", "-q", "-b", "work", rec["head_sha"])
+    if how == "plain":                                           # a commit that is not a merge
+        (scratch / "README.md").write_text((scratch / "README.md").read_text() + "One more line.\n")
+        _git(scratch, "add", "-A")
+        _commit(scratch, "commit", "-qm", "edit on the PR branch")
+    else:
+        source = "origin/side" if how == "side" else "origin/main"
+        _commit(scratch, "merge", "-q", "--no-ff", "-m", f"Merge branch '{source[7:]}' into {rec['branch']}", source)
+        if how == "extra":                                       # the merge commit also changes a file
+            (scratch / "calc.py").write_text((scratch / "calc.py").read_text() + "\n# touched in the merge\n")
+            _git(scratch, "add", "-A")
+            _commit(scratch, "commit", "-q", "--amend", "--no-edit")
+    _git(scratch, "push", "-q", "origin", f"HEAD:refs/heads/tmp-{how}")
+    head = _git(scratch, "rev-parse", "HEAD").strip()
+    _git(toy.bare, "update-ref", f"refs/heads/{rec['branch']}", head)
+    return rec["head_sha"], head
+
+
+def test_an_update_branch_merge_is_accepted_only_when_it_leaves_the_diff_unchanged(toy4, capsys):
+    """rusty-SUNDIALS #106: GitHub's "Update branch" merged main into the loop PR; merge-reviewed refused it."""
+    toy = toy4
+    open_all(toy)
+    advance_base(toy)
+    old, new = move_pr_head(toy, "readme", "base")
+    # the merge review of the loop's own commit is not a review of the new head: refused
+    merge_reviews(toy, ["readme"])
+    assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme") == 0
+    row = merge_log(toy)[-1]
+    assert row["decision"] == "refused" and row["reasons"] == ["merge_review_is_for_another_commit"]
+    assert "head_sha_differs_from_the_recorded_one" not in row["reasons"]
+    # the reviewer reads the new head and writes a row for it: merged, with the new head as --match-head-commit
+    merge_reviews(toy, ["readme"], head_sha=new)
+    assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme") == 0
+    row = merge_log(toy)[-1]
+    assert row["decision"] == "merged" and row["reasons"] == []
+    assert row["updated_from_base"] is True and row["update_commits"] == [new]
+    assert row["head_sha"] == new and row["recorded_head_sha"] == old
+    merge = [c for c in toy.gh.calls if c[1:3] == ["pr", "merge"]][-1]
+    assert merge[merge.index("--match-head-commit") + 1] == new
+    rec = json.loads((toy.run_dir / "prs" / "readme.json").read_text())
+    assert rec["head_sha"] == old and rec["merged_head_sha"] == new and rec["updated_from_base"] is True
+    assert jl.check_chain(merge_log(toy))
+    # collect records the head GitHub shows now, next to the loop's own push
+    assert toy.cli("collect") == 0
+    assert json.loads((toy.run_dir / "prs" / "readme.json").read_text())["pr_head_sha"] == new
+
+
+@pytest.mark.parametrize("how,reason", [
+    ("extra", "diff_against_the_base_changed"),                         # the merge also changes a file
+    ("plain", "commit_after_the_recorded_head_is_not_a_merge_of_the_base"),
+    ("side", "merge_parent_is_not_on_the_base_branch"),                 # a merge of a branch that is not the base
+])
+def test_other_new_heads_stay_refused(toy4, capsys, how, reason):
+    toy = toy4
+    open_all(toy)
+    advance_base(toy)
+    if how == "side":
+        advance_base(toy, "SIDE.md", "side\n", branch="side")
+    _, new = move_pr_head(toy, "readme", how)
+    merge_reviews(toy, ["readme"], head_sha=new)
+    assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme") == 0
+    row = merge_log(toy)[-1]
+    assert row["decision"] == "refused" and "head_sha_differs_from_the_recorded_one" in row["reasons"]
+    assert reason in row["reasons"] and "updated_from_base" not in row
+    assert not any(c[1:3] == ["pr", "merge"] for c in toy.gh.calls)
+
+
+def test_a_new_head_whose_commits_cannot_be_read_stays_refused(toy4, capsys):
+    toy = toy4
+    open_all(toy)
+    advance_base(toy)
+    _, new = move_pr_head(toy, "readme", "base")
+    merge_reviews(toy, ["readme"], head_sha=new)
+    real = toy.gh.__call__
+
+    def no_commits(cmd, **kw):
+        if cmd[:2] == ["gh", "api"] and "/commits/" in cmd[2] and "/check-runs" not in cmd[2]:
+            return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 502")
+        return real(cmd, **kw)
+
+    toy.runner.run = no_commits
+    assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme") == 0
+    assert "commits_after_the_recorded_head_unreadable" in merge_log(toy)[-1]["reasons"]
+    assert merge_log(toy)[-1]["decision"] == "refused"
 
 
 # ------------------------------------------------------------------ seal, export, gain

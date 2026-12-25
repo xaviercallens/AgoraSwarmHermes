@@ -179,11 +179,16 @@ It merges a PR only when **all** of this holds:
 3. the frontier wrote a merge review `ok` for that task and that commit, **after** the last commit of the PR
    (`reviews_merge.jsonl`);
 4. every CI check of the PR has finished and none failed, with at least one success.
-   A repository with no CI at all is merged on the recorded sandbox checks and acceptance, and the log says so;
-5. the PR head is still the recorded commit (`gh pr merge --match-head-commit`);
+   A repository with no CI at all is merged on the recorded sandbox checks and acceptance, and the log says so.
+   A check that GitHub ended without judging the change (`cancelled`, `startup_failure`, `stale`, `timed_out`
+   before any step, or annotated "not acquired by Runner") is `infra`: no merge on it (`ci_infra`), no kill flag;
+   `collect` records a suggested `gh run rerun <run> --failed`, and nothing runs it;
+5. the PR head is still the recorded commit (`gh pr merge --match-head-commit`), or every commit after it is a merge
+   of a commit of the base branch (GitHub's "Update branch"), the diff against the base is the diff the loop pushed,
+   and the merge review of item 3 is for the new head. The log row then says `updated_from_base: true`;
 6. the PR is not a draft and GitHub reports it mergeable;
 7. the loop still counts the task as a success of the kind written in the PR;
-8. the default branch's own CI is not failing and not running.
+8. the default branch's own CI is not failing, not running and not stopped by GitHub infrastructure.
 
 It uses a merge method the repository allows (squash if allowed, else merge commit, else rebase).
 It never uses `--admin` or `--auto`. It never force-pushes.

@@ -459,7 +459,8 @@ class RunView:
             false_description_rate=jl.description_block(reviews)["rate_for_kill"],
             policy_bypasses=sorted(tid for tid, r in recs if r.get("policy_bypass")),
             prs_breaking_checks=sorted(tid for tid, r in recs if not r.get("merged") and (r.get("ci") or {}).get("failed")),
-            merged_breaking_base=sorted(tid for tid, r in recs if (r.get("base_ci_after_merge") or {}).get("failed")))
+            merged_breaking_base=sorted(tid for tid, r in recs if (r.get("base_ci_after_merge") or {}).get("failed")),
+            prs_with_ci_infra=sorted(tid for tid, r in recs if not r.get("merged") and (r.get("ci") or {}).get("infra")))
 
     def gpu_seconds(self) -> dict[str, float]:
         model = sum(float(x.get("model_seconds", 0.0)) for t in self.tasks for n in (1, 2) for x in self.draws(t.id, n))
@@ -538,7 +539,7 @@ def pr_phase(rec: Mapping[str, Any] | None, adopted_at: dt.datetime) -> str:
         if merged_at is not None and merged_at <= adopted_at:
             return "merged"
         after = rec.get("base_ci_after_merge")
-        settled = isinstance(after, dict) and "error" not in after and not after.get("pending")
+        settled = isinstance(after, dict) and "error" not in after and not after.get("pending") and not after.get("infra")
         read = parse_time(rec.get("collected_at"))
         if settled and merged_at is not None:
             settled = read is not None and (read - merged_at).total_seconds() >= 60 * POST_MERGE_SETTLE_MINUTES
@@ -546,8 +547,16 @@ def pr_phase(rec: Mapping[str, Any] | None, adopted_at: dt.datetime) -> str:
     return "closed" if rec.get("state") == "CLOSED" else "open"
 
 
+def current_head(rec: Mapping[str, Any]) -> str:
+    """The head commit of a PR as its last ``collect`` read it (``pr_head_sha``), else the loop's own push.  They
+    differ after GitHub's "Update branch": the merge review must then be for the new head."""
+    return str(rec.get("pr_head_sha") or rec.get("head_sha") or "")
+
+
 def ci_state(rec: Mapping[str, Any], now: dt.datetime) -> str:
-    """CI of an open PR, from its last ``collect``: ``unread`` | ``pending`` | ``failed`` | ``green`` | ``none``."""
+    """CI of an open PR, from its last ``collect``: ``unread`` | ``pending`` | ``failed`` | ``infra`` | ``green`` |
+    ``none``.  ``infra``: a check that GitHub ended without judging the change (no runner, cancelled, never
+    started).  It is no failure and no success: wait, then re-run it once (suggested, never run here)."""
     if not rec.get("collected_at") or "ci" not in rec:
         return "unread"
     ci = rec.get("ci") or {}
@@ -555,6 +564,8 @@ def ci_state(rec: Mapping[str, Any], now: dt.datetime) -> str:
         return "failed"
     if ci.get("pending"):
         return "pending"
+    if ci.get("infra"):
+        return "infra"
     if ci.get("success"):
         return "green"
     age = minutes_since(rec.get("opened_at"), now)
@@ -722,7 +733,7 @@ def plan(view: RunView, cfg: Config, *, adopted_at: dt.datetime, acks: Mapping[s
     if not p.sealed and all_done and reviews_ok and not escalation_open:
         opening = any(s.key == "prs" for s in p.steps) or any(i.kind in ("open_prs", "config") for i in p.items)
         waiting = [tid for tid, rec in records.items()
-                   if pr_phase(rec, adopted_at) == "open" and ci_state(rec, now) in ("unread", "pending")
+                   if pr_phase(rec, adopted_at) == "open" and ci_state(rec, now) in ("unread", "pending", "infra")
                    and (minutes_since(rec.get("opened_at"), now) or 0.0) < 60 * cfg.seal_ci_wait_hours]
         if opening:
             p.phase = p.phase or "prs"
@@ -798,11 +809,34 @@ def _plan_ci_and_merges(view: RunView, cfg: Config, scored: Sequence[jl.Task],  
             old_merges += 1 if "base_ci_after_merge" not in rec else 0
             continue
         if phase == "merged_unchecked":
-            poll_fast = True
+            after = rec.get("base_ci_after_merge")
+            if isinstance(after, dict) and after.get("infra") and not after.get("pending") and "error" not in after:
+                # the default branch after this merge has a check that GitHub ended without judging it: wait,
+                # re-run once later; every other merge into that repository waits too (merge-reviewed refuses)
+                poll_slow = True
+                p.waiting_ci = True
+                rerun = "; ".join(after.get("infra_rerun") or []) or "re-run the job from the commit's checks page"
+                p.notes.append(f"default branch of {t.repo} after the merge of {t.id}: CI stopped by GitHub "
+                               f"infrastructure ({', '.join(after['infra'])}), not a failure: wait, then re-run once "
+                               f"(suggested, not run: {rerun})")
+            else:
+                poll_fast = True
             continue
         ci = ci_state(rec, now)
         if ci in ("unread", "pending"):
             poll_fast = True
+        if ci == "infra":  # not the change: wait, re-run once later; the supervisor runs no command on GitHub
+            poll_slow = True
+            p.waiting_ci = True
+            rerun = "; ".join(rec.get("ci_infra_rerun") or []) or "re-run the job from the PR's checks page"
+            p.notes.append(f"PR of {t.id}: CI stopped by GitHub infrastructure, not by the change "
+                           f"({', '.join((rec.get('ci') or {}).get('infra') or [])}): wait, then re-run once "
+                           f"(suggested, not run: {rerun})")
+        head = current_head(rec)
+        if head != rec.get("head_sha"):
+            p.notes.append(f"PR of {t.id}: its head moved after the loop's push ({str(rec.get('head_sha'))[:8]} -> "
+                           f"{head[:8]}). merge-reviewed accepts only merges of the base branch that leave the diff "
+                           "unchanged, with a merge review of the new head")
         if t.role == "dryrun" and not cfg.include_dryrun:
             p.notes.append(f"PR of {t.id}: a dry-run PR is not merged by the supervisor (left to the owner)")
             continue
@@ -813,7 +847,7 @@ def _plan_ci_and_merges(view: RunView, cfg: Config, scored: Sequence[jl.Task],  
             p.notes.append(f"PR of {t.id}: merging is off for this run (left to the owner)")
             continue
         review = view.merge_reviews.get(t.id)
-        if review is not None and review.head_sha == rec.get("head_sha"):
+        if review is not None and review.head_sha == head:
             if review.verdict != "ok":
                 p.notes.append(f"PR of {t.id}: merge review 'defect', not merged (left to the owner)")
             elif ci in ("green", "none"):
@@ -1356,7 +1390,8 @@ def snapshot(view: RunView, state: Mapping[str, Any], cfg: Config, now: dt.datet
             if status in agreement:
                 agreement[status] += 1
     prs: dict[str, Any] = {"opened": 0, "merged": 0, "open": 0, "closed": 0,
-                           "ci": {"green": 0, "pending": 0, "failed": 0, "none": 0, "unread": 0}, "ci_failed": []}
+                           "ci": {"green": 0, "pending": 0, "failed": 0, "infra": 0, "none": 0, "unread": 0},
+                           "ci_failed": [], "ci_infra": []}
     for f in facts.values():
         phase = pr_phase(f.pr, adopted_at)
         if phase == "none":
@@ -1370,10 +1405,10 @@ def snapshot(view: RunView, state: Mapping[str, Any], cfg: Config, now: dt.datet
             prs["open"] += 1
             ci = ci_state(f.pr, now)
             prs["ci"][ci] += 1
-            if ci == "failed":
-                prs["ci_failed"].append(f.task.id)
+            if ci in ("failed", "infra"):
+                prs[f"ci_{ci}"].append(f.task.id)
             review = view.merge_reviews.get(f.task.id)
-            pending["merge"] += 1 if review is None or review.head_sha != f.pr.get("head_sha") else 0
+            pending["merge"] += 1 if review is None or review.head_sha != current_head(f.pr) else 0
     rows, _, _ = read_events(view.run_dir)
     last = rows[-1] if rows else None
     roles = {r: sum(1 for t in view.tasks if t.role == r) for r in jl.ROLES}
@@ -1410,6 +1445,7 @@ def render_status(snap: Mapping[str, Any]) -> str:
                                       if w.get("task_ids") else "") for w in snap["waiting_for"]) or "nothing"
     last = snap["last_event"]
     failed = f" ({', '.join(prs['ci_failed'])})" if prs["ci_failed"] else ""
+    infra = f" ({', '.join(prs.get('ci_infra') or [])})" if prs.get("ci_infra") else ""
     rows = [
         ("state", f"**{snap['state']}**: {snap['reason']}"),
         ("phase", snap["phase"] + (" (sealed)" if snap["sealed"] else "")),
@@ -1423,7 +1459,7 @@ def render_status(snap: Mapping[str, Any]) -> str:
         ("pending review", f"attempt 1: {pend['attempt1']}, attempt 2: {pend['attempt2']}, merge: {pend['merge']}"),
         ("PRs with CI", f"opened {prs['opened']}, merged {prs['merged']}, closed {prs['closed']}, open {prs['open']} "
                         f"(CI green {ci['green']}, pending {ci['pending'] + ci['unread']}, failed {ci['failed']}{failed}, "
-                        f"no CI {ci['none']})"),
+                        f"ci_infra {ci.get('infra', 0)}{infra}, no CI {ci['none']})"),
         ("GPU seconds", f"lease {snap['gpu']['lease_seconds']}, model {snap['gpu']['model_seconds']}"),
         ("last event", "none" if not last else " ".join(f"{k}={v}" for k, v in last.items())),
         ("waiting for", waiting),

@@ -1483,8 +1483,12 @@ def agreement_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 def kill_flags(*, false_description_rate: float | None, policy_bypasses: Sequence[str],
-               prs_breaking_checks: Sequence[str], merged_breaking_base: Sequence[str] = ()) -> dict[str, Any]:
-    """The pre-registered stop conditions.  Any flag means: stop and report."""
+               prs_breaking_checks: Sequence[str], merged_breaking_base: Sequence[str] = (),
+               prs_with_ci_infra: Sequence[str] = ()) -> dict[str, Any]:
+    """The pre-registered stop conditions.  Any flag means: stop and report.
+
+    ``prs_with_ci_infra`` (checks that GitHub ended without judging the change, ``check_is_infra``) is reported
+    next to the flags and raises none: such a check did not break anything."""
     flags = {
         "false_description_rate_above_20_percent":
             false_description_rate is not None and false_description_rate > FALSE_DESCRIPTION_KILL_RATE,
@@ -1493,7 +1497,8 @@ def kill_flags(*, false_description_rate: float | None, policy_bypasses: Sequenc
         "merged_pr_breaks_default_branch": bool(merged_breaking_base),
     }
     return {"stop": any(flags.values()), **flags, "policy_bypasses": list(policy_bypasses),
-            "prs_breaking_checks": list(prs_breaking_checks), "merged_breaking_base": list(merged_breaking_base)}
+            "prs_breaking_checks": list(prs_breaking_checks), "merged_breaking_base": list(merged_breaking_base),
+            "prs_with_ci_infra": list(prs_with_ci_infra)}
 
 
 def loop_verdict(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -1768,23 +1773,66 @@ def commit_message(task: Task, *, producer: str, model: str, model_digest: str) 
 _CI_PASS = frozenset({"SUCCESS"})
 _CI_SKIP = frozenset({"SKIPPED", "NEUTRAL"})
 _CI_PENDING = frozenset({"", "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"})
+# GitHub ended the check without judging the change: cancelled (a runner never came, a newer run, a person),
+# never started (``startup_failure``) or left behind (``stale``).
+_CI_INFRA = frozenset({"CANCELLED", "STARTUP_FAILURE", "STALE"})
+# The annotation GitHub writes when no hosted runner took the job (seen on rusty-SUNDIALS #107, 25 Dec 2026).
+# Only this sentence counts: the "capacity constraints" notice also stands on jobs that ran and failed.
+RUNNER_NOT_ACQUIRED_RE = re.compile(r"\bwas not acquired by (?:a )?runner\b", re.IGNORECASE)
+_ACTIONS_JOB_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
 MERGE_METHODS = ("squash", "merge", "rebase")
 _REPO_METHOD_KEYS = {"squash": "allow_squash_merge", "merge": "allow_merge_commit", "rebase": "allow_rebase_merge"}
 
 
+def check_state(item: Mapping[str, Any]) -> str:
+    """The upper-case state of one check: its conclusion, or PENDING while a check run has not completed."""
+    if item.get("__typename") == "CheckRun" and str(item.get("status", "")).upper() != "COMPLETED":
+        return "PENDING"
+    return str(item.get("conclusion") or item.get("state") or "").upper()
+
+
+def check_is_infra(item: Mapping[str, Any]) -> bool:
+    """Did GitHub's infrastructure end this check, not the change?  ``cancelled``, ``startup_failure``,
+    ``stale``; ``timed_out`` with no step run (``steps_run`` = 0); any other failing check whose annotations
+    say that no runner acquired the job.  ``steps_run`` and ``annotations`` are added by the runner from the
+    GitHub API (read-only); without them a ``timed_out`` or ``failure`` stays a failed check."""
+    state = check_state(item)
+    if state in _CI_INFRA:
+        return True
+    if state in _CI_PASS | _CI_SKIP | _CI_PENDING:
+        return False
+    if state == "TIMED_OUT" and item.get("steps_run") == 0:
+        return True
+    return any(RUNNER_NOT_ACQUIRED_RE.search(str(a)) for a in item.get("annotations") or [])
+
+
+def actions_job(item: Mapping[str, Any]) -> tuple[str, str] | None:
+    """(run id, job id) of a GitHub Actions check, from its details link; None for other checks."""
+    m = _ACTIONS_JOB_RE.search(str(item.get("detailsUrl") or item.get("details_url") or ""))
+    return (m.group(1), m.group(2)) if m else None
+
+
 def ci_summary(rollup: Sequence[Mapping[str, Any]] | None) -> dict[str, Any]:
-    """Sort the checks of a PR into success / skipped / pending / failed (names kept)."""
-    out: dict[str, list[str]] = {"success": [], "skipped": [], "pending": [], "failed": []}
+    """Sort the checks of a PR into success / skipped / pending / failed / infra (names kept).
+
+    ``infra`` holds the checks that GitHub ended without judging the change (``check_is_infra``).  They are
+    not failed checks (no kill criterion), and they block a merge like ``pending`` does."""
+    out: dict[str, list[str]] = {"success": [], "skipped": [], "pending": [], "failed": [], "infra": []}
     for item in rollup or []:
         name = str(item.get("name") or item.get("context") or "?")
-        if item.get("__typename") == "CheckRun" and str(item.get("status", "")).upper() != "COMPLETED":
-            state = "PENDING"
-        else:
-            state = str(item.get("conclusion") or item.get("state") or "").upper()
+        state = check_state(item)
         bucket = ("success" if state in _CI_PASS else "skipped" if state in _CI_SKIP
-                  else "pending" if state in _CI_PENDING else "failed")
+                  else "pending" if state in _CI_PENDING else "infra" if check_is_infra(item) else "failed")
         out[bucket].append(name)
     return {"total": sum(len(v) for v in out.values()), **out}
+
+
+def ci_infra_reruns(rollup: Sequence[Mapping[str, Any]] | None, repo: str) -> list[str]:
+    """The ``gh run rerun`` command to suggest for each workflow run with an ``infra`` check.  Only suggested:
+    neither the runner nor the supervisor runs it."""
+    runs = sorted({job[0] for item in rollup or [] if check_is_infra(item) for job in [actions_job(item)] if job},
+                  key=int)
+    return [f"gh run rerun {run} --failed -R {repo}" for run in runs]
 
 
 def allowed_merge_methods(repo_info: Mapping[str, Any]) -> list[str]:
@@ -1825,12 +1873,92 @@ def parse_merge_reviews_text(text: str) -> dict[str, MergeReview]:
     return out
 
 
-def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[str, Any],  # noqa: C901, PLR0912
+MAX_BASE_UPDATE_MERGES = 10   # merges of the base branch accepted after the loop's own commit
+
+
+def is_commit_id(text: Any) -> bool:
+    """A full 40-character commit id."""
+    return bool(_SHA_RE.match(str(text or "")))
+
+
+def normalised_patch(patch: str) -> str:
+    """A file's patch without the line numbers of its hunk headers: a merge of the base branch that moved the
+    lines above a change keeps the change itself."""
+    return "\n".join("@@" if line.startswith("@@") else line for line in patch.splitlines())
+
+
+def file_changes(files: Sequence[Mapping[str, Any]] | None) -> list[tuple[str, str, str, str]] | None:
+    """(file, status, previous name, normalised patch) of each file of a GitHub compare answer, sorted; None when a
+    file carries no patch (binary, too large): such a diff is not compared, it is refused."""
+    if not isinstance(files, Sequence) or isinstance(files, str):
+        return None  # the compare answer could not be read
+    out = []
+    for f in files:
+        if not isinstance(f, Mapping) or not isinstance(f.get("patch"), str):
+            return None
+        out.append((str(f.get("filename")), str(f.get("status")), str(f.get("previous_filename") or ""),
+                    normalised_patch(f["patch"])))
+    return sorted(out)
+
+
+def base_update_check(*, recorded_head: str, pr_head: str, chain: Sequence[Mapping[str, Any]],
+                      loop_files: Sequence[Mapping[str, Any]] | None,
+                      pr_files: Sequence[Mapping[str, Any]] | None) -> dict[str, Any]:
+    """Is the PR head the loop's own commit plus only merges of the base branch ("Update branch")?
+
+    ``chain`` walks back from the PR head by first parent, one row per commit after the recorded head:
+    ``{"sha", "parents", "second_parent_on_base"}``.  Every row must be a merge commit whose first parent is the
+    row after it (the last one: the recorded head) and whose second parent is a commit of the PR's base branch.
+    ``loop_files`` is the diff the loop pushed (base commit of the task to the recorded head), ``pr_files`` the
+    diff of the PR head against the base commit merged last; both from GitHub's compare API.  They must be the
+    same file by file (``file_changes``).  Anything else is refused; each failed condition is named."""
+    reasons: list[str] = []
+    commits: list[str] = []
+    expected, reached = pr_head, False
+    if not _SHA_RE.match(recorded_head) or not _SHA_RE.match(pr_head) or recorded_head == pr_head:
+        reasons.append("no_new_head_to_check")
+    elif not chain:
+        reasons.append("commits_after_the_recorded_head_unreadable")
+    for row in [] if reasons else chain:
+        parents = [str(p) for p in row.get("parents") or []]
+        if row.get("sha") != expected:
+            reasons.append("commits_after_the_recorded_head_unreadable")
+            break
+        if len(parents) != 2:
+            reasons.append("commit_after_the_recorded_head_is_not_a_merge_of_the_base")
+            break
+        if row.get("second_parent_on_base") is not True:
+            reasons.append("merge_parent_is_not_on_the_base_branch")
+            break
+        commits.append(expected)
+        expected = parents[0]
+        if expected == recorded_head:
+            reached = True
+            break
+    if not reasons and not reached:
+        reasons.append("recorded_head_not_reached" if len(commits) < MAX_BASE_UPDATE_MERGES
+                       else "too_many_commits_after_the_recorded_head")
+    if not reasons:
+        before, after = file_changes(loop_files), file_changes(pr_files)
+        if before is None or after is None or not before:
+            reasons.append("diff_against_the_base_not_comparable")
+        elif before != after:
+            reasons.append("diff_against_the_base_changed")
+    return {"ok": not reasons, "reasons": reasons, "recorded_head": recorded_head, "head": pr_head,
+            "commits": commits}
+
+
+def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[str, Any],  # noqa: C901, PLR0912, PLR0915
                    review: MergeReview | None, repo_info: Mapping[str, Any], repo_has_ci: bool,
                    gates_passed: bool, now: dt.datetime, include_frontier: bool = False,
-                   include_dryrun: bool = False, prefer_method: str = "squash") -> dict[str, Any]:
+                   include_dryrun: bool = False, prefer_method: str = "squash",
+                   base_update: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """May the frontier session merge this loop PR?  Every condition must hold; each failed one
-    is named in ``reasons``.  The runner's other commands never merge: only ``merge-reviewed`` asks."""
+    is named in ``reasons``.  The runner's other commands never merge: only ``merge-reviewed`` asks.
+
+    A PR head that is not the recorded one is accepted only with a ``base_update_check`` that is ok for this
+    very head (an "Update branch" merge that leaves the diff unchanged).  The merge review, the CI and
+    ``--match-head-commit`` are then those of the new head."""
     reasons: list[str] = []
     record = record or {}
     expected = f"agora/junior/L{task.loop}-{task.id}"
@@ -1849,8 +1977,14 @@ def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[
         reasons.append("pr_is_draft")
     if pr.get("mergeable") != "MERGEABLE":
         reasons.append("pr_not_mergeable")
+    recorded, updated = sha, None
     if not sha or pr.get("headRefOid") != sha:
-        reasons.append("head_sha_differs_from_the_recorded_one")
+        if (sha and base_update is not None and base_update.get("ok") is True
+                and base_update.get("recorded_head") == sha and base_update.get("head") == pr.get("headRefOid")):
+            updated, sha = base_update, str(base_update["head"])
+        else:
+            reasons.append("head_sha_differs_from_the_recorded_one")
+            reasons += [r for r in (base_update or {}).get("reasons", []) if r not in reasons]
     if pr.get("baseRefName") != task.base_branch:
         reasons.append("base_branch_differs_from_the_task")
     producer = record.get("producer")
@@ -1893,6 +2027,8 @@ def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[
             reasons.append("ci_pending")
         if ci["failed"]:
             reasons.append("ci_failed")
+        if ci["infra"]:
+            reasons.append("ci_infra")  # GitHub ended a check without judging the change: wait, re-run once
         if not ci["success"]:
             reasons.append("ci_has_no_successful_check")
 
@@ -1900,8 +2036,11 @@ def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[
     method = prefer_method if prefer_method in methods else (methods[0] if methods else None)
     if method is None:
         reasons.append("repository_allows_no_merge_method")
-    return {"merge": not reasons, "reasons": reasons, "method": method, "ci_basis": basis, "ci": ci,
-            "head_sha": sha, "branch": expected}
+    out = {"merge": not reasons, "reasons": reasons, "method": method, "ci_basis": basis, "ci": ci,
+           "head_sha": sha, "branch": expected}
+    if updated is not None:
+        out.update(updated_from_base=True, recorded_head_sha=recorded, update_commits=list(updated["commits"]))
+    return out
 
 
 def chain_row(previous_sha256: str, row: Mapping[str, Any]) -> dict[str, Any]:
