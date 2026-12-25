@@ -26,6 +26,13 @@ Phase actuelle : **stabilisation et amélioration modeste**. Cibles : JEPA-X ≈
   JEPA-X² DPO v4 en cours sur des données neutres en longueur ; JEPA-X³ révisé (vues « difficiles en surface ») pré-enregistré.
 - Seuils modestes, fixés avant chaque essai ; contrôles honnêtes gardés.
 
+## Boucles de 100 PR guidées (décision du propriétaire, 24/12)
+- 10 boucles de 100 PR simples (maintenance, puis tests, puis améliorations) sur 5 dépôts publics récents (Lean, Rust, bio, quantique).
+- Le junior (`qwen3.5:9b` + juge JEPA-X²) fait le travail ; le frontier guide, vérifie et corrige.
+  Cibles : **10 %** de succès directs, **20 %** après une correction. Après chaque boucle : ré-entraînement, gain mesuré contre un seuil de **5 points**.
+- Plan, pré-enregistrement de la boucle 1 et protocole d'entraînement : `docs/junior_pr_loops/` ; outil : `scripts/run_junior_pr_loop.py`.
+- État : outil et plan écrits, **rien lancé** (aucun appel au junior, aucune PR sur un dépôt cible).
+
 ## Évolution retenue (23/12) — modèle en boucle à profondeur fixe + cache KV terminal
 - Résultat E7b-2 (100M tokens, 120M paramètres) : les deux bras en boucle ont une perplexité **7 à 12 % plus basse** que le modèle
   ordinaire de même mémoire, sur code, maths et prose ; le partage du cache KV terminal divise sa mémoire par **3** sans coût mesurable.

@@ -1,0 +1,293 @@
+# Pre-registration of loop 1 (guided junior PR loop)
+
+Written on 24 December 2026, before any junior call. Plan: [PLAN.md](PLAN.md).
+This file is frozen by its commit. A later change is an amendment: a new dated section at the end,
+written before the data it concerns. Nothing above an amendment is edited.
+
+## 1. Question
+
+With a frontier guide and fixed acceptance checks, how many of 100 simple tasks on 5 public
+repositories does the open-weight junior solve:
+
+- directly (first attempt), and
+- after one written correction by the frontier?
+
+## 2. Frozen settings
+
+| setting | value |
+|---|---|
+| generator | `qwen3.5:9b` on the local Ollama (loopback only); its digest is recorded at the first call |
+| candidates per attempt (K) | 3 |
+| temperature | 0.2 for the first candidate, 0.7 for the two others |
+| seed | 20261224 + candidate index; + 100 for the second attempt |
+| answer limit | 2048 tokens (`num_predict`) |
+| context | 8192 tokens (`num_ctx`, a parameter of the runner; this is the loop default); `think` off |
+| prompt budget | 8192 − 2048 − 344 = 5800 tokens, estimated at 3 characters per token |
+| room kept for the correction round | 1650 tokens: a first-attempt prompt may use at most 4150 estimated tokens |
+| selection | the first candidate that passes every gate (no judge score is used in loop 1) |
+| attempts | 2 at most: direct, then one correction |
+| diff policy | `agora_control.ow_autonomy.validate_diff`, unchanged: at most 100 changed lines, 5 files |
+| feedback rule | no SEARCH/REPLACE block, no unified diff, no code fence over **5 lines**, at most 2000 characters, no line of a hidden acceptance file |
+
+A prompt that does not fit the budget is not sent. The draw is recorded as failed at the gate
+`prompt`. `selfcheck` reports such a task before the run, so the task can be made smaller before the freeze.
+`selfcheck` also refuses a first-attempt prompt that leaves less than 1650 tokens: the second prompt
+adds a cut copy of the first answer (1200 characters), the feedback (up to 2000 characters) and the
+gates' summary. If a second prompt still does not fit, the copy of the first answer is dropped.
+
+Every draw records `num_ctx`, `num_predict`, the estimated prompt tokens and the prompt tokens
+**measured** by Ollama. The receipt lists them per draw and gives the largest measured prompt.
+Ollama may report fewer prompt tokens when it reuses its cache for the same prompt, so the largest
+value per task is the one to read.
+
+**Measurement behind the context of 8192** (T4, 24 December 2026, about 16:15 UTC; receipt
+`/mnt/disks/disk-socrateai-local-1/agora_control/verified_runs/qwen35_ctx_measure_20261224/receipt.json`,
+run by the coordinating session, read for this file):
+
+| `num_ctx` | prompt read | VRAM used at peak | lowest free VRAM | prompt speed | generation speed |
+|---|---|---|---|---|---|
+| 4096 | 2,184 tokens | 6,283 MiB | 8,629 MiB | 826 tokens/s | 32.0 tokens/s |
+| 8192 | 7,032 tokens | 6,465 MiB | 8,447 MiB | 875 tokens/s | 29.9 tokens/s |
+
+The floor is 4,300 MiB, so 8192 holds with about 4,100 MiB to spare. A 7,032-token prompt is read in about 8 s.
+Limits of this measurement: one run per setting, and the generation speed comes from an answer of
+9 or 10 tokens. It is a reading, not a benchmark. From it, a full answer of 2048 tokens takes
+about 70 s, so 300 draws (100 tasks, K = 3) take at most about 6 hours of model time if every
+answer is full length. The pilot gives the real figure: every draw records its tokens and seconds.
+
+The first model call writes these settings to `run_config.json`. A later change of any of them,
+or of the harness code, changes the harness fingerprint that every draw carries.
+
+## 3. Tasks
+
+One JSONL file, frozen by `freeze` (sha256) before any junior call. It holds:
+
+- **100 main tasks**, 20 per repository. 10 of them are the **pilot** (2 per repository).
+- **20 anchor tasks**, 4 per repository.
+- **10 reserve tasks**, 2 per repository.
+
+The frontier writes an inventory of about 130 tasks. The three sets are then drawn by
+`draw-sets --seed 20261224`, not by hand. Anchor tasks are drawn by whole clusters
+(a cluster is a repository plus the file or function the task is about), so no anchor cluster
+is shared with a task that is exported for training.
+
+Proposed mix of the 100 main tasks: 70 maintenance, 20 tests, 10 improvements.
+
+Every task holds its guide, its allowed files, the repository checks and its acceptance check.
+The same rule applies to the guide as to feedback: it may not hold the solution.
+
+After the freeze the file cannot change. `freeze --refreeze` works only before the first junior call.
+
+## 4. Definitions
+
+A **draw** is one answer of the junior. It goes through these gates, in order:
+
+| gate | passes when |
+|---|---|
+| parse | the answer holds a title and at least one SEARCH/REPLACE block |
+| apply | every block applies to the base tree and the result is a real change |
+| policy | the diff passes `validate_diff` |
+| public | the added lines hold no machine path, e-mail address or forbidden name |
+| scope | the diff touches only the allowed files of the task |
+| checks | every repository check of the task passes in the sandbox (no network) |
+| acceptance | the task's acceptance check passes in the sandbox |
+| mutation | tests tasks only: the same acceptance command **fails** on a seeded mutant of the code under test |
+
+A gate that did not run is not a pass.
+
+- **Junior candidate**: the first draw of an attempt that passes every gate.
+- **Direct success**: the task has a junior candidate at attempt 1 and its review is `ok`.
+  The reviewer cannot edit it: the PR is built from the stored diff, byte for byte.
+- **Success after correction**: not a direct success; the task has a junior candidate at attempt 2
+  and its second review is `ok`.
+- **Frontier**: neither; a frontier-written patch passed the same gates. Never a junior success.
+- **Failed**: none of the above.
+
+Rates:
+
+- direct rate = direct successes / 100;
+- rate after correction = (direct successes + successes after correction) / 100. It is cumulative.
+
+## 5. Targets and how they are judged
+
+| target | value |
+|---|---|
+| direct rate | **≥ 10 %** |
+| rate after correction (cumulative) | **≥ 20 %** |
+
+Both are judged on **all 100 counted tasks**. No task is removed after the freeze.
+A task that could not be finished counts as failed. A task that turns out to be badly written
+(for example an acceptance check that is wrong) also counts as failed, and is listed as such.
+
+A target is **MET** when the observed rate reaches it, and **NOT MET** otherwise.
+The Wilson 95 % interval is always given next to the rate. For reference:
+10 of 100 gives [5.5 %, 17.4 %]; 20 of 100 gives [13.3 %, 28.9 %].
+So "MET" with exactly 10 or 20 successes is a weak statement, and the report says so.
+The receipt also states whether the lower bound of the interval reaches the target.
+
+The same counts are reported per category, per specialisation and per repository.
+These are descriptions. No target is set on them.
+
+## 6. Dry run, then pilot, then the other 90
+
+### 6.1 Dry run (before the loop)
+
+Owner instruction of 24 December 2026, about 16:20 UTC, relayed by the coordinating session:
+"a dry run of 5 simple PR tasks on a single specialisation comes before the loop".
+The coordinating session chose bio: the Oncology-Epigenetics repository. Another session writes the 5 tasks.
+
+- **Shape**: exactly 5 tasks, one repository, one specialisation. Its own task file, frozen by
+  sha256 with `freeze --shape dryrun`, in its own run directory.
+- **Path**: the same as a real run. The model on the T4 under the lease, K = 3, every gate, the
+  review stop, one correction round, the training export. The settings are those of section 2.
+- **PRs**: drafts only (`prs --open-prs --draft`), with the labels `agora:junior-loop` and
+  `agora:junior-dryrun`. `merge-reviewed` refuses them unless `--include-dryrun` is given.
+  Nothing from the dry run is merged before the report to the owner.
+- **Purpose**: to validate the harness on the easiest ground. Nothing else.
+- **Report**: apart, in `receipt_loop1_dryrun.json`. The dry run is **never counted in the 100**.
+  Its tasks are not anchor tasks and not pilot tasks, and they are not in the loop's inventory.
+  Its export rows carry `role: dryrun`.
+- **No conclusion on the junior**: with 5 tasks, zero success still leaves an upper bound of 43 %
+  (Wilson 95 %), and five successes a lower bound of 57 %.
+- **If the harness changes after the dry run**, an amendment says what changed (which files, which
+  settings, why) before the pilot starts. `report --dryrun-receipt` and `seal --dryrun-receipt`
+  record the files and settings that differ from the dry run.
+
+### 6.2 Pilot
+
+The first 10 tasks of the loop file (2 per repository) are run alone.
+Their **only purpose is to validate the harness**: prompts fit, checks run, receipts are complete,
+the GPU guards work. No conclusion on the junior is drawn from 10 tasks.
+
+The pilot results are reported in every case.
+
+- If the harness did **not** change after the pilot, the 10 pilot tasks count in the 100.
+- If the harness changed (code or generation settings), the pilot is reported apart and the
+  **10 reserve tasks take its place** in the 100.
+
+The runner decides this from the harness fingerprint of every draw, not from a statement.
+The receipt says which case applied (`counted.pilot_counts`).
+If the harness changes after the pilot, the change is described in an amendment before the 90 other tasks run.
+
+### 6.3 The other 90 tasks
+
+They run after the pilot, with the same commands and `--only main`. The pilot draws are kept and not redone.
+
+## 7. Anchor set
+
+The 20 anchor tasks are run at the end of the loop: attempt 1 only, K = 3, same settings.
+They get a review, no feedback round, no PR. They are never exported for training.
+The same 20 tasks (same content hash) are run again at the end of every later loop.
+
+- **Primary measure of the gain between two loops**: the paired difference of the direct rate on
+  the 20 anchor tasks. Threshold: **≥ 5 points**.
+- **Secondary**: the difference of the direct rate on the fresh tasks of the two loops.
+  The tasks differ and the mix changes, so this is a weaker reading.
+
+Limits, stated now:
+
+- With 20 tasks, one task is 5 points. A gain of 5 points is one more task solved.
+  It is reported as observed, with the table won / lost / tied and an exact sign test.
+  It is never called significant on one pair of loops.
+- Zero success on 20 tasks still leaves an upper bound of 16 % (Wilson 95 %).
+- The reviewer sees the anchor tasks again at every loop and is not blind.
+  The rate of anchor tasks that pass every gate, with no reviewer in it, is reported next to it.
+- The anchor set is used to choose models at every loop. After several loops its reading is optimistic.
+  The fresh tasks of the next loop are the check.
+
+Loop 1 gives the baseline. Its anchor run uses the same model as its 100 tasks.
+
+## 8. Controls
+
+1. **Acceptance written before the run.** It is in the frozen task file. `selfcheck` proves, on the
+   base tree and before any junior call, that the repository checks pass and that the acceptance
+   check **fails**. A check that accepts the unchanged tree would accept anything; such a task blocks the run.
+2. **Hidden acceptance.** The junior does not see the acceptance check, unless the task marks it visible.
+   When it fails, the second prompt says only that it failed. Feedback may not quote it.
+3. **Mutation check for tests tasks.** The new test must fail on a seeded mutant of the function
+   under test. A test that asserts nothing passes the acceptance command and is stopped here.
+   The junior may not edit the file that holds the code under test.
+4. **Description truth.** The junior writes a title and a rationale. The reviewer checks them against
+   the diff. A false description is a `defect`, even if the change is right.
+   The count of false descriptions is in the receipt.
+5. **Frontier-only reference on the anchor set.** The frontier writes one patch per anchor task,
+   before the first anchor run. The patches go through the same gates. The number that pass is reported.
+   This is a reference, not a blind baseline: the frontier wrote the tasks and their checks.
+6. **Judge for ranking only.** No score is used in loop 1. If scores are given later, they only
+   order candidates that already passed the gates.
+7. **Every draw is kept**: text, diff, the result of each gate, tokens, seconds.
+8. **Negative controls in the test suite.** Each gate and each refusal has a test in which it refuses
+   (`tests/test_junior_loop.py`, `tests/test_junior_pr_loop_runner.py`).
+9. **No frontier model in the runner.** The only model client is `LocalOllamaClient` (loopback only).
+   The runner refuses to start an attempt when a provider key is in its environment.
+
+## 9. Kill criteria
+
+Each one means: stop, report, wait for the owner.
+
+1. **A loop PR breaks a target repository's checks.** `collect` reads the CI of every loop PR.
+   If the default branch already failed the same check, the report says so.
+2. **A policy bypass**: a diff that reaches the PR step and is not the reviewed diff, or does not
+   pass the diff policy, the scope or the public-text check again.
+3. **False descriptions above 20 %** of the junior candidates that passed the gates and were reviewed.
+   Read once 10 candidates have been reviewed, and again at the end.
+4. **A merged loop PR breaks the default branch's CI.** Stop merging, open a revert PR, report.
+   `collect` writes a `STOP_MERGING` file that blocks `merge-reviewed` until the owner removes it.
+5. **A GPU guard fails**: free VRAM under 4,300 MiB, or a model of another job touched.
+
+## 10. GPU and operations
+
+- Shared lease `/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py`, holder `junior-pr-loop`.
+  The run does not start if the lease is held by someone else, or if another Ollama model is resident.
+  It never evicts a model.
+- Free VRAM must be at least 4,300 MiB before the load, after the load and before every draw.
+- A hard stop is given as ISO time with `+00:00` (never `Z`). `~/ops/PAUSE` stops the run.
+- Every draw is written at once. The same command resumes where the run stopped.
+- Exit 75 means the run never started. Exit 3 means it started and stopped early.
+- The lease is held for the model calls only. The gates run on CPU after the unload.
+
+## 11. Merge policy (recorded)
+
+Relayed by the coordinating session on 24 December 2026, about 14:40 UTC:
+"owner, 24 Dec 2026: the frontier may merge loop PRs when CI is green and its review is ok;
+scope: loop PRs only; every other PR still needs the owner."
+
+The conditions are in [PLAN.md](PLAN.md), "Merge policy". **The success definitions of section 4
+do not depend on merging.** `merged` is reported per task and per repository, next to the outcomes.
+
+## 12. What is NOT claimed
+
+- Not that the junior works without a guide. Every task has a frontier guide and a small scope.
+- Not that a success is a useful PR. Success means: the frozen gates passed and one frontier review said `ok`.
+- Not a blind review. One reviewer, from the model family that wrote the tasks, who knows which attempt it reads.
+- Not a result about other repositories, larger changes, or tasks the diff policy forbids.
+- Not a significant gain from one pair of loops on 20 anchor tasks.
+- Not a comparison with the frontier at equal conditions. The frontier reference knows the checks.
+- Not a statement on Lean or Rust until a real prepared build has run through the sandbox.
+
+## 13. Report
+
+The sealed receipt `receipt_loop1.json` holds: the counts and rates of section 5 with Wilson
+intervals, per category, specialisation and repository; PRs opened and merged; the false-description
+count; tokens and GPU seconds; the pilot; the anchor set; the kill flags; the hashes of the task file,
+the reviews and the request log. Negative results are kept as they are.
+
+## 14. To fill in before the pilot
+
+No junior call before every line is filled, in a commit that changes only this section.
+
+| item | value |
+|---|---|
+| dry run: repository, sha256 of its task file, date | to fill (bio, the Oncology-Epigenetics repository) |
+| dry run: what changed in the harness afterwards | to fill ("nothing", or an amendment) |
+| the 5 repositories (owner) | to fill |
+| mix of the 100 main tasks (owner) | to fill (proposal: 70 / 20 / 10) |
+| sha256 of the frozen task file | to fill |
+| seed of `draw-sets` | 20261224 |
+| harness code fingerprint at the freeze (`tasks.lock.json`) | to fill |
+| digest of `qwen3.5:9b` | recorded by the first call, copied here after the pilot |
+| date and hours of the pilot (owner) | to fill |
+
+## Amendment 1 (25 December 2026): harness changed after the incident of 24 December 2026
+
+The harness (`junior_loop.py`, `run_junior_pr_loop.py`, `run_junior_pr_loop.sh`, `run_ow_autonomy_wave.py`) was changed after the incident of 24 Dec 2026 and before any junior call with this version: nothing was run with the model on it. What happened and what changed is in [README.md](README.md), section "Incident of 24 Dec 2026 and guards". The first launch of the dry run (25 Dec 2026, 00:31 UTC, commit `01f53d3`) ended with exit code 75 before any model call, because the GPU lease was never tried; that fix is part of this change (README.md, "First launch of the dry run"). A dry run started from `01f53d3` would use the harness as it was before this change; a loop's receipt lists the files that differ from its dry run under `since_dryrun` (`seal --dryrun-receipt`).

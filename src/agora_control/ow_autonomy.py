@@ -161,6 +161,7 @@ class ChatResult:
     prompt_tokens: int
     completion_tokens: int
     seconds: float
+    done_reason: str = ""  # "stop" | "length" | ... as returned by Ollama ("" when absent)
 
 
 Transport = Callable[[str, dict[str, Any], float], dict[str, Any]]
@@ -194,15 +195,24 @@ class LocalOllamaClient:
         return self._transport(url, payload, timeout_s)
 
     def chat(self, system: str, user: str, *, timeout_s: float = 600.0,
-             temperature: float = 0.2, tag: str = "") -> ChatResult:
-        payload = {
+             temperature: float = 0.2, tag: str = "", seed: int = 20261221,
+             num_predict: int = 2048, think: bool | None = None,
+             extra_options: dict[str, Any] | None = None) -> ChatResult:
+        """One chat request.  ``seed``, ``num_predict``, ``think`` (top-level Ollama field, omitted
+        when None) and ``extra_options`` (for example ``num_gpu``) are for callers that draw several
+        candidates; the defaults are the night-wave values.  No option can change the endpoint."""
+        options: dict[str, Any] = {"num_ctx": self.num_ctx, "num_predict": num_predict,
+                                   "temperature": temperature, "seed": seed}
+        options.update(extra_options or {})
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "stream": False,
             "keep_alive": self.keep_alive,
-            "options": {"num_ctx": self.num_ctx, "num_predict": 2048, "temperature": temperature,
-                        "seed": 20261221},
+            "options": options,
         }
+        if think is not None:
+            payload["think"] = think
         t0 = time.time()
         data = self._post("/api/chat", payload, timeout_s)
         dt = round(time.time() - t0, 2)
@@ -211,12 +221,14 @@ class LocalOllamaClient:
             text=str((data.get("message") or {}).get("content", "")),
             model_requested=self.model, model_returned=returned,
             prompt_tokens=int(data.get("prompt_eval_count") or 0),
-            completion_tokens=int(data.get("eval_count") or 0), seconds=dt)
+            completion_tokens=int(data.get("eval_count") or 0), seconds=dt,
+            done_reason=str(data.get("done_reason") or ""))
         self.calls.append(result)
         self._log({"tag": tag, "endpoint": self.base_url + "/api/chat",
                    "model_requested": self.model, "model_returned": returned,
                    "prompt_tokens": result.prompt_tokens,
                    "completion_tokens": result.completion_tokens, "seconds": dt,
+                   "seed": seed, "done_reason": result.done_reason,
                    "prompt_sha256": prompt_hash(system, user)})
         if returned and returned != self.model:
             raise PolicyViolation(f"model mismatch: asked {self.model!r}, got {returned!r}")

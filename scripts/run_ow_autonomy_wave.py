@@ -24,6 +24,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -31,6 +32,7 @@ import sys
 import tempfile
 import time
 import traceback
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -75,10 +77,54 @@ def log(msg: str) -> None:
     print(f"[{iso()}] {msg}", flush=True)
 
 
+KILL_GRACE_S = 10.0  # after a group kill: how long to wait for the pipes of the dead child
+
+
+def kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the whole process group of ``proc`` (it was started with ``start_new_session=True``)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def communicate_or_kill(proc: subprocess.Popen, timeout: float | None) -> tuple[str, str, bool]:
+    """Wait for ``proc``.  On timeout, and on any interruption of this process (Ctrl-C, SIGTERM turned
+    into an exception), kill its whole process GROUP: a killed ``git clone`` must not leave a
+    ``git fetch`` or a ``git pack-objects`` behind.  Returns (stdout, stderr, timed_out)."""
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return out or "", err or "", False
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        try:
+            out, err = proc.communicate(timeout=KILL_GRACE_S)
+        except subprocess.TimeoutExpired:  # a descendant left the group and still holds the pipes: let go
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+            proc.wait()  # the group leader itself is dead
+            out, err = "", ""
+        return out or "", err or "", True
+    except BaseException:
+        kill_group(proc)
+        proc.wait()
+        raise
+
+
 def run(cmd: list[str], *, cwd: Path | None = None, timeout: float = 300, env: dict | None = None,
         check: bool = False) -> subprocess.CompletedProcess:
-    """Run a trusted wrapper command (git/gh/nvidia-smi); never used for model output."""
-    cp = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+    """Run a trusted wrapper command (git/gh/nvidia-smi); never used for model output.
+
+    The command runs in its own session with a timeout.  On timeout its whole process group is
+    killed before ``subprocess.TimeoutExpired`` is raised (incident of 24 Dec 2026: ``subprocess.run``
+    kills the direct child only, and a ``git pack-objects`` then burned a core for 4.7 hours)."""
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+    out, err, timed_out = communicate_or_kill(proc, timeout)
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+    cp = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     if check and cp.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd[:4])}... rc={cp.returncode}: {cp.stderr[-800:]}")
     return cp
@@ -143,6 +189,8 @@ def loaded_models(base_url: str) -> list[str]:
 
 
 class Lease:
+    RETRY_S = 30.0  # pause between two tries while a wait is allowed
+
     def __init__(self, holder: str) -> None:
         sys.path.insert(0, str(LEASE_DIR))
         import gpu_lease  # type: ignore
@@ -150,14 +198,22 @@ class Lease:
         self.holder = holder
         self.held = False
 
-    def acquire(self, ttl_s: int, wait_s: int, purpose: str) -> bool:
+    def acquire(self, ttl_s: int, wait_s: float, purpose: str) -> bool:
+        """Take the GPU lease for this process (the pid recorded is this process's own).
+
+        One acquisition is ALWAYS tried, also when ``wait_s`` is 0.  It is tried again every
+        ``RETRY_S`` seconds as long as the next try still falls within ``wait_s``: for a positive
+        wait the tries come at the same moments as before.  (Until 25 Dec 2026 the loop tested
+        ``time.time() - t0 <= wait_s`` before the first try: with ``wait_s == 0`` the clock had
+        usually moved, nothing was tried, and a free lease was reported as busy.)"""
         t0 = time.time()
-        while time.time() - t0 <= wait_s:
+        while True:
             if self.mod.try_acquire(self.holder, purpose, ttl_s, pid=os.getpid()):
                 self.held = True
                 return True
-            time.sleep(30)
-        return False
+            if time.time() - t0 + self.RETRY_S > wait_s:
+                return False
+            time.sleep(self.RETRY_S)
 
     def release(self) -> None:
         if self.held:
@@ -167,10 +223,130 @@ class Lease:
 
 # --------------------------------------------------------------------------- repo plumbing
 
+INCIDENT = ("incident of 24 Dec 2026: a partial clone (--filter) from a local shallow repository recursed into about "
+            "1,050 git processes and 11 GB, twice, and took the VM down")
+_NETWORK_URL_RE = re.compile(r"^(?:https?|ssh|git)://", re.IGNORECASE)
+_SCP_LIKE_RE = re.compile(r"^(?:[\w.-]+@[\w.-]+|[\w-]+(?:\.[\w-]+)+):(?!:)")
+_CONFIG_SECTION_RE = re.compile(r'^\s*\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]')
+_CONFIG_FALSE = frozenset({"false", "no", "off", "0"})
+
+
+class LocalRemoteRefused(RuntimeError):
+    """A local remote (a path or a ``file://`` URL) was refused.  See ``INCIDENT``."""
+
+
+def is_local_remote(remote: str) -> bool:
+    """True unless ``remote`` is plainly a network address (``https://``, ``http://``, ``ssh://``,
+    ``git://`` or the scp form ``host:path``).  Fail closed: a path, ``file://`` and anything unknown
+    (``ext::``, a relative directory) count as local."""
+    r = remote.strip()
+    return not (_NETWORK_URL_RE.match(r) or ("://" not in r and _SCP_LIKE_RE.match(r)))
+
+
+def local_remote_path(remote: str) -> Path:
+    """Filesystem path of a local remote (the ``file://`` prefix removed)."""
+    r = remote.strip()
+    if r.lower().startswith("file://"):
+        r = urllib.parse.unquote(r[len("file://"):])
+        if r.startswith("localhost/"):
+            r = r[len("localhost"):]
+    return Path(r).expanduser()
+
+
+def git_dir_of(path: Path) -> Path | None:
+    """The git directory git would open for ``path``, tried in git's own order.  A ``.git`` file
+    (work tree of ``git worktree``, submodule) is followed."""
+    for cand in (path / ".git", path, Path(f"{path}.git") / ".git", Path(f"{path}.git")):
+        if cand.is_file():
+            text = cand.read_text(errors="replace").strip()
+            if not text.startswith("gitdir:"):
+                continue
+            target = Path(text[len("gitdir:"):].strip())
+            cand = target if target.is_absolute() else cand.parent / target
+        if (cand / "HEAD").is_file() and ((cand / "objects").is_dir() or (cand / "commondir").is_file()):
+            return cand
+    return None
+
+
+def git_common_dir(git_dir: Path) -> Path:
+    """Where ``config`` and ``shallow`` live: the git directory, or the main one for a linked work tree."""
+    f = git_dir / "commondir"
+    if not f.is_file():
+        return git_dir
+    rel = Path(f.read_text(errors="replace").strip())
+    return rel if rel.is_absolute() else git_dir / rel
+
+
+def read_git_config(text: str) -> list[tuple[str, str, str]]:
+    """(section, key, value) rows of a git config text.  Section is ``remote "origin"`` or ``extensions``;
+    a key without ``=`` has the value ``true``, as in git.  Small on purpose: no include, no line continuation."""
+    rows: list[tuple[str, str, str]] = []
+    section = ""
+    for raw in text.splitlines():
+        line = raw
+        m = _CONFIG_SECTION_RE.match(line)
+        if m:
+            section = m.group(1).lower() + (f' "{m.group(2)}"' if m.group(2) is not None else "")
+            line = line[m.end():]
+        line = line.strip()
+        if not line or line[0] in "#;":
+            continue
+        key, sep, value = line.partition("=")
+        value = value.strip()
+        if not (value.startswith('"') and value.endswith('"') and len(value) >= 2):
+            value = re.split(r"\s[#;]", value, maxsplit=1)[0].strip()
+        rows.append((section, key.strip().lower(), value.strip('"') if sep else "true"))
+    return rows
+
+
+def partial_clone_marks(config_text: str) -> list[str]:
+    """What makes a repository a partial clone: ``remote.*.promisor``, ``remote.*.partialclonefilter``,
+    ``extensions.partialclone``.  Empty for a complete repository."""
+    marks = []
+    for section, key, value in read_git_config(config_text):
+        if section.startswith("remote") and key == "promisor" and value.lower() not in _CONFIG_FALSE:
+            marks.append(f"{section}.promisor")
+        elif section.startswith("remote") and key == "partialclonefilter":
+            marks.append(f"{section}.partialclonefilter")
+        elif section == "extensions" and key == "partialclone":
+            marks.append("extensions.partialclone")
+    return marks
+
+
+def origin_url(clone: Path) -> str | None:
+    """``remote.origin.url`` of a clone made by :class:`RepoCache`, read from its config file."""
+    try:
+        rows = read_git_config((clone / ".git" / "config").read_text(errors="replace"))
+    except OSError:
+        return None
+    return next((v for s, k, v in rows if s == 'remote "origin"' and k == "url"), None)
+
+
+def local_source_problem(remote: str) -> str | None:
+    """Why a local repository must not be used as a remote, or None.  It must be complete: not a
+    shallow clone (``shallow`` in its git directory) and not a partial clone."""
+    path = local_remote_path(remote)
+    git_dir = git_dir_of(path)
+    if git_dir is None:
+        return f"{path} is not a git repository that can be inspected"
+    common = git_common_dir(git_dir)
+    for d in dict.fromkeys((git_dir, common)):
+        if (d / "shallow").exists():
+            return f"{path} is a shallow clone ({d / 'shallow'} exists)"
+    try:
+        marks = partial_clone_marks((common / "config").read_text(errors="replace"))
+    except OSError as exc:
+        return f"the git config of {path} cannot be read ({type(exc).__name__})"
+    if marks:
+        return f"{path} is a partial clone ({', '.join(marks)})"
+    return None
+
+
 class RepoCache:
-    def __init__(self, cache: Path, remote_base: str) -> None:
+    def __init__(self, cache: Path, remote_base: str, *, allow_local_remote: bool = False) -> None:
         self.cache = cache
         self.remote_base = remote_base.rstrip("/")
+        self.allow_local_remote = allow_local_remote
 
     def clone_dir(self, nwo: str) -> Path:
         return self.cache / "clones" / nwo.replace("/", "__")
@@ -179,13 +355,55 @@ class RepoCache:
         return f"{self.remote_base}/{nwo}.git" if "://" in self.remote_base or self.remote_base.startswith("/") \
             else f"{self.remote_base}/{nwo}"
 
+    def check_remote(self, nwo: str) -> bool:
+        """Guard of the incident of 24 Dec 2026.  True when the remote of ``nwo`` is local (and allowed).
+
+        Looked at: the remote this cache would clone from, and the ``origin`` an existing clone
+        really fetches from.  A network remote (the default ``https://github.com``) is not touched
+        by this guard.  A local one needs ``allow_local_remote``, must be a complete repository
+        (not shallow, not partial) and is never cloned with ``--filter``."""
+        d = self.clone_dir(nwo)
+        urls = [self.remote_url(nwo)]
+        cloned = (d / ".git").exists()
+        if cloned and origin_url(d):
+            urls.append(str(origin_url(d)))
+        local = [u for u in dict.fromkeys(urls) if is_local_remote(u)]
+        if not local:
+            return False
+        if not self.allow_local_remote:
+            raise LocalRemoteRefused(f"remote {local[0]} is a local path or a file:// URL: refused without "
+                                     f"--allow-local-remote ({INCIDENT})")
+        for u in local:
+            problem = local_source_problem(u)
+            if problem:
+                raise LocalRemoteRefused(f"local remote refused: {problem}. A local remote must be a complete "
+                                         f"repository ({INCIDENT})")
+        if cloned:
+            try:
+                marks = partial_clone_marks((d / ".git" / "config").read_text(errors="replace"))
+            except OSError:
+                marks = ["its config cannot be read"]
+            if marks:
+                raise LocalRemoteRefused(f"the cached clone {d} of a local remote is a partial clone "
+                                         f"({', '.join(marks)}): remove that directory ({INCIDENT})")
+        return True
+
     def ensure(self, nwo: str, branch: str) -> str:
         d = self.clone_dir(nwo)
         env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
+        local = self.check_remote(nwo)
         if not (d / ".git").exists():
             d.parent.mkdir(parents=True, exist_ok=True)
-            run(["git", "clone", "--no-checkout", "--filter=blob:none", self.remote_url(nwo), str(d)],
-                timeout=1200, env=env, check=True)
+            existed = d.exists()
+            # a local remote is cloned whole, never with --filter, and git itself refuses a shallow source
+            how = ["--reject-shallow"] if local else ["--filter=blob:none"]
+            try:
+                run(["git", "clone", "--no-checkout", *how, self.remote_url(nwo), str(d)],
+                    timeout=1200, env=env, check=True)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                if not existed:  # a half-made clone would be taken for a good one by the next call
+                    shutil.rmtree(d, ignore_errors=True)
+                raise
         run(["git", "fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
             cwd=d, timeout=900, env=env, check=True)
         run(["git", "worktree", "prune"], cwd=d)
@@ -264,22 +482,23 @@ def sandbox_env(home: Path, cargo_target: Path) -> dict[str, str]:
         "CARGO_NET_OFFLINE": "true", "GIT_TERMINAL_PROMPT": "0", "MPLBACKEND": "Agg"})
 
 
+def sandboxed_raw(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float,
+                  use_unshare: bool = True) -> tuple[int | None, float, str]:
+    """Run untrusted (model-touched) code: no network namespace, scrubbed env, its process group
+    killed on timeout.  Returns (return code or None on timeout, seconds, whole output)."""
+    full = (["unshare", "-rn", "--"] if use_unshare else []) + ["nice", "-n", "10"] + cmd
+    t0 = time.time()
+    proc = subprocess.Popen(full, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    out, _, timed_out = communicate_or_kill(proc, max(5.0, timeout_s))
+    return (None if timed_out else proc.returncode), round(time.time() - t0, 1), out
+
+
 def sandboxed(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float,
               use_unshare: bool = True) -> dict[str, Any]:
     """Run untrusted (model-touched) code: no network namespace, scrubbed env, killpg on timeout."""
-    full = (["unshare", "-rn", "--"] if use_unshare else []) + ["nice", "-n", "10"] + cmd
-    t0 = time.time()
-    proc = subprocess.Popen(full, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, start_new_session=True)
-    try:
-        out, _ = proc.communicate(timeout=max(5.0, timeout_s))
-        rc = proc.returncode
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        out, _ = proc.communicate()
-        rc = None
-    return {"rc": rc, "seconds": round(time.time() - t0, 1),
-            "tail": scrub_text((out or "")[-2500:]).scrubbed_text}
+    rc, seconds, out = sandboxed_raw(cmd, cwd=cwd, env=env, timeout_s=timeout_s, use_unshare=use_unshare)
+    return {"rc": rc, "seconds": seconds, "tail": scrub_text(out[-2500:]).scrubbed_text}
 
 
 def find_related_tests(root: Path, changed: list[str]) -> list[str]:
@@ -405,7 +624,7 @@ class Wave:
         self.run_dir = Path(args.run_dir)
         self.attempt_dir = self.run_dir / "attempts"
         self.attempt_dir.mkdir(parents=True, exist_ok=True)
-        self.cache = RepoCache(Path(args.cache), args.remote_base)
+        self.cache = RepoCache(Path(args.cache), args.remote_base, allow_local_remote=args.allow_local_remote)
         self.state = ow.NightState(self.run_dir / "night_state.json")
         self.model = args.model or DEFAULT_MODELS.get(args.wave, DEFAULT_MODELS[1])
         self.started = time.time()
@@ -744,6 +963,9 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--wave-pr-budget", type=int, default=None, help="default: 4 / 3 / 3 for waves 1 / 2 / 3")
     w.add_argument("--resident-wait-minutes", type=float, default=10)
     w.add_argument("--remote-base", default="https://github.com")
+    w.add_argument("--allow-local-remote", action="store_true",
+                   help="tests only: accept a --remote-base that is a local path or file:// URL (cloned whole, "
+                        "never with --filter; a shallow or partial source is refused)")
     w.add_argument("--dry-run", action="store_true", help="commit locally, never push or open a PR")
     w.add_argument("--no-gpu", action="store_true", help="tests: skip lease/VRAM guards")
     w.add_argument("--no-unshare", action="store_true", help="tests only")
@@ -758,6 +980,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_freeze(args)
     if args.fake_responses and not args.no_gpu:
         print("--fake-responses requires --no-gpu", file=sys.stderr)
+        return 2
+    if is_local_remote(args.remote_base) and not args.allow_local_remote:
+        print(f"REFUSED: --remote-base {args.remote_base} is a local path or a file:// URL; it needs "
+              f"--allow-local-remote ({INCIDENT})", file=sys.stderr)
         return 2
     (Path(args.cache) / "sandbox").mkdir(parents=True, exist_ok=True)
     return cmd_wave(args)
