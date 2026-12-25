@@ -68,6 +68,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,7 @@ HARNESS_FILES = [_HERE.parent / "src" / "agora_control" / n for n in ("junior_lo
     + [_HERE / "run_junior_pr_loop.py", _HERE / "run_ow_autonomy_wave.py"]
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 PROC_CGROUP = Path("/proc/self/cgroup")
+FEWSHOT_FILE = "fewshot.frozen.jsonl"  # the past successes of a run with the switch ``fewshot``
 PR_VIEW_FIELDS = ("number,state,isDraft,mergeable,headRefName,headRefOid,baseRefName,labels,"
                   "isCrossRepository,mergeCommit,statusCheckRollup,commits,url")
 
@@ -202,6 +204,12 @@ class Loop:
         except jl.SwitchError as exc:
             raise Refused(f"tasks.lock.json: {exc}") from exc
         self.extras = jl.prompt_extras(self.switches)
+        self.fewshot_rows: list[dict[str, Any]] = []
+        if lock.get("fewshot") is not None:  # the past successes frozen with the run (switch ``fewshot``)
+            raw = (self.run_dir / FEWSHOT_FILE).read_bytes()
+            if jl.sha256_bytes(raw) != lock["fewshot"].get("sha256"):
+                raise Refused(f"{FEWSHOT_FILE} changed after the freeze")
+            self.fewshot_rows = jl.parse_fewshot_text(raw.decode("utf-8"))
         self.shape = str(lock["summary"].get("shape", "loop"))
         if self.shape == "dryrun":
             self.tasks = jl.as_dryrun(self.tasks)
@@ -358,6 +366,35 @@ class Loop:
 
     def prompt_files(self, task: jl.Task) -> dict[str, str | None]:
         return {c.path: self.file_at_base(task, c.path) for c in jl.prompt_paths(task)}
+
+    def folder_files(self, task: jl.Task, folder: str) -> list[str]:
+        """The files of one folder of the base tree (not recursive)."""
+        prefix = "" if folder in ("", ".") else folder.rstrip("/") + "/"
+        cp = run(["git", "ls-tree", "--name-only", task.base_sha, "--", prefix or "."], cwd=self.ensure_repo(task))
+        return [line for line in cp.stdout.splitlines() if line] if cp.returncode == 0 else []
+
+    def task_extras(self, task: jl.Task, files: dict[str, str | None]) -> jl.PromptExtras | None:
+        """The prompt additions of this run for one task: the switches' texts, the skeleton, the few-shot example."""
+        extras = self.extras
+        if extras is None:
+            return None
+        if self.switches.test_skeleton:
+            target = jl.skeleton_target(task, files)
+            source = jl.skeleton_source(target, self.folder_files(task, str(Path(target).parent))) if target else None
+            text = self.file_at_base(task, source) if source else None
+            skeleton = jl.make_test_skeleton(target, source, text) if target and source and text is not None else None
+            if skeleton:
+                extras = replace(extras, skeleton=jl.skeleton_block(target, source, skeleton), skeleton_from=source)
+        if self.switches.fewshot:
+            row = jl.choose_fewshot(task, self.fewshot_rows, jl.held_out(self.tasks))
+            if row is not None:
+                extras = replace(extras, fewshot=jl.fewshot_block(row), fewshot_task=str(row["task_id"]))
+        return extras
+
+    def build_prompt(self, task: jl.Task, correction: jl.Correction | None = None) -> dict[str, Any]:
+        files = self.prompt_files(task)
+        return jl.build_prompt(task, files, correction, num_ctx=self.args.num_ctx, num_predict=self.args.num_predict,
+                               extras=self.task_extras(task, files))
 
     def worktree(self, task: jl.Task) -> Path:
         """A detached worktree at the task's base commit, reset to a clean state."""
@@ -640,6 +677,21 @@ def load_switches(path: str | None) -> dict[str, Any] | None:
         raise Refused(f"--switches {path}: {exc}") from exc
 
 
+def load_fewshot(path: str | None, switches: dict[str, Any] | None) -> str | None:
+    """The past successes of ``--fewshot-file``, normalised (one JSON object per line); None without the option.
+    The option and the switch ``fewshot`` go together."""
+    wanted = bool((switches or {}).get("fewshot"))
+    if bool(path) != wanted:
+        raise Refused("the switch fewshot and --fewshot-file go together")
+    if not path:
+        return None
+    try:
+        rows = jl.parse_fewshot_text(Path(path).read_text())
+    except (OSError, UnicodeDecodeError, jl.TaskError) as exc:
+        raise Refused(f"--fewshot-file {path}: {exc}") from exc
+    return "".join(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n" for r in rows)
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
         tasks, sha = jl.load_tasks(Path(args.tasks))
@@ -682,13 +734,17 @@ def cmd_freeze(args: argparse.Namespace) -> int:
     dry = check_dryrun_receipt(args.dryrun_receipt, [t.id for t in tasks]) if args.shape != "dryrun" else None
     found = strict_report(args, tasks)
     switches = load_switches(args.switches)
+    fewshot_text = load_fewshot(args.fewshot_file, switches)
+    fewshot = None if fewshot_text is None else {"sha256": jl.sha256_bytes(fewshot_text.encode()),
+                                                 "rows": len(fewshot_text.splitlines())}
     run_dir = run_dir_for(args, summary["loop"], dryrun=args.shape == "dryrun")
     lock_path = run_dir / "tasks.lock.json"
     old = read_json(lock_path)
     code_fp = jl.harness_fingerprint(HARNESS_FILES)
     if old is not None:
         called = (run_dir / "draws").exists() and any((run_dir / "draws").iterdir())
-        same_switches = old.get("switches") == switches  # both None for a run of loop 1
+        # both None for a run of loop 1
+        same_switches = old.get("switches") == switches and old.get("fewshot") == fewshot
         if old.get("tasks_sha256") == sha and same_switches:
             if called or old.get("harness_code_sha256") == code_fp:
                 log(f"already frozen with this task file ({sha[:12]}) in {run_dir}")
@@ -708,6 +764,10 @@ def cmd_freeze(args: argparse.Namespace) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(args.tasks, run_dir / "tasks.frozen.jsonl")
     record = jl.freeze_record(sha, summary, code_fp, now(), switches=switches)
+    (run_dir / FEWSHOT_FILE).unlink(missing_ok=True)
+    if fewshot_text is not None:
+        (run_dir / FEWSHOT_FILE).write_text(fewshot_text)
+        record["fewshot"] = fewshot
     record["resource_caps"] = caps()
     if args.strict:
         record["strict_warnings"] = found
@@ -786,8 +846,7 @@ def tool_problems(loop: Loop, task: jl.Task, tree: Path, path_env: str) -> tuple
 def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:  # noqa: C901 - one flat list of rules
     problems: list[str] = []
     files = loop.prompt_files(task)
-    built = jl.build_prompt(task, files, num_ctx=loop.args.num_ctx, num_predict=loop.args.num_predict,
-                            extras=loop.extras)
+    built = loop.build_prompt(task)
     extra: dict[str, Any] = {"prompt_extras": built["extras"]} if "extras" in built else {}
     if not built["leaves_room_for_correction"]:
         problems.append(f"prompt of about {built['estimated_tokens']} tokens does not fit the budget of "
@@ -986,8 +1045,7 @@ def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], correcti
     try:
         # prompts first (CPU and network), so the GPU is held for model work only
         for t in {t.id: t for t, _ in plan}.values():
-            prompts[t.id] = jl.build_prompt(t, loop.prompt_files(t), corrections.get(t.id),
-                                            num_ctx=a.num_ctx, num_predict=a.num_predict, extras=loop.extras)
+            prompts[t.id] = loop.build_prompt(t, corrections.get(t.id))
             pf = loop.run_dir / "prompts" / t.id / f"a{attempt}.txt"
             pf.parent.mkdir(parents=True, exist_ok=True)
             pf.write_text(prompts[t.id]["prompt"])
@@ -1910,6 +1968,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="JSON object of the loop-2 switches (docs/junior_pr_loops/IMPLEMENTATION_PLAN_LOOP2.md); "
                              "frozen into tasks.lock.json. Without it every switch is off (the harness of loop 1)")
         if name == "freeze":
+            sp.add_argument("--fewshot-file", default=None,
+                            help="JSONL of past successes (or a training export) for the switch fewshot; copied into "
+                                 "the run directory with its sha256")
             common(sp, tasks_filter=False)
             sp.add_argument("--refreeze", action="store_true", help="replace the frozen file (only before any junior call)")
     ds = sub.add_parser("draw-sets")

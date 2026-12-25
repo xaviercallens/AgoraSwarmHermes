@@ -1,3 +1,5 @@
 {
- "prompt_heuristics": true
+ "prompt_heuristics": true,
+ "test_skeleton": true,
+ "fewshot": true
 }

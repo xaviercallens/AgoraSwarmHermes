@@ -206,7 +206,8 @@ def test_runner_freezes_the_switches_and_puts_the_heuristics_in_the_prompts(tmp_
     prompt = (toy.run_dir / "prompts" / "subtest" / "a1.txt").read_text()
     assert prompt.endswith(jl.CHECKLIST) and "Python conventions" in prompt
     draw = toy.draw("subtest", 1, 0)
-    assert draw["prompt_extras"] == {"heuristics": True, "heuristics_tokens": 280} and draw["passed"]
+    assert draw["prompt_extras"] == {"heuristics": True, "heuristics_tokens": 280, "skeleton_from": None,
+                                     "fewshot_task": None, "dropped": []} and draw["passed"]
     cfg = json.loads((toy.run_dir / "run_config.json").read_text())
     assert cfg["switches"]["prompt_heuristics"] is True
     # after a model call the switches cannot change any more

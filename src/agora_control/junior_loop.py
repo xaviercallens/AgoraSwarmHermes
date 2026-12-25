@@ -699,10 +699,12 @@ class SwitchError(ValueError):
 @dataclass(frozen=True)
 class Switches:
     prompt_heuristics: bool = False  # C1, C3, C4: a final checklist and the conventions of the task's languages
+    test_skeleton: bool = False      # C2: a skeleton of a new test file, from a test file of the same folder
+    fewshot: bool = False            # C5: one past success of the same repository and category (freeze --fewshot-file)
 
 
 LOOP1_SWITCHES = Switches()
-_BOOL_SWITCHES = ("prompt_heuristics",)
+_BOOL_SWITCHES = ("prompt_heuristics", "test_skeleton", "fewshot")
 
 
 def parse_switches(obj: Any) -> Switches:
@@ -946,12 +948,235 @@ class PromptExtras:
     """What the switches of a run add to a task prompt.  Empty for loop 1."""
 
     heuristics: bool = False
+    skeleton: str = ""        # the text block of a test skeleton (switch ``test_skeleton``)
+    skeleton_from: str = ""   # the existing test file it was made from
+    fewshot: str = ""         # the text block of one past success (switch ``fewshot``)
+    fewshot_task: str = ""    # the task id of that success
 
 
 def prompt_extras(switches: Switches) -> PromptExtras | None:
-    """The prompt additions of a run's switches, or None when there are none (loop 1: the prompt of loop 1)."""
-    extras = PromptExtras(heuristics=switches.prompt_heuristics)
-    return None if extras == PromptExtras() else extras
+    """The prompt additions of a run's switches that need no file, or None when the run has no switch at all
+    (loop 1: the prompt of loop 1).  The skeleton and the few-shot example are added per task by the runner."""
+    if switches == LOOP1_SWITCHES:
+        return None
+    return PromptExtras(heuristics=switches.prompt_heuristics)
+
+
+# --- test skeleton (switch ``test_skeleton``, C2) ----------------------------------------------------------
+#
+# A tests task whose test file does not exist yet gets a skeleton made mechanically from an existing test file of
+# the same folder at the base commit: its header line(s), its import block reduced to the names its tests use, and
+# one empty test function.  The junior then fills in tests instead of inventing the frame.
+
+SKELETON_HEADER_LINES = 3
+
+
+def is_test_file(path: str) -> bool:
+    """A Python test file (``test_*.py``, ``*_test.py``) or a Rust file of a ``tests`` folder."""
+    p = Path(path)
+    if p.suffix == ".py":
+        return p.name.startswith("test_") or p.name.endswith("_test.py")
+    return p.suffix == ".rs" and "tests" in p.parts[:-1]
+
+
+def skeleton_target(task: Task, files: Mapping[str, str | None]) -> str | None:
+    """The new test file of a tests task: its first allowed file that does not exist at the base commit and is a
+    Python or Rust test file.  None for any other task."""
+    if task.category != "tests":
+        return None
+    return next((p for p in task.allowed_files if files.get(p) is None and is_test_file(p)), None)
+
+
+def skeleton_source(target: str, folder_files: Iterable[str]) -> str | None:
+    """The existing test file of the target's folder, in the same language, first by name."""
+    folder, suffix = str(Path(target).parent), Path(target).suffix
+    same = sorted(p for p in folder_files
+                  if p != target and str(Path(p).parent) == folder and Path(p).suffix == suffix and is_test_file(p))
+    return same[0] if same else None
+
+
+def _test_name(target: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9_]", "_", Path(target).stem)
+    return stem if stem.startswith("test_") else f"test_{stem}"
+
+
+def python_skeleton(source: str, target: str) -> str | None:
+    """Header comment lines, the imports whose names the file uses, one empty test function."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    header = []
+    for line in source.splitlines():
+        if not line.startswith("#"):
+            break
+        header.append(line)
+    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    imports = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            keep = [a for a in node.names if (a.asname or a.name.split(".")[0]) in used]
+            if keep:
+                imports.append(ast.unparse(ast.Import(names=keep)))
+        elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+            keep = [a for a in node.names if a.name != "*" and (a.asname or a.name) in used]
+            if keep:
+                imports.append(ast.unparse(ast.ImportFrom(module=node.module, names=keep, level=node.level)))
+    body = f"def {_test_name(target)}():\n    ...  # call the code under test, then assert on the result\n"
+    parts = ["\n".join(header[:SKELETON_HEADER_LINES]), "\n".join(imports), body]
+    return "\n\n\n".join(p for p in parts if p).rstrip() + "\n"
+
+
+_RUST_USE_RE = re.compile(r"^use\s+([^;]+);\s*$")
+
+
+def rust_skeleton(source: str, target: str) -> str | None:
+    """Header comment lines, the top-level ``use`` lines whose names the file uses, one empty ``#[test]``."""
+    lines = source.splitlines()
+    header = []
+    for line in lines:
+        if not line.startswith("//"):
+            break
+        header.append(line)
+    rest = "\n".join(line for line in lines if not _RUST_USE_RE.match(line))
+    uses = []
+    for line in lines:
+        m = _RUST_USE_RE.match(line)
+        if m is None:
+            continue
+        spec = m.group(1)
+        inner = re.search(r"\{([^{}]*)\}", spec)
+        names = [x.strip() for x in (inner.group(1).split(",") if inner else [spec.rsplit("::", 1)[-1]]) if x.strip()]
+        idents = [n.split(" as ")[-1].strip() for n in names]
+        if "*" in idents or any(re.search(rf"\b{re.escape(i)}\b", rest) for i in idents if i != "self"):
+            uses.append(line)
+    name = _test_name(target).removeprefix("test_")
+    body = f"#[test]\nfn {name}() {{\n    // call the code under test, then assert on the result\n}}\n"
+    parts = ["\n".join(header[:SKELETON_HEADER_LINES]), "\n".join(uses), body]
+    return "\n\n".join(p for p in parts if p).rstrip() + "\n"
+
+
+def make_test_skeleton(target: str, source_path: str, source_text: str) -> str | None:
+    """The skeleton of a new test file, or None (another language, a source that does not parse)."""
+    maker = {".py": python_skeleton, ".rs": rust_skeleton}.get(Path(target).suffix)
+    return None if maker is None or Path(source_path).suffix != Path(target).suffix else maker(source_text, target)
+
+
+def skeleton_block(target: str, source_path: str, skeleton: str) -> str:
+    return (f"A skeleton for the new test file {target}, made from {source_path} of the same folder (its header, the "
+            "imports its tests use, one empty test function). Start from it, and drop an import you do not use:\n"
+            f"```\n{skeleton.rstrip()}\n```\n")
+
+
+# --- one few-shot example (switch ``fewshot``, C5) ----------------------------------------------------------
+#
+# At most one example per prompt: an accepted answer of another task of the same repository and category, from a
+# JSONL of past successes frozen with the run (``freeze --fewshot-file``).  A row is either a row of this form or a
+# row of a training export (``export-training``), of which only ``junior_success`` rows are kept.
+
+FEWSHOT_KEYS = frozenset({"task_id", "repo", "category", "role", "guide", "answer", "first_file", "content_sha256",
+                          "cluster", "loop"})
+FEWSHOT_MAX_GUIDE_CHARS = 1500
+FEWSHOT_MAX_ANSWER_CHARS = 2400
+_GUIDE_IN_PROMPT_RE = re.compile(r"What to do and why \(from the senior reviewer\):\n-----\n(.*?)\n-----\n", re.DOTALL)
+
+
+def guide_of_prompt(prompt: str) -> str | None:
+    """The guide of a task prompt (a training export keeps the prompt, not the guide)."""
+    m = _GUIDE_IN_PROMPT_RE.search(prompt)
+    return m.group(1).strip() if m else None
+
+
+def first_file_of(answer: str) -> str:
+    m = re.search(r"^\s*FILE:\s*`?([^`\n]+?)`?\s*$", answer, re.MULTILINE)
+    return m.group(1).strip() if m else ""
+
+
+def fewshot_row(obj: Any, n: int = 0) -> dict[str, Any] | None:
+    """One row of a few-shot file, normalised; None for a training-export row that is not a junior success.
+    A row without a role is refused: the anchor and reserve sets must be recognisable."""
+    what = f"few-shot line {n}"
+    _need(isinstance(obj, dict), f"{what}: not a JSON object")
+    if "label_kind" in obj:  # a row of a training export
+        if obj.get("label_kind") != "junior_success" or obj.get("source") != "junior":
+            return None
+        guide = guide_of_prompt(str(obj.get("prompt") or ""))
+        _need(guide is not None, f"{what}: the guide cannot be read from the prompt of the export row")
+        obj = {"task_id": obj.get("task_id"), "repo": obj.get("repo"), "category": obj.get("category"),
+               "role": obj.get("role"), "guide": guide, "answer": obj.get("candidate_text"),
+               "cluster": obj.get("cluster"), "loop": obj.get("loop")}
+        obj = {k: v for k, v in obj.items() if v is not None}
+    unknown = sorted(set(obj) - FEWSHOT_KEYS)
+    _need(not unknown, f"{what}: unknown keys {unknown}")
+    for key in ("task_id", "repo", "category", "role", "guide", "answer"):
+        _need(isinstance(obj.get(key), str) and bool(obj[key].strip()), f"{what}: {key} must be a non-empty string")
+    _need(obj["category"] in CATEGORIES, f"{what}: category must be one of {CATEGORIES}")
+    _need(obj["role"] in ROLES, f"{what}: role must be one of {ROLES}")
+    try:
+        ow.parse_proposal(obj["answer"])
+    except ow.PolicyViolation as exc:
+        raise TaskError(f"{what}: the answer is not a SEARCH/REPLACE answer ({exc})") from exc
+    row = {"first_file": first_file_of(obj["answer"]), **obj}
+    return {k: row[k] for k in sorted(row)}
+
+
+def parse_fewshot_text(text: str) -> list[dict[str, Any]]:
+    """The successes of a few-shot file (JSONL), normalised, in file order."""
+    rows = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise TaskError(f"few-shot line {n}: not JSON ({exc.msg})") from exc
+        row = fewshot_row(obj, n)
+        if row is not None:
+            rows.append(row)
+    return rows
+
+
+def held_out(tasks: Sequence[Task]) -> dict[str, set[str]]:
+    """Ids, content hashes and clusters of the anchor and reserve tasks of a run: never a few-shot example."""
+    rows = [t for t in tasks if t.role in ("anchor", "reserve")]
+    return {"ids": {t.id for t in rows}, "hashes": {t.content_sha256 for t in rows}, "clusters": {t.cluster for t in rows}}
+
+
+def _shared_folders(a: str, b: str) -> int:
+    n = 0
+    for x, y in zip(Path(a).parts[:-1], Path(b).parts[:-1]):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def choose_fewshot(task: Task, rows: Sequence[Mapping[str, Any]], excluded: Mapping[str, set[str]]) -> Mapping[str, Any] | None:
+    """The example of a task, by a fixed rule.  Eligible: same repository and category; not a row of the anchor or
+    reserve set (by its role, or by the id, content hash or cluster of a held-out task of the run); not the task
+    itself (id or content hash); guide and answer short enough; no line of a hidden file of the task.  Chosen: the
+    most leading folders shared by the two first files, then the same file name, then the smallest task id."""
+    first = task.allowed_files[0]
+    ok = [r for r in rows
+          if r["repo"] == task.repo and r["category"] == task.category and r["role"] not in ("anchor", "reserve")
+          and r["task_id"] != task.id and r["task_id"] not in excluded.get("ids", ())
+          and r.get("content_sha256") not in ({task.content_sha256} | set(excluded.get("hashes", ())))
+          and r.get("cluster") not in excluded.get("clusters", ())
+          and len(r["guide"]) <= FEWSHOT_MAX_GUIDE_CHARS and len(r["answer"]) <= FEWSHOT_MAX_ANSWER_CHARS
+          and hidden_line_quoted(task, r["guide"] + "\n" + r["answer"]) is None]
+    if not ok:
+        return None
+    return min(ok, key=lambda r: (-_shared_folders(str(r.get("first_file") or ""), first),
+                                  Path(str(r.get("first_file") or "")).name != Path(first).name, r["task_id"]))
+
+
+def fewshot_block(row: Mapping[str, Any]) -> str:
+    return (f"An example: an answer that was accepted for another task of this repository ({row['category']}). It shows "
+            "the format and the size of a good change; your task is different.\n"
+            f"Its guide:\n-----\n{str(row['guide']).strip()}\n-----\n"
+            f"Its answer:\n-----\n{str(row['answer']).strip()}\n-----\n")
 
 
 def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correction | None = None,
@@ -985,6 +1210,10 @@ def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correct
             + f"Feedback from the senior reviewer:\n-----\n{correction.feedback.strip()}\n-----\n"
             + "Read the feedback, fix the problem and answer again in the same format, as a complete answer "
               "on the original files.\n")
+    if extras is not None and extras.skeleton:
+        parts.append(extras.skeleton)
+    if extras is not None and extras.fewshot:
+        parts.append(extras.fewshot)
     parts.append("Implement the task.\n" + EDIT_RULES + ow.EDIT_FORMAT)
     if extras is not None and extras.heuristics:
         parts.append("\n" + heuristics_text(task))
@@ -1006,18 +1235,28 @@ def build_prompt(task: Task, files: Mapping[str, str | None], correction: Correc
     (``extras.heuristics_tokens``).  Without extras the result is the one of loop 1."""
     budget = num_ctx - num_predict - PROMPT_MARGIN_TOKENS
     system_tokens = estimate_tokens(JUNIOR_SYSTEM_PROMPT)
+    reserve = CORRECTION_RESERVE_TOKENS if correction is None else 0
     prompt = task_prompt(task, files, correction, extras=extras)
+    dropped_extras: list[str] = []
+    while extras is not None and system_tokens + estimate_tokens(prompt) > budget - reserve \
+            and (extras.fewshot or extras.skeleton):  # the example goes first, then the skeleton
+        drop = "fewshot" if extras.fewshot else "skeleton"
+        extras = replace(extras, **({"fewshot": "", "fewshot_task": ""} if drop == "fewshot"
+                                    else {"skeleton": "", "skeleton_from": ""}))
+        dropped_extras.append(drop)
+        prompt = task_prompt(task, files, correction, extras=extras)
     dropped = False
     if correction is not None and system_tokens + estimate_tokens(prompt) > budget:
         prompt, dropped = task_prompt(task, files, correction, with_previous=False, extras=extras), True
     tokens = system_tokens + estimate_tokens(prompt)
-    reserve = CORRECTION_RESERVE_TOKENS if correction is None else 0
     out = {"prompt": prompt, "estimated_tokens": tokens, "budget_tokens": budget, "fits": tokens <= budget,
            "leaves_room_for_correction": tokens <= budget - reserve,
            "dropped_previous_answer": dropped, "prompt_sha256": ow.prompt_hash(JUNIOR_SYSTEM_PROMPT, prompt)}
     if extras is not None:
         out["extras"] = {"heuristics": extras.heuristics,
-                         "heuristics_tokens": estimate_tokens("\n" + heuristics_text(task)) if extras.heuristics else 0}
+                         "heuristics_tokens": estimate_tokens("\n" + heuristics_text(task)) if extras.heuristics else 0,
+                         "skeleton_from": extras.skeleton_from or None, "fewshot_task": extras.fewshot_task or None,
+                         "dropped": dropped_extras}
     return out
 
 
