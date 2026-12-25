@@ -231,6 +231,7 @@ class Loop:
         self.caps = caps()
         self.code_fp = jl.harness_fingerprint(HARNESS_FILES)
         self._review_cache: dict[int, dict[str, jl.Review]] = {}
+        self._tool_memo: dict[tuple[Any, ...], bool] = {}  # tool probes and the cleanliness of base files (loop 2)
         self._ensured: set[tuple[str, str]] = set()
         self._cache_lock: Any = None
 
@@ -435,8 +436,9 @@ class Loop:
         return jl.repo_public_names(repos)
 
     # ---- gates
-    def materialise(self, task: jl.Task, text: str, *, kind: str = "proposal") -> dict[str, Any]:
-        """Gates parse, apply, policy, public, scope.  Leaves the validated diff staged in the worktree."""
+    def materialise(self, task: jl.Task, text: str, *, kind: str = "proposal", tools: tuple[str, ...] = ()) -> dict[str, Any]:
+        """Gates parse, apply, policy, public, scope.  Leaves the validated diff staged in the worktree.
+        ``tools`` (loop 2): the deterministic tools run on the applied edit before the diff is taken."""
         wt = self.worktree(task)
         out: dict[str, Any] = {"gates": [], "diff": "", "files": [], "title": "", "rationale": "", "wt": wt}
         gates = out["gates"]
@@ -478,6 +480,8 @@ class Loop:
             except (ow.PolicyViolation, UnicodeDecodeError, RuntimeError, OSError) as exc:
                 gates.append(jl.gate("apply", "failed", jl.redact_public(str(exc), self.roots())))
                 return out
+        if tools:
+            out["post_edit_tools"] = self.run_post_edit_tools(task, wt, tools)
         diff = run(["git", "diff", "--cached", "--no-color", "--no-ext-diff"], cwd=wt).stdout
         if not diff.strip():
             gates.append(jl.gate("apply", "failed", "the edit changes nothing"))
@@ -514,8 +518,12 @@ class Loop:
         return jl.result_classes(files)
 
     def candidate_tree(self, task: jl.Task, draw: dict[str, Any], dst: Path) -> None:
-        """A copy of the base tree with one stored candidate applied.  The rebuilt diff must be the stored one."""
-        m = self.materialise(task, draw["text"], kind=draw.get("kind", "proposal"))
+        """A copy of the base tree with one stored candidate applied.  The rebuilt diff must be the stored one.
+        A draw whose diff the tools changed (loop 2) is rebuilt from that diff, not from the model's text."""
+        if jl.tools_changed(draw):
+            m = self.materialise(task, draw["diff"], kind="patch")
+        else:
+            m = self.materialise(task, draw["text"], kind=draw.get("kind", "proposal"))
         if m["diff"] != draw.get("diff"):
             raise Refused(f"task {task.id}: candidate {draw.get('candidate')} does not rebuild to its stored diff")
         self.copy_tree(m["wt"], dst, task)
@@ -663,9 +671,120 @@ class Loop:
         finally:
             shutil.rmtree(sb, ignore_errors=True)
 
+    # ---- deterministic tools after the edit (loop 2, switch ``post_edit_tools``)
+    def tool_available(self, task: jl.Task, tool: str, tree: Path, home: Path, roots: list[str]) -> bool:
+        argv = jl.tool_probe_argv(tool, task, str(self.args.test_python))
+        if argv is None:
+            return False
+        key = ("probe", tuple(argv))
+        if key not in self._tool_memo:
+            self._tool_memo[key] = self.sandboxed(task, tuple(argv), tree, home, jl.TOOL_TIMEOUT_S, roots)["rc"] == 0
+        return bool(self._tool_memo[key])
+
+    def tool_commands(self, task: jl.Task, tool: str, files: list[str], tree: Path) -> tuple[list[list[str]], dict[str, str]]:
+        """(commands, files skipped with the reason).  ``cargo_fmt`` runs once per crate of the files."""
+        py = str(self.args.test_python)
+        if tool != "cargo_fmt":
+            return [jl.tool_argv(tool, task, files, py)], {}
+        crates: dict[str, list[str]] = {}
+        skipped = {}
+        for f in files:
+            manifest = jl.nearest_manifest(f, lambda c: (tree / c).is_file())
+            if manifest is None:
+                skipped[f] = "no Cargo.toml above the file"
+            else:
+                crates.setdefault(manifest, []).append(f)
+        return [jl.tool_argv(tool, task, fs, py, manifest=m) for m, fs in sorted(crates.items())], skipped
+
+    def base_clean(self, task: jl.Task, tool: str, rel: str, tree: Path, home: Path, roots: list[str]) -> bool:
+        """Is the base version of an existing file clean for a tool (the tool leaves it as it is)?  Run once per
+        task, tool and file, in a copy of the tree with the base version of that file."""
+        key = (task.repo, task.base_sha, tool, rel, task.tools)
+        if key not in self._tool_memo:
+            base = self.file_at_base(task, rel)
+            check = tree.parent / f"base-{len(self._tool_memo)}"
+            self.copy_tree(tree, check, task)
+            (check / rel).write_text(base or "")
+            for argv in self.tool_commands(task, tool, [rel], check)[0]:
+                self.sandboxed(task, tuple(argv), check, home, jl.TOOL_TIMEOUT_S, roots)
+            self._tool_memo[key] = (check / rel).read_text() == (base or "")
+            shutil.rmtree(check, ignore_errors=True)
+        return bool(self._tool_memo[key])
+
+    def run_post_edit_tools(self, task: jl.Task, wt: Path, tools: tuple[str, ...]) -> list[dict[str, Any]]:
+        """Run the tools on the files the staged edit changed, in a throw-away copy with no network; copy back the
+        changed files only.  Returns one record per tool."""
+        changed = run(["git", "diff", "--cached", "--name-only", "--no-renames"], cwd=wt).stdout.split()
+        created = set(run(["git", "diff", "--cached", "--name-only", "--diff-filter=A"], cwd=wt).stdout.split())
+        (self.cache / "sandbox").mkdir(parents=True, exist_ok=True)
+        sb = Path(tempfile.mkdtemp(prefix=f"jl-tools-{task.id}-", dir=str(self.cache / "sandbox")))
+        roots = [str(sb), *self.roots()]
+        records: list[dict[str, Any]] = []
+        try:
+            tree, home = sb / "tree", sb / "home"
+            home.mkdir()
+            self.copy_tree(wt, tree, task)
+            for tool in tools:
+                files = jl.tool_files(tool, changed)
+                rec: dict[str, Any] = {"tool": tool, "files": files, "skipped": {}, "status": "ran", "changed": False,
+                                       "changed_files": [], "rc": None, "seconds": 0.0}
+                records.append(rec)
+                if not files:
+                    rec["status"] = "no_file"
+                    continue
+                if not self.tool_available(task, tool, tree, home, roots):
+                    rec["status"] = "not_available"
+                    continue
+                todo = []
+                for f in files:
+                    if f in created or self.base_clean(task, tool, f, tree, home, roots):
+                        todo.append(f)
+                    else:
+                        rec["skipped"][f] = "the base version of the file is not clean for this tool"
+                commands, skipped = self.tool_commands(task, tool, todo, tree) if todo else ([], {})
+                rec["skipped"].update(skipped)
+                if not commands:
+                    rec["status"] = "skipped"
+                    continue
+                before = {f: (tree / f).read_bytes() for f in todo}
+                for argv in commands:
+                    r = self.sandboxed(task, tuple(argv), tree, home, jl.TOOL_TIMEOUT_S, roots)
+                    rec["rc"], rec["seconds"] = r["rc"], round(rec["seconds"] + r["seconds"], 1)
+                    if r["rc"] is None:
+                        rec["status"] = "timeout"
+                rec["changed_files"] = [f for f in todo if (tree / f).is_file() and (tree / f).read_bytes() != before[f]]
+                rec["changed"] = bool(rec["changed_files"])
+            copied = [f for f in changed if (tree / f).is_file() and (wt / f).is_file()
+                      and (tree / f).read_bytes() != (wt / f).read_bytes()]
+            for f in copied:
+                (wt / f).write_bytes((tree / f).read_bytes())
+            if copied:
+                run(["git", "add", "--", *copied], cwd=wt, check=True)
+        finally:
+            shutil.rmtree(sb, ignore_errors=True)
+        return records
+
     def gate_text(self, task: jl.Task, text: str, *, kind: str = "proposal") -> dict[str, Any]:
-        """Every gate for one candidate text.  Returns the fields to merge into its draw record."""
-        m = self.materialise(task, text, kind=kind)
+        """Every gate for one candidate text.  Returns the fields to merge into its draw record.
+
+        With the switch ``post_edit_tools`` (loop 2) the draw is gated twice when the tools change its diff: the
+        model's own edit (kept under ``raw``) and the tool-fixed edit (the draw's own fields; success counts on it)."""
+        tools = self.switches.post_edit_tools if kind == "proposal" else ()
+        raw = self.gate_materialised(task, self.materialise(task, text, kind=kind))
+        if not tools:
+            return raw
+        if not raw["diff"]:
+            return {**raw, "post_edit_tools": [], "raw": {"same_as_fixed": True}}
+        fixed_m = self.materialise(task, text, kind=kind, tools=tools)
+        records = fixed_m.pop("post_edit_tools", [])
+        if fixed_m["diff"] == raw["diff"]:
+            return {**raw, "post_edit_tools": records, "raw": {"same_as_fixed": True}}
+        fixed = self.gate_materialised(task, fixed_m)
+        keep = ("passed", "failed_gate", "gates", "commands", "diff", "files", "added", "removed")
+        return {**fixed, "post_edit_tools": records, "raw": {"same_as_fixed": False, **{k: raw[k] for k in keep}}}
+
+    def gate_materialised(self, task: jl.Task, m: dict[str, Any]) -> dict[str, Any]:
+        """The sandbox gates after ``materialise``, and the fields of a draw record."""
         gates, commands = m["gates"], []
         if gates[-1]["gate"] == "scope" and gates[-1]["status"] == "passed":
             more, commands = self.sandbox_gates(task, m["wt"], m["diff"])
@@ -1392,7 +1511,8 @@ def open_pr(loop: Loop, task: jl.Task, st: dict[str, Any], draw: dict[str, Any],
                       k=jl.draws_for(task, loop.switches, int(cfg.get("k", jl.DEFAULT_K))),
                       candidate=draw.get("candidate"), junior_title=draw.get("title", ""),
                       junior_rationale=draw.get("rationale", ""), stats=stats, commands=draw.get("commands", []),
-                      roots=loop.roots(), remote_reviewers=remote, agreement=agreement)
+                      roots=loop.roots(), remote_reviewers=remote, agreement=agreement,
+                      tools=None if producer == "frontier" else draw.get("post_edit_tools"), raw_ok=jl.raw_passed(draw))
     message = jl.commit_message(task, producer=producer, model=model, model_digest=digest)
     unsafe = jl.public_text_violations("\n".join([task.pr_title, body, message]), forbidden, public=public)
     if unsafe:
@@ -1747,7 +1867,11 @@ def task_row(loop: Loop, task: jl.Task) -> dict[str, Any]:
     st = loop.state(task)
     draws = loop.draws(task.id, 1) + loop.draws(task.id, 2)
     rec = loop.pr_record(task.id) or {}
-    return {"task_id": task.id, "repo": task.repo, "category": task.category, "specialisation": task.specialisation,
+    extra: dict[str, Any] = {}
+    chosen = loop.winning_draw(task, st) if st["outcome"] == "direct" else None
+    if chosen is not None and "post_edit_tools" in chosen:  # loop 2: would the model's own edit have passed?
+        extra["direct_raw_passed"] = jl.raw_passed(chosen)
+    return {**extra, "task_id": task.id, "repo": task.repo, "category": task.category, "specialisation": task.specialisation,
             "role": task.role, "pilot": task.pilot, "content_sha256": task.content_sha256,
             "outcome": st["outcome"], "complete": st["complete"], "owed": st["owed"],
             "review_sources": {str(n): st[f"review{n}"].source for n in (1, 2) if st[f"review{n}"] is not None},
@@ -1840,6 +1964,10 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
                                                num_predict=int(cfg.get("num_predict", jl.NUM_PREDICT))),
         # the create rule of Amendment 4 (a): reported, so that its effect can be read apart from the rest
         "create_rule": jl.create_rule_block(all_draws),
+        **({"switches": jl.switches_dict(loop.switches)} if loop.lock.get("switches") is not None else {}),
+        # loop 2: "junior alone" and "junior + tools", side by side (success counts on the tool-fixed edit)
+        **({"post_edit_tools": jl.tools_block(all_draws, [*counted_rows, *dry_rows])}
+           if loop.switches.post_edit_tools else {}),
         "draws": draw_rows,
         "inputs": {name: file_sha(name) for name in ("tasks.frozen.jsonl", "selfcheck.json", "reviews_attempt1.jsonl",
                                                      "reviews_attempt2.jsonl", "reviews_merge.jsonl", "merges.jsonl",

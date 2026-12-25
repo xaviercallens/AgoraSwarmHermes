@@ -45,7 +45,7 @@ import json
 import math
 import re
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -706,11 +706,13 @@ class Switches:
     strict_blocks: bool = False      # A1: a block without its own FILE: line is attached or refused, never dropped
     lint_new_files: bool = False     # A2: a check's lint allow-list applies to the files of the base tree only
     doc_check: str = "off"           # A3: selfcheck on a guide that asks for a doc comment the acceptance does not test
+    post_edit_tools: tuple[str, ...] = ()  # D: deterministic tools after the edit, before the gates (owner, 25 Dec)
 
 
 LOOP1_SWITCHES = Switches()
 _BOOL_SWITCHES = ("prompt_heuristics", "test_skeleton", "fewshot", "strict_blocks", "lint_new_files")
 DOC_CHECK_MODES = ("off", "warn", "refuse")
+POST_EDIT_TOOLS = ("ruff_fix", "ruff_format", "cargo_fmt")
 MAX_DRAWS = 10
 
 
@@ -742,6 +744,10 @@ def parse_switches(obj: Any) -> Switches:
         if obj["doc_check"] not in DOC_CHECK_MODES:
             raise SwitchError(f"doc_check must be one of {DOC_CHECK_MODES}")
         out["doc_check"] = obj["doc_check"]
+    tools = obj.get("post_edit_tools", [])
+    if not isinstance(tools, list) or not set(tools) <= set(POST_EDIT_TOOLS) or len(set(tools)) != len(tools):
+        raise SwitchError(f"post_edit_tools must be a list of distinct tools of {POST_EDIT_TOOLS}")
+    out["post_edit_tools"] = tuple(t for t in POST_EDIT_TOOLS if t in tools)  # always run in this order
     return Switches(**out)
 
 
@@ -750,6 +756,7 @@ def switches_dict(switches: Switches) -> dict[str, Any]:
     out: dict[str, Any] = {name: getattr(switches, name) for name in sorted(Switches.__dataclass_fields__)}
     out["draws_by_category"] = dict(switches.draws_by_category) or None
     out["think_for"] = list(switches.think_for)
+    out["post_edit_tools"] = list(switches.post_edit_tools)
     return out
 
 
@@ -1419,6 +1426,105 @@ def doc_check_gap(task: Task) -> str | None:
         return None
     return (f"task {task.id}: the guide asks for a doc comment or a docstring, and the acceptance check tests none "
             "(the review then has to catch a missing one)")
+
+
+# --- D: deterministic tools after the junior's edit (switch ``post_edit_tools``; owner, 25 Dec 2026) ----------
+#
+# After the edit is applied and before the gates, the runner may run ruff and cargo fmt on the changed files, in a
+# throw-away copy of the tree with no network, and copy back the changed files only.  A tool runs on an existing file
+# only when the base version of that file is already clean for it (a new file always qualifies), so that it never
+# rewrites code the junior did not touch.  Ruff marks the fix of F841 unsafe: the owner's command is run as written,
+# without ``--unsafe-fixes``, so an unused variable is left to the gate ``checks``.  Every draw keeps both measures:
+# the gates on the raw edit (``raw``) and on the tool-fixed edit (the draw itself: success counts on it).
+
+TOOL_SUFFIXES = {"ruff_fix": (".py", ".pyi"), "ruff_format": (".py", ".pyi"), "cargo_fmt": (".rs",)}
+RUFF_FIX_SELECT = "F401,F841,I001"
+TOOL_TIMEOUT_S = 120.0
+
+
+def tool_files(tool: str, files: Iterable[str]) -> list[str]:
+    """The changed files a tool works on, by suffix."""
+    return [f for f in files if f.endswith(TOOL_SUFFIXES[tool])]
+
+
+def ruff_argv(task: Task, default_python: str) -> list[str]:
+    """How to call ruff for a task: the task's own ``ruff`` tool, else ``{python} -m ruff``."""
+    tools = dict(task.tools)
+    return [tools["ruff"]] if "ruff" in tools else [*resolve_argv(task, ("{python}",), default_python), "-m", "ruff"]
+
+
+def tool_argv(tool: str, task: Task, files: Sequence[str], default_python: str, *, manifest: str = "") -> list[str]:
+    """The command of one tool on some files (``cargo_fmt``: on the crate of ``manifest``)."""
+    if tool == "ruff_fix":
+        return [*ruff_argv(task, default_python), "check", "--no-cache", "--fix", "--select", RUFF_FIX_SELECT, *files]
+    if tool == "ruff_format":
+        return [*ruff_argv(task, default_python), "format", "--no-cache", *files]
+    if tool == "cargo_fmt":
+        return [dict(task.tools)["cargo"], "fmt", "--manifest-path", manifest]
+    raise ValueError(f"unknown tool {tool!r}")
+
+
+def tool_probe_argv(tool: str, task: Task, default_python: str) -> list[str] | None:
+    """A command that succeeds when the tool is in the task's environment; None when it cannot be (no cargo)."""
+    if tool == "cargo_fmt":
+        cargo = dict(task.tools).get("cargo")
+        return None if cargo is None else [cargo, "fmt", "--version"]
+    return [*ruff_argv(task, default_python), "--version"]
+
+
+def nearest_manifest(path: str, exists: Callable[[str], bool]) -> str | None:
+    """The ``Cargo.toml`` of the crate a Rust file belongs to: the nearest one in its folder or above."""
+    parts = Path(path).parts[:-1]
+    for n in range(len(parts), -1, -1):
+        candidate = "/".join([*parts[:n], "Cargo.toml"])
+        if exists(candidate):
+            return candidate
+    return None
+
+
+def raw_passed(draw: Mapping[str, Any]) -> bool:
+    """Did the junior's own edit, without the tools, pass every gate?"""
+    raw = draw.get("raw")
+    if raw is None or raw.get("same_as_fixed"):
+        return bool(draw.get("passed"))
+    return bool(raw.get("passed"))
+
+
+def tools_changed(draw: Mapping[str, Any]) -> bool:
+    raw = draw.get("raw")
+    return raw is not None and not raw.get("same_as_fixed")
+
+
+def tools_block(draws: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """"Junior alone" and "junior + tools", side by side: draws that passed every gate, and direct successes whose
+    reviewed candidate also passed without the tools.  Reported; the success definitions use the tool-fixed edit."""
+    gated = [d for d in draws if "post_edit_tools" in d]
+    by_tool: dict[str, dict[str, int]] = {}
+    for d in gated:
+        for rec in d.get("post_edit_tools") or []:
+            cell = by_tool.setdefault(str(rec.get("tool")), {"ran": 0, "changed": 0, "skipped_files": 0, "not_available": 0})
+            cell["ran"] += 1 if rec.get("status") == "ran" else 0
+            cell["changed"] += 1 if rec.get("changed") else 0
+            cell["skipped_files"] += len(rec.get("skipped") or {})
+            cell["not_available"] += 1 if rec.get("status") == "not_available" else 0
+    direct = [r for r in rows if r.get("outcome") == "direct" and "direct_raw_passed" in r]
+    return {"draws": len(gated), "changed_by_tools": sum(1 for d in gated if tools_changed(d)),
+            "passed_junior_alone": sum(1 for d in gated if raw_passed(d)),
+            "passed_junior_plus_tools": sum(1 for d in gated if d.get("passed")),
+            "direct_junior_plus_tools": len(direct),
+            "direct_junior_alone": sum(1 for r in direct if r["direct_raw_passed"]),
+            "by_tool": dict(sorted(by_tool.items())), "fix_select": RUFF_FIX_SELECT, "unsafe_fixes": False}
+
+
+def tools_line(records: Sequence[Mapping[str, Any]], *, raw_ok: bool) -> str:
+    """One line of a PR body on the tools that ran after the model's edit."""
+    said = []
+    for rec in records:
+        state = ("changed the diff" if rec.get("changed") else "no change") if rec.get("status") == "ran" else \
+            str(rec.get("status", "")).replace("_", " ")
+        said.append(f"`{rec.get('tool')}` ({state})")
+    return ("- Deterministic tools after the model's edit, before the checks: " + ", ".join(said) + ". The diff includes "
+            f"their changes; the model's own edit, without them, {'also passed' if raw_ok else 'did not pass'} the gates.")
 
 
 # --- gates -------------------------------------------------------------------------------
@@ -2206,11 +2312,13 @@ def _fence_safe(text: str) -> str:
 def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int, candidate: int | None,
             junior_title: str, junior_rationale: str, stats: ow.DiffStats,
             commands: Sequence[Mapping[str, Any]], roots: Iterable[str] = (),
-            remote_reviewers: Sequence[str] = (), agreement: Mapping[str, Any] | None = None) -> str:
+            remote_reviewers: Sequence[str] = (), agreement: Mapping[str, Any] | None = None,
+            tools: Sequence[Mapping[str, Any]] | None = None, raw_ok: bool = True) -> str:
     """PR description.  Tool output is redacted first; the caller still runs
     :func:`public_text_violations` on the result and refuses to publish on any hit.
     ``remote_reviewers``: see :func:`producer_statement` (a remote review is always said).
-    ``agreement``: the agreement record of the selected junior draw (:func:`agreement_status`), if any."""
+    ``agreement``: the agreement record of the selected junior draw (:func:`agreement_status`), if any.
+    ``tools``: the records of the deterministic tools that ran after the model's edit (loop 2), if any."""
     roots = list(roots)
     rows, tails = [], []
     for c in commands:
@@ -2249,6 +2357,8 @@ def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int,
         parts.append("- Mutation check: the new test fails on a deliberately broken copy of the code under test.")
     if agreement and producer != "frontier":
         parts.append(agreement_line(agreement))
+    if tools:
+        parts.append(tools_line(tools, raw_ok=raw_ok))
     if tails:
         parts += ["", *tails]
     return "\n".join(parts).rstrip() + "\n"
@@ -2607,7 +2717,10 @@ def training_rows(task: Task, *, prompts: Mapping[int, str], draws: Sequence[Map
                      "agreement_status": (d.get("agreement") or {}).get("status"),
                      "agreement_group_size": (d.get("agreement") or {}).get("group_size"),
                      "prompt": prompts.get(attempt, ""), "candidate_text": d.get("text", ""),
-                     "diff": d.get("diff", ""), "judge_score": d.get("judge_score")})
+                     "diff": d.get("diff", ""), "judge_score": d.get("judge_score"),
+                     # loop 2: the diff is the tool-fixed one; say whether the model's own edit passed alone
+                     **({"raw_passed": raw_passed(d), "tools_changed": tools_changed(d)}
+                        if "post_edit_tools" in d else {})})
     if frontier_draw is not None and frontier_draw.get("passed"):
         rows.append({**base, "attempt": 0, "candidate": 0, "source": "frontier", "label": 1,
                      "label_kind": "frontier_final", "failed_gate": None, "has_frontier_feedback": False,

@@ -10,5 +10,10 @@
  "think_for": [],
  "strict_blocks": true,
  "lint_new_files": true,
- "doc_check": "warn"
+ "doc_check": "warn",
+ "post_edit_tools": [
+  "ruff_fix",
+  "ruff_format",
+  "cargo_fmt"
+ ]
 }
