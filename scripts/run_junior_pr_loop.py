@@ -19,7 +19,9 @@ selfcheck       CPU only.  Per task: every tool is there, the repository checks 
                 the acceptance check fails on the base tree for the designed reason (acceptance.tool_probe,
                 acceptance.expect_base), the mutant applies, the prompt fits.
 attempt         --attempt 1: K draws per task from the local model (GPU lease held for the
-                model calls only), then the gates on CPU, then one review file per task.
+                model calls only), then the gates on CPU, then the agreement control (the passing
+                draws are grouped by their normalised result; the earliest draw of the largest group
+                is selected, with the status AGREED or SINGLE), then one review file per task.
                 The runner stops there.  --attempt 2: one more round for the tasks whose
                 review says ``defect``, with the reviewer's feedback in the prompt.
 frontier        Apply frontier-written patch files through the same gates (escalation, or
@@ -420,6 +422,7 @@ class Loop:
             return out
         gates.append(jl.gate("apply", "passed"))
         out["diff"] = diff
+        out["result_classes"] = self.result_classes(task, wt)
         try:
             stats = ow.validate_diff(diff)
         except ow.PolicyViolation as exc:
@@ -439,6 +442,55 @@ class Loop:
             return out
         gates.append(jl.gate("scope", "passed"))
         return out
+
+    def result_classes(self, task: jl.Task, tree: Path) -> dict[str, str]:
+        """Agreement control: the class of every file the task allows, as it is in ``tree`` after the edit."""
+        files: dict[str, str | None] = {}
+        for rel in task.allowed_files:
+            path = tree / rel
+            files[rel] = path.read_bytes().decode("utf-8", errors="replace") if path.is_file() else None
+        return jl.result_classes(files)
+
+    def candidate_tree(self, task: jl.Task, draw: dict[str, Any], dst: Path) -> None:
+        """A copy of the base tree with one stored candidate applied.  The rebuilt diff must be the stored one."""
+        m = self.materialise(task, draw["text"], kind=draw.get("kind", "proposal"))
+        if m["diff"] != draw.get("diff"):
+            raise Refused(f"task {task.id}: candidate {draw.get('candidate')} does not rebuild to its stored diff")
+        self.copy_tree(m["wt"], dst, task)
+
+    def agreement_run(self, task: jl.Task, first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
+        """One behavioural agreement run on a pair of passing draws: the task's hidden differential command
+        in the tree of ``first``, with the tree of ``second`` at ``jl.AGREEMENT_OTHER_DIR``.  Exit 0 = agree."""
+        assert task.agreement is not None
+        (self.cache / "sandbox").mkdir(parents=True, exist_ok=True)
+        sb = Path(tempfile.mkdtemp(prefix=f"jl-agree-{task.id}-", dir=str(self.cache / "sandbox")))
+        try:
+            tree, home = sb / "tree", sb / "home"
+            home.mkdir()
+            self.candidate_tree(task, first, tree)
+            self.candidate_tree(task, second, tree / jl.AGREEMENT_OTHER_DIR)
+            for rel, content in task.agreement.files:
+                (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tree / rel).write_text(content)
+            r = self.sandboxed(task, task.agreement.cmd, tree, home, task.agreement.timeout_s, [str(sb), *self.roots()])
+        finally:
+            shutil.rmtree(sb, ignore_errors=True)
+        return {"a": int(first["candidate"]), "b": int(second["candidate"]), "agree": r["rc"] == 0, "rc": r["rc"],
+                "seconds": r["seconds"], "key_a": jl.draw_key(first), "key_b": jl.draw_key(second)}
+
+    def agreement_pairs(self, task: jl.Task, draws: list[dict[str, Any]], old: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """The behavioural agreement runs of one task and attempt: one per pair of passing draws whose
+        results differ as text.  A pair already run on the same two results is not run again."""
+        if task.agreement is None:
+            return []
+        by = {int(d["candidate"]): d for d in draws}
+        done = {(r.get("a"), r.get("b"), r.get("key_a"), r.get("key_b")): r for r in (old or {}).get("agreement_pairs", [])}
+        rows = []
+        for a, b in jl.agreement_pairs_due(draws):
+            known = done.get((a, b, jl.draw_key(by[a]), jl.draw_key(by[b])))
+            rows.append(known if known is not None else self.agreement_run(task, by[a], by[b]))
+            log(f"agreement {task.id} draws {a} and {b}: {'same behaviour' if rows[-1]['agree'] else 'different'}")
+        return rows
 
     def sandbox_env(self, task: jl.Task, tree: Path, home: Path) -> dict[str, str]:
         env = wave.sandbox_env(home, self.cache / "cargo_target" / slug(task.repo))
@@ -468,6 +520,13 @@ class Loop:
             if target.exists() and not (dst / d).exists():
                 (dst / d).parent.mkdir(parents=True, exist_ok=True)
                 (dst / d).symlink_to(target)
+        # rsync keeps file times, and the cached worktree keeps the time of its checkout for every file no
+        # candidate touched.  A build tool that goes by file times (cargo with the target directory the copies
+        # share, make) could then take the binary built from another tree for this one.  So every copy gives the
+        # time of the copy to the files a candidate may change and to the file the mutant changes.
+        for rel in {*task.allowed_files, *([task.mutation.path] if task.mutation is not None else [])}:
+            if (dst / rel).is_file():
+                os.utime(dst / rel, None)
 
     def sandbox_gates(self, task: jl.Task, tree_src: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Gates checks, acceptance, mutation on throw-away copies.  Returns (gates, command records)."""
@@ -536,6 +595,7 @@ class Loop:
         passed, failed = jl.draw_verdict(task, gates)
         return {"gates": gates, "commands": commands, "passed": passed, "failed_gate": failed, "gated": True,
                 "diff": m["diff"], "files": m["files"], "added": m.get("added", 0), "removed": m.get("removed", 0),
+                "result_classes": m.get("result_classes"),
                 "title": m["title"], "rationale": m["rationale"], "gate_harness": self.code_fp,
                 "gate_caps": {k: self.caps[k] for k in ("capped", "pids_max", "memory_max_bytes")},
                 "gated_at": jl.iso_utc(now())}
@@ -749,6 +809,18 @@ def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:  # noqa: C901 -
             elif r["rc"] in (126, 127) and not task.acceptance.expect_base:
                 problems.append(f"the acceptance command could not start on the base tree (rc={r['rc']}: not found "
                                 "or not executable): its failure proves nothing")
+        if task.agreement is not None:  # two copies of the base tree must agree, or the check proves nothing
+            both = sb / "agreement"
+            loop.copy_tree(wt, both, task)
+            loop.copy_tree(wt, both / jl.AGREEMENT_OTHER_DIR, task)
+            for rel, content in task.agreement.files:
+                (both / rel).parent.mkdir(parents=True, exist_ok=True)
+                (both / rel).write_text(content)
+            r = loop.sandboxed(task, task.agreement.cmd, both, home, task.agreement.timeout_s, roots)
+            commands.append({"name": "agreement check (base against base)", "kind": "agreement", **r})
+            if r["rc"] != 0:
+                problems.append(f"the agreement command does not exit 0 on the base tree against itself (rc={r['rc']}): "
+                                "two identical trees must agree, so it could never join two candidates")
     finally:
         shutil.rmtree(sb, ignore_errors=True)
     return {"ok": not problems, "problems": problems, "estimated_prompt_tokens": built["estimated_tokens"],
@@ -809,7 +881,16 @@ def run_config(loop: Loop, digest: str, k: int) -> dict[str, Any]:
     a = loop.args
     return {"model": a.model, "model_digest": digest, "k": k, "num_ctx": a.num_ctx, "num_predict": a.num_predict,
             "temperatures": [float(x) for x in a.temperatures.split(",")], "seed_base": a.seed_base,
-            "think": a.think, "num_gpu": a.num_gpu, "system_prompt_sha256": jl.sha256_bytes(jl.JUNIOR_SYSTEM_PROMPT.encode())}
+            "think": a.think, "num_gpu": a.num_gpu, "system_prompt_sha256": jl.sha256_bytes(jl.JUNIOR_SYSTEM_PROMPT.encode()),
+            "selection_rule": jl.AGREEMENT_RULE}
+
+
+def selection_rule(loop: Loop) -> str:
+    """The selection rule of this run.  It is frozen with the generation settings at the first model call.
+    A run whose ``run_config.json`` has no ``selection_rule`` was started before the agreement control: it
+    keeps ``first_passing``, so one run never mixes two rules."""
+    cfg = read_json(loop.run_dir / "run_config.json")
+    return jl.AGREEMENT_RULE if cfg is None else str(cfg.get("selection_rule", jl.FIRST_PASSING_RULE))
 
 
 def corrections_for(loop: Loop, tasks: list[jl.Task]) -> dict[str, jl.Correction]:
@@ -1002,10 +1083,12 @@ def gate_draws(loop: Loop, tasks: list[jl.Task], attempt: int, hard_stop: dt.dat
 
 
 def select_and_prepare_reviews(loop: Loop, tasks: list[jl.Task], attempt: int, k: int) -> list[str]:
-    """Pick the junior candidate of every finished task and write its review file.  A judge score,
+    """Pick the junior candidate of every finished task and write its review file.  The agreement control
+    groups the passing draws and gives each its status; it is CPU work and calls no model.  A judge score,
     when given, is recorded and only orders candidates that already passed the gates."""
     scores = jl.parse_judge_scores(read_jsonl(Path(loop.args.judge_scores))) if loop.args.judge_scores else {}
     reviewed = loop.reviews(attempt)
+    rule = selection_rule(loop)
     ready: list[str] = []
     for t in tasks:
         draws = loop.draws(t.id, attempt)
@@ -1019,7 +1102,15 @@ def select_and_prepare_reviews(loop: Loop, tasks: list[jl.Task], attempt: int, k
                 if score is not None and d.get("judge_score") != score:
                     d["judge_score"] = score
                     write_json(loop.draw_path(t.id, attempt, int(d["candidate"])), d)
-            sel = jl.select_candidate(draws, task_scores or None)
+            pairs = loop.agreement_pairs(t, draws, loop.selection(t.id, attempt)) if rule == jl.AGREEMENT_RULE else []
+            sel = jl.select_candidate(draws, task_scores or None, rule=rule, pairs=pairs)
+            if rule == jl.AGREEMENT_RULE:
+                sel["agreement_pairs"] = pairs
+                for d in draws:  # every draw record says where it stands; a draw that did not pass has None
+                    record = jl.agreement_status(sel["groups"], int(d["candidate"]))
+                    if d.get("agreement", "unset") != record:
+                        d["agreement"] = record
+                        write_json(loop.draw_path(t.id, attempt, int(d["candidate"])), d)
             write_json(loop.selection_path(t.id, attempt), {"task_id": t.id, "attempt": attempt, **sel})
             md = loop.run_dir / "reviews" / f"attempt{attempt}" / f"{t.id}.md"
             md.parent.mkdir(parents=True, exist_ok=True)
@@ -1063,7 +1154,8 @@ def cmd_attempt(args: argparse.Namespace) -> int:
                   f"{t.specialisation}: draws {todo} {[(s['seed'], s['temperature']) for s in seeds]}; then gates: "
                   f"policy, scope, {len(t.checks)} repository check(s), acceptance "
                   f"({'visible' if t.acceptance.visible else 'hidden'})" + (", mutation" if t.mutation else ""))
-        print("  then: one review file per task; the runner stops. Nothing was called, leased, cloned or written.")
+        print("  then: the agreement control (passing draws grouped by their normalised result, no model call), one "
+              "review file per task; the runner stops. Nothing was called, leased, cloned or written.")
         return jl.EXIT_OK
     require_selfcheck(loop, tasks)
     loop.lock_cache()
@@ -1158,10 +1250,14 @@ def open_pr(loop: Loop, task: jl.Task, st: dict[str, Any], draw: dict[str, Any],
     except ow.PolicyViolation as exc:
         return {**rec, "outcome": "policy_recheck_failed", "policy_bypass": True, "reason": str(exc)[:300]}
     model, digest = cfg.get("model", a.model), cfg.get("model_digest", "unknown")
+    remote = jl.remote_reviewers([st.get("review1"), st.get("review2")])  # reviews taken from AMCP: always said
+    rec["review_source"], rec["remote_reviewers"] = ("remote" if remote else "control-center"), remote
+    agreement = None if producer == "frontier" else draw.get("agreement")  # control of the selected junior draw
+    rec["agreement"] = (agreement or {}).get("status")
     body = jl.pr_body(task, producer=producer, model=model, model_digest=digest, k=int(cfg.get("k", jl.DEFAULT_K)),
                       candidate=draw.get("candidate"), junior_title=draw.get("title", ""),
                       junior_rationale=draw.get("rationale", ""), stats=stats, commands=draw.get("commands", []),
-                      roots=loop.roots())
+                      roots=loop.roots(), remote_reviewers=remote, agreement=agreement)
     message = jl.commit_message(task, producer=producer, model=model, model_digest=digest)
     unsafe = jl.public_text_violations("\n".join([task.pr_title, body, message]), forbidden)
     if unsafe:
@@ -1436,6 +1532,12 @@ def task_row(loop: Loop, task: jl.Task) -> dict[str, Any]:
     return {"task_id": task.id, "repo": task.repo, "category": task.category, "specialisation": task.specialisation,
             "role": task.role, "pilot": task.pilot, "content_sha256": task.content_sha256,
             "outcome": st["outcome"], "complete": st["complete"], "owed": st["owed"],
+            "review_sources": {str(n): st[f"review{n}"].source for n in (1, 2) if st[f"review{n}"] is not None},
+            "selection": {str(n): {"selected": sel.get("selected"), "rule": sel.get("rule"),
+                                   "agreement": (sel.get("agreement") or {}).get("status"),
+                                   "group_size": (sel.get("agreement") or {}).get("group_size"),
+                                   "review": st[f"review{n}"].verdict if st[f"review{n}"] is not None else None}
+                          for n in (1, 2) for sel in [st[f"selection{n}"]] if sel is not None},
             "gates_passed_attempt1": any(d.get("passed") for d in loop.draws(task.id, 1)),
             "frontier_patch_passed": bool(st["frontier"] and st["frontier"].get("passed")),
             "pr_opened": bool(rec.get("pr_url")), "pr_url": rec.get("pr_url"), "merged": bool(rec.get("merged")),
@@ -1476,7 +1578,8 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
                   "prompt_tokens_measured": d["tokens"]["prompt"], "prompt_tokens_estimated": d.get("estimated_prompt_tokens"),
                   "completion_tokens": d["tokens"]["completion"], "truncated": bool(d.get("truncated")),
                   "model_seconds": d["model_seconds"], "passed": bool(d.get("passed")),
-                  "failed_gate": d.get("failed_gate"), "judge_score": d.get("judge_score")} for d in all_draws]
+                  "failed_gate": d.get("failed_gate"), "judge_score": d.get("judge_score"),
+                  "agreement": (d.get("agreement") or {}).get("status")} for d in all_draws]
 
     dry_rows = [rows[i] for i in counted["dryrun"]]
     payload = {
@@ -1499,6 +1602,13 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
                    "direct_by_task": {r["content_sha256"]: r["outcome"] == "direct" for r in anchors},
                    "incomplete": [r["task_id"] for r in anchors if not r["complete"]]},
         "descriptions": descriptions, "kill": kill,
+        # agreement control: reported only, it enters no target and no success definition
+        "agreement": {"selection_rule": selection_rule(loop),
+                      "scored": jl.agreement_block([rows[i] for i in [*counted["counted"], *counted["dryrun"]]]),
+                      "anchor": jl.agreement_block(anchors)},
+        # attempt reviews taken from signed AMCP verdicts of other AI coding agents (source: remote), per task
+        "remote_reviews": {r["task_id"]: r["review_sources"] for r in rows.values()
+                           if "remote" in r["review_sources"].values()},
         "incomplete": {r["task_id"]: r["owed"] for r in counted_rows if not r["complete"]},
         "gpu": {"lease_seconds": round(sum(float(p.get("lease_seconds", 0)) for p in phases), 1),
                 "model_seconds_all_draws": round(sum(r["model_seconds"] for r in rows.values()), 1)},
@@ -1527,8 +1637,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     loop = Loop(args)
     payload = {**build_payload(loop), "sealed": False, "reported_at": jl.iso_utc(now())}
     write_json(loop.run_dir / "report.json", payload)
-    keys = ("loop", "shape", "verdict", "counted", "pilot", "anchor", "descriptions", "kill", "incomplete", "merges",
-            "prompt_tokens", "since_dryrun")
+    keys = ("loop", "shape", "verdict", "counted", "pilot", "anchor", "descriptions", "agreement", "kill", "incomplete",
+            "merges", "prompt_tokens", "since_dryrun")
     print(json.dumps({k: payload[k] for k in keys if k in payload}, indent=1))
     print(json.dumps(payload["dryrun"]["reported"]["all"] if loop.shape == "dryrun" else payload["metrics"]["all"], indent=1))
     return jl.EXIT_OK

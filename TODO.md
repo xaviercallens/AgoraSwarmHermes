@@ -29,7 +29,23 @@
 - [ ] Remplir la section 14 du pré-enregistrement (`PREREG_LOOP1.md`) avant tout appel au junior
 - [ ] Pilote de 10 tâches (valide l'outil seulement), puis la boucle 1 et son jeu d'ancrage de 20 tâches
 - [ ] Vérifier sur un vrai dépôt : build Lean / Rust préparé dans le bac à sable, commits sans adresse e-mail acceptés par GitHub
+- [x] Essai à blanc de 5 tâches (25/12) : 4 directs, 1 après correction ; rapport dans `docs/junior_pr_loops/`
+- [x] Amendement 2 du pré-enregistrement (25/12, avant tout tirage du pilote) : niveau des guides, style dans les `checks`,
+      `expect_base` et `tool_probe` partout, contrôle d'accord, superviseur, revues distantes consultatives
+- [ ] Frontier : récrire les guides de l'inventaire au niveau fixé (but, défaut et preuve, comportement attendu, règles ;
+      ni lignes à copier ni texte de remplacement) et ajouter les commandes de style aux `checks`
+- [ ] Propriétaire : installer les unités du superviseur (`scripts/install_junior_loop_supervisor.sh --install`), puis
+      enregistrer le run (`junior_loop_supervisor.sh register`) depuis un checkout gelé
+- [ ] Propriétaire : dire `--prs open` (ou `skip`) pour la boucle 1 ; laisser ou non `--accept-remote-after-hours` (éteint par défaut)
+- [ ] Remplir les trois lignes que l'amendement 2 ajoute à la section 14 (commit du checkout gelé, `prs`, revues distantes)
+- [ ] Première nuit sous superviseur : lire `STATUS.md` et les événements AMCP `loop` ; vérifier une reprise après redémarrage
 - [ ] Après la boucle 1 : export d'entraînement, pré-enregistrements du juge et du générateur (`TRAINING_PROTOCOL.md`)
+- [ ] Après la boucle 1 : rejouer le juge JEPA-X² sur les tirages gardés, le calibrer (AUROC sur les grappes tenues à l'écart,
+      taux de `ok` des candidats `AGREED` contre `SINGLE`), puis le ré-entraîner ; jamais sur le jeu d'ancrage
+- [ ] Boucle 2 : pré-enregistrer la règle « `AGREED` + juge au-dessus du seuil » et son garde-fou sur les faux accepts
+- [ ] Règle des retours : elle refuse aussi les idiomes courants qu'un test caché partage avec le code visible
+      (`with pytest.raises(ValueError):`) ; proposition d'amendement dans `docs/junior_pr_loops/OPERATIONS.md`, « Open points »
+- [ ] Binaires périmés : un répertoire cible Cargo par commit de base, si un fichier hors de la tâche diffère entre deux bases
 
 ## Modèle en boucle (décision du 23/12)
 - [ ] Pré-enregistrer la comparaison profondeur fixe + KV terminal contre modèle ordinaire (3 graines chacun, seuils modestes)

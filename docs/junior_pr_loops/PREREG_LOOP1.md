@@ -291,3 +291,156 @@ No junior call before every line is filled, in a commit that changes only this s
 ## Amendment 1 (25 December 2026): harness changed after the incident of 24 December 2026
 
 The harness (`junior_loop.py`, `run_junior_pr_loop.py`, `run_junior_pr_loop.sh`, `run_ow_autonomy_wave.py`) was changed after the incident of 24 Dec 2026 and before any junior call with this version: nothing was run with the model on it. What happened and what changed is in [README.md](README.md), section "Incident of 24 Dec 2026 and guards". The first launch of the dry run (25 Dec 2026, 00:31 UTC, commit `01f53d3`) ended with exit code 75 before any model call, because the GPU lease was never tried; that fix is part of this change (README.md, "First launch of the dry run"). A dry run started from `01f53d3` would use the harness as it was before this change; a loop's receipt lists the files that differ from its dry run under `since_dryrun` (`seal --dryrun-receipt`).
+
+## Amendment 2 (25 December 2026, before any pilot draw)
+
+Written on 25 December 2026, after the dry run ([DRYRUN_REPORT_2026-12-25.md](DRYRUN_REPORT_2026-12-25.md)) and
+**before any pilot draw**: no task of loop 1 has been frozen, drawn or run. Sources: the dry-run report; the
+owner's order of 25 December 2026 on running the loops for days ("améliore et intègre la boucle open-weight, AMCP
+et cross AI coding agents; monitor les boucles de PR en autonomie pendant 2 à 3 jours; protège d'une préemption;
+checkpoint et reprise des boucles"); the owner's decision of 25 December 2026, about 07:20 UTC ("l'étape d'accord
+de GWAYA devient un contrôle de la boucle": the agreement step of GWAYA becomes a control of the loop). Both were
+relayed by the coordinating session.
+
+**The harness fingerprint changes.** `junior_loop.py` and `run_junior_pr_loop.py` changed for items (d) and (f):
+the agreement control, the selection rule, and an optional `source` field in a review row. `run_config.json` gains
+`selection_rule`. Nothing has been drawn for the pilot, so the pilot and the other 90 tasks run on one harness.
+The dry run ran on commit `37f2340`; a loop receipt sealed with `--dryrun-receipt` lists the files and the setting
+that differ under `since_dryrun`.
+
+### (a) Guide level, fixed for loop 1
+
+A guide states: the goal, the defect with its evidence (what is wrong and how one sees it), the expected
+behaviour, and the rules (what must not change). A guide does **not** name the lines to copy and does **not**
+give the replacement text. The dry-run guides did both ("in SEARCH, copy the two lambda lines exactly as shown;
+in REPLACE, write the two nested functions"): under such a guide a 9B model mostly transcribes, and the dry-run
+rates say nothing about the loop. The rule of section 3 stays (a guide may not hold the solution; the runner
+refuses a SEARCH/REPLACE block, a diff, a code fence over 5 lines); this item is narrower and is checked by the
+frontier when it writes the inventory, not by the runner.
+
+### (b) Style commands belong to the task's `checks`
+
+When the repository has a linter or a formatter, the task's `checks` run it on the changed file (for example
+`ruff check <file>`, `ruff format --check <file>`, `cargo fmt --check`). A draw that passes the tests but
+breaks the style is then stopped by the gate `checks`, like any other failed check, and is not a junior
+candidate. In the dry run one first draw passed every gate with a function body on the `def` line; only the
+review saw it. `selfcheck` already requires every check to pass on the base tree, so a file that is not clean
+before the change cannot carry such a check: the frontier then narrows the command or leaves it out, and says so
+in the task's `pr_body`.
+
+### (c) Designed failure on every task
+
+Every pilot task and every loop task carries `acceptance.expect_base` and `acceptance.tool_probe`, so that
+`selfcheck` proves that the acceptance check fails on the base tree for the designed reason and not for a missing
+tool. The loop file is validated and frozen with `--strict`. `--strict` reports a task that has neither field; a
+task that has only one of the two is not reported by the runner, so the frontier checks the inventory for both.
+
+### (d) Loop supervisor, AMCP status events, remote reviews: default policies
+
+A supervisor (`scripts/junior_loop_supervisor.py`, [OPERATIONS.md](OPERATIONS.md)) calls the runner's commands
+when they are due, so that a loop can run for days and resume after a restart of the VM. It changes no definition
+of this file:
+
+- It runs mechanical steps only: `selfcheck`, `attempt`, `prs`, `collect`, `merge-reviewed`, `seal`. It never
+  writes a review. It runs `merge-reviewed` only when `reviews_merge.jsonl` holds an `ok` row for the PR's head
+  commit. It opens PRs only when the run's configuration says `prs: open`, which is the owner's word.
+- Between the pilot and the other 90 tasks it waits for a recorded go (`ack pilot-go`). A kill criterion of
+  section 9, exit code 2 or 4 of the runner, or an end it cannot explain stops it (`NEEDS_HUMAN`); it does not
+  try again by itself.
+- It publishes its state as signed AMCP events. They inform; they decide nothing.
+- **Remote reviews are advisory by default.** Another AI coding agent (agy, a remote Claude Code session) may
+  read a review request and publish a verdict. The verdict is recorded next to the control-center review, and a
+  table says how often each reviewer agrees with it. The reviews that define success in section 4 are the
+  control-center reviews, as before.
+- **Optional, off by default, an owner decision:** `--accept-remote-after-hours N`. When the control-center
+  review of an attempt is still missing after N hours, a remote `ok` or `defect` verdict from an allow-listed
+  frontier reviewer becomes the attempt review, if every such remote verdict for that candidate says the same.
+  Such a row carries `source: remote`; the receipt lists the tasks (`remote_reviews`), and the PR record and the
+  PR body say it. If this option is used in loop 1, section 14 says so before the pilot. The same rules apply to a
+  remote verdict as to a local review: it names the selected candidate, and its feedback holds no solution.
+- **A merge review is never taken from AMCP.**
+
+### (e) Merge policy
+
+Unchanged (section 11, and "Merge policy" in [PLAN.md](PLAN.md)).
+
+### (f) Agreement control (the agreement step of GWAYA)
+
+In GWAYA a candidate is verified only when a second candidate agrees with it. In the dry run the rule "first
+passing draw" selected, for one task, the worst of three passing draws: draw 1 differed, draws 2 and 3 were the
+same and better. From loop 1 on:
+
+1. **The control.** After the gates, with no model call, the draws of an attempt that passed every gate are
+   grouped by their normalised result. For each file the task allows (every changed file is one of them), the
+   content after the edit is put in a class: a Python file by its syntax tree without positions (formatting and
+   comments do not matter; a docstring does), a Python file that does not parse and every other file by its text
+   with line ends, trailing white space and runs of blank lines normalised. Two draws agree when every such file
+   is in the same class.
+2. **The selection rule.** This replaces "selection" in section 2 and "junior candidate" in section 4: the junior
+   candidate is the **earliest draw of the largest agreement group** among the passing draws; between groups of
+   the same size, the group whose earliest draw comes first. The rule is recorded as `agreement_then_first`, with
+   the groups, and the selected draw carries a status: `AGREED` (its group holds at least two passing draws) or
+   `SINGLE` (it passed alone, or every passing draw differs). A run started before this amendment keeps
+   `first_passing`.
+3. **Optional behavioural agreement.** A task may carry `agreement: {cmd, files, timeout_s}`: a differential
+   command written by the frontier, hidden from the junior like the acceptance check. It runs in the sandbox once
+   per pair of passing draws whose results differ as text, in the tree of the first one, with the tree of the
+   second one as a copy at `.agreement_other/`. Exit 0 means that the two candidates behave the same on its
+   inputs; the two draws are then in one group. `selfcheck` runs it on the base tree against itself (it must exit
+   0) and refuses a task whose command is not an executable. Tasks without it use the classes of point 1 only.
+4. **It is a control, not a gate.** It accepts no draw that failed a gate and rejects none that passed. The
+   success definitions of section 4 and the two targets of section 5 are unchanged: every gate, then the frontier
+   review. No judge score is used in loop 1 (unchanged).
+5. **Where it is reported.** In the review file (a table of the groups), in every draw record, in the PR body, in
+   the training export and in the sealed receipt. The receipt adds, as descriptions only: the number of selected
+   candidates per status, and the rate of frontier reviews that say `ok` for `AGREED` and for `SINGLE`, each with
+   its Wilson 95 % interval, per attempt and for the anchor set apart.
+
+Limits, stated now. The three draws come from one model, so they are not independent: two draws can agree on the
+same mistake, and `AGREED` is not "correct". The reviewer sees the status, so the `ok` rates per status are not a
+blind measure. With about 100 selected candidates the intervals are wide; no conclusion on the control is drawn
+from loop 1 alone. A Python class depends on the interpreter that parsed the file, so classes are compared within
+one run only.
+
+### (g) After loop 1 (owner, 25 December 2026)
+
+Once the first 100 tasks are sealed:
+
+1. the JEPA-X² judge is replayed on all stored draws, then calibrated and retrained on these real candidates
+   (labels: the gates and the frontier verdicts; held-out by cluster; the anchor set is never used for training);
+2. the generator is retrained by distillation of verified answers and of frontier corrections;
+3. the complete GWAYA + JEPA-X² stack (generator, agreement control, calibrated judge) is prepared for loop 2,
+   where a pre-registered rule may let `AGREED` candidates above the judge threshold skip a part of the frontier
+   review, under a guard on the rate of false accepts.
+
+Each of the three gets its own small pre-registration with modest thresholds, written before its data. Nothing
+of this is part of loop 1, and loop 1 claims nothing about it. Detail: [TRAINING_PROTOCOL.md](TRAINING_PROTOCOL.md),
+"After loop 1".
+
+### Lines added to section 14 (to fill with the others, before the pilot)
+
+| item | value |
+|---|---|
+| commit of the frozen checkout the launcher runs from | to fill |
+| supervisor: `prs` for loop 1 (`ask`, `open` or `skip`) (owner) | to fill |
+| supervisor: `--accept-remote-after-hours` (owner; default: not used) | to fill |
+
+## Amendment 2, addendum (25 December 2026, about 08:50 UTC, before any pilot draw)
+
+One more change of the harness, in the same pull request as Amendment 2, after a note from the session that wrote
+the cross-repository tasks. `run_junior_pr_loop.py`: every sandbox copy now gives the time of the copy to the files
+a candidate may change and to the file the mutant changes. Reason: a copy keeps file times; the cached worktree
+keeps the time of its checkout for every file no candidate touched; the Cargo target directory is shared by the
+copies of one repository. A build that goes by file times could then test a tree with the binary of another tree.
+The Rust tasks worked around it with a first check that touches the changed file. No definition, gate, rule or
+setting of this file changes.
+
+The harness fingerprint therefore differs once more from commit `bb9adfb`. The cross-repository validation run of
+Amendment 3 (its own file, `PREREG_LOOP1_AMENDMENT_3.md`, with `loop1_sets.json`) runs on commit `3be8d96`, that is
+on the harness of Amendment 2 without this change; it is outside the 100. The loop file is not frozen yet, so the
+pilot and the other 90 tasks run on one harness: the one of the commit the loop is frozen from.
+
+Left open, on purpose. The feedback rule of section 2 ("no line of a hidden acceptance file") also refuses a
+common idiom that a hidden file shares with visible code, for example `with pytest.raises(ValueError):`. Relaxing
+it changes a frozen setting and needs its own amendment; a proposal is in [OPERATIONS.md](OPERATIONS.md),
+"Open points". Until then a reviewer describes the idiom instead of quoting it.

@@ -25,6 +25,21 @@ The frontier writes its rows into `reviews_attempt<N>.jsonl`, one JSON object pe
 The runner checks every row against what it recorded. A row that reviews another candidate, or
 says `ok` where no draw passed, stops the next step.
 
+`source` is optional. Leave it out: a row written by the control-center session is `control-center`.
+`"source": "remote"` is written only by the loop supervisor when the owner's optional policy takes a verdict
+of another AI coding agent as the attempt review ([OPERATIONS.md](OPERATIONS.md)); the PR body then says so.
+
+## The agreement table in the review file
+
+The review file shows how the passing draws group: draws in one group gave the same result once normalised.
+The selected candidate is the earliest draw of the largest group, marked `AGREED` (at least two passing draws
+in its group) or `SINGLE`. This is a control, not a verdict:
+
+- `AGREED` is not "correct". The draws come from one model and can agree on the same mistake. Review it in full.
+- `SINGLE` is not "wrong". Read the diff twice.
+- You review the selected candidate only. If another group looks better, say so in `notes`; the verdict is
+  still about the selected one.
+
 ## `ok` means all four
 
 1. The change does what the guide asks, and nothing else.

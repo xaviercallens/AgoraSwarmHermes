@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -994,6 +995,32 @@ def test_prepare_runs_trusted_setup_and_links_its_directory_into_the_sandbox(toy
 
 
 # ------------------------------------------------------------------ stops, resume, exit codes
+
+def test_sandbox_copies_carry_fresh_times_for_the_files_a_candidate_may_change(toy2):
+    """rsync keeps file times.  A build tool that goes by them (cargo with the shared target directory, make)
+    could take the binary built from another tree for a copy whose files are older than that build.  Every
+    sandbox copy therefore gives the time of the copy to the files a candidate may change and to the file the
+    mutant changes."""
+    toy = toy2
+    fresh = _pycheck("import os, sys, time; sys.exit(0 if all(time.time() - os.path.getmtime(p) < 600 for p in sys.argv[1:]) else 1)")
+    toy.write_tasks(["readme", "subtest"],
+                    readme={"checks": [{"name": "README.md is as new as its copy", "cmd": [*fresh, "README.md"]}]},
+                    subtest={"checks": [{"name": "calc.py is as new as its copy", "cmd": [*fresh, "calc.py"]}]})
+    toy.setup()
+    # the cached worktree is old, as if it had been checked out hours before the last build of another tree
+    old = time.time() - 6 * 3600
+    worktrees = list((toy.cache / "wt").iterdir())
+    for wt in worktrees:
+        for name in ("README.md", "calc.py"):
+            os.utime(wt / name, (old, old))
+        _git(wt, "update-index", "-q", "--refresh")  # git now takes these times for the checked-out ones: a reset keeps them
+    assert toy.cli("selfcheck", *PY) == 0          # the base tree: the allowed file and the mutant's file are fresh
+    # subtest: the candidate adds tests/test_sub.py and does not touch calc.py, the file its mutant changes
+    assert toy.attempt(1, [README_GOOD, README_MISS, NO_ANSWER, SUB_GOOD, SUB_GOOD, SUB_GOOD]) == 0
+    assert [toy.draw("subtest", 1, i)["failed_gate"] for i in range(3)] == [None, None, None]
+    assert toy.draw("readme", 1, 0)["passed"]
+    assert worktrees and all(os.path.getmtime(wt / "calc.py") == pytest.approx(old) for wt in worktrees)   # the cache is not touched
+
 
 def test_exit_75_when_the_run_never_started(toy2, capsys):
     toy = toy2

@@ -20,6 +20,7 @@ Targets for one loop:
 
 After each loop the junior is retrained on what the loop produced.
 The gain is then measured against a threshold of **5 points**. Then a new loop starts.
+After loop 1 (owner, 25 Dec 2026): the judge is replayed and calibrated on the stored draws, the generator is distilled, and the full GWAYA + JEPA-X² stack is prepared for loop 2 ([TRAINING_PROTOCOL.md](TRAINING_PROTOCOL.md), section 5).
 
 ## Why "guided"
 
@@ -50,8 +51,11 @@ The junior still only writes text. The runner does everything else.
 
 1. **Attempt 1 (direct).** The junior answers 3 times (K = 3). Each answer goes through the gates:
    parse → apply → diff policy → public-text check → scope → repository checks → acceptance
-   → mutation (tests tasks only). The first answer that passes every gate is the junior's candidate.
-   Every answer is kept, with the gate that stopped it.
+   → mutation (tests tasks only). Every answer is kept, with the gate that stopped it.
+   **Agreement control** (owner, 25 Dec 2026; the agreement step of GWAYA): the answers that passed every gate
+   are grouped by their normalised result, and the junior's candidate is the earliest answer of the largest
+   group, marked `AGREED` or `SINGLE`. It is a control: it accepts and rejects nothing
+   ([PREREG_LOOP1.md](PREREG_LOOP1.md), Amendment 2 (f)).
 2. **Review.** The runner stops. It writes one review file per task.
    The frontier writes `ok` or `defect` with feedback. Rubric: [REVIEW_RUBRIC.md](REVIEW_RUBRIC.md).
    **Direct success** = every gate passed and the review is `ok`.
