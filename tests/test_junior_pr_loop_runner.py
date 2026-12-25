@@ -61,8 +61,8 @@ def _pycheck(code):
 PYTEST = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
 
 
-def task_rows(sha):
-    common = {"loop": 1, "repo": "own/proj", "base_sha": sha, "specialisation": "python"}
+def task_rows(sha, repo="own/proj"):
+    common = {"loop": 1, "repo": repo, "base_sha": sha, "specialisation": "python"}
     return {
         "readme": {**common, "id": "readme", "category": "maintenance", "allowed_files": ["README.md"],
                    "guide": "Fix the typo 'teh' in README.md. Readers stumble on it.",
@@ -166,10 +166,10 @@ class FakeGh:
 
 
 class Toy:
-    def __init__(self, tmp_path, runner, names, monkeypatch):
+    def __init__(self, tmp_path, runner, names, monkeypatch, repo="own/proj"):
         self.tmp, self.runner = tmp_path, runner
         self.base = tmp_path / "remote"
-        self.bare = self.base / "own" / "proj.git"
+        self.bare = self.base / f"{repo}.git"
         self.bare.parent.mkdir(parents=True)
         _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(self.bare))
         src = tmp_path / "src"
@@ -186,7 +186,7 @@ class Toy:
         _git(src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
         _git(src, "push", "-q", str(self.bare), "main")
         self.sha = _git(src, "rev-parse", "HEAD").strip()
-        self.rows = task_rows(self.sha)
+        self.rows = task_rows(self.sha, repo)
         self.tasks_file = tmp_path / "tasks.jsonl"
         self.write_tasks(names)
         self.run_dir, self.cache = tmp_path / "run", tmp_path / "cache"
@@ -953,7 +953,7 @@ def test_selfcheck_catches_broken_tasks(toy2, capsys):
     assert toy.cli("selfcheck", "--num-ctx", "4096", "--task-ids", "readme", *PY) == 2
     res = json.loads((toy.run_dir / "selfcheck.json").read_text())["results"]
     # at 4096 the prompt itself would fit, but not with the room kept for the correction round
-    assert "minus 1650 kept for the correction round (context 4096, answer 2048)" in res["readme"]["problems"][0]
+    assert f"minus {jl.CORRECTION_RESERVE_TOKENS} kept for the correction round (context 4096, answer 2048)" in res["readme"]["problems"][0]
     assert "timed out" in res["readme"]["problems"][1]
     assert toy.cli("selfcheck", "--task-ids", "subtest", *PY) == 2 and "is not in own/proj" in capsys.readouterr().err
     assert toy.cli("selfcheck", "--task-ids", "nope", *PY) == 2 and "unknown task ids" in capsys.readouterr().err
@@ -1152,6 +1152,78 @@ def test_gates_refuse_ci_edits_unsafe_lines_and_empty_edits(toy2):
     assert got[1][0] == "public" and "vm_or_home_path" in got[1][1]
     assert got[2] == ("apply", "the edit changes nothing")
     assert toy.draw("readme", 1, 0)["gates"][1] == {"gate": "apply", "status": "not_run", "detail": "path refused by the diff policy"}
+
+
+# ------------------------------------------------------------------ Amendment 4: edit rules, create rule, public names
+
+PLACEHOLDER = "(this file does not exist yet: create it with an empty SEARCH section)"  # copied as SEARCH on 25 Dec
+SUB_FROM_PLACEHOLDER = ans("Add a test for sub", "Adds tests/test_sub.py, which checks that sub(5, 3) is 2.",
+                           "tests/test_sub.py", PLACEHOLDER, "from calc import sub\n\n\ndef test_sub():\n    assert sub(5, 3) == 2")
+
+
+def test_create_rule_and_search_from_an_earlier_answer_through_the_gates(toy2):
+    toy = toy2
+    toy.setup()
+    earlier = ans("Fix the typo", "r", "README.md", "Hello the world", "Hello the world!")  # the text of an answer
+    twice = SUB_FROM_PLACEHOLDER + "FILE: tests/test_sub.py\n<<<<<<< SEARCH\n== 2\n=======\n== 2  # ok\n>>>>>>> REPLACE\n"
+    other = ans("Add a test", "r", "tests/test_other.py", PLACEHOLDER, "def test_x():\n    assert True")
+    assert toy.attempt(1, [earlier, README_GOOD, README_GOOD, SUB_FROM_PLACEHOLDER, twice, other]) == 0
+
+    def apply_gate(tid, i):
+        return next(g for g in toy.draw(tid, 1, i)["gates"] if g["gate"] == "apply")
+
+    # SEARCH taken from an earlier answer: still refused, and the detail says the text is not in the original file
+    d = toy.draw("readme", 1, 0)
+    assert d["failed_gate"] == "apply" and "not in the original file as shown in the prompt" in apply_gate("readme", 0)["detail"]
+    assert toy.draw("readme", 1, 1)["passed"] and apply_gate("readme", 1)["created_from_nonempty_search"] is False
+    # a non-empty SEARCH for the allowed new file: created, flagged, and every later gate still ran (mutation included)
+    d = toy.draw("subtest", 1, 0)
+    g = apply_gate("subtest", 0)
+    assert d["passed"] and g["created_from_nonempty_search"] is True and g["created_files"] == ["tests/test_sub.py"]
+    assert [x["gate"] for x in d["gates"]] == ["parse", "apply", "policy", "public", "scope", "checks", "acceptance", "mutation"]
+    assert "new file mode 100644" in d["diff"] and "(this file does not exist" not in d["diff"]
+    # two blocks for the missing file, or a missing file the task does not allow: refused
+    assert toy.draw("subtest", 1, 1)["failed_gate"] == "apply" and "2 blocks for it" in apply_gate("subtest", 1)["detail"]
+    assert toy.draw("subtest", 1, 2)["failed_gate"] == "apply"
+    assert "not a file the task allows" in apply_gate("subtest", 2)["detail"]
+    # the prompt shows no FILE block for the missing file, and states both rules
+    prompt = (toy.run_dir / "prompts" / "subtest" / "a1.txt").read_text()
+    assert "=== FILE: tests/test_sub.py" not in prompt and jl.RULE_SEARCH_ORIGINAL in prompt and jl.RULE_CREATE_FILE in prompt
+    # the receipt counts the draws that went through the create rule
+    assert toy.cli("report") == 0
+    report = json.loads((toy.run_dir / "report.json").read_text())
+    assert report["create_rule"] == {"draws": 1, "passed": 1, "by_draw": ["subtest/a1-c0"]}
+
+
+def test_a_private_name_inside_the_target_repositorys_own_name_does_not_block_its_pr(tmp_path, runner, monkeypatch, capsys):
+    toy = Toy(tmp_path, runner, ["readme"], monkeypatch, repo="own/Foo-Bar-Baz-Qux")  # synthetic names
+    toy.names_file.write_text("Foo-Bar-Baz\n")       # a private name that is a substring of the public target name
+    toy.setup()
+    assert toy.attempt(1, [README_GOOD] * 3) == 0
+    toy.review(1, [{"task_id": "readme", "candidate": 0, **OK}])
+    names = ["--private-names-file", str(toy.names_file)]
+    public_file = tmp_path / "public_names.txt"
+    assert toy.cli("prs", "--open-prs", *names, "--public-names-file", str(public_file)) == 2  # a missing file: refused
+    assert "--public-names-file" in capsys.readouterr().err and not toy.gh.prs
+    d = toy.run_dir / "draws" / "readme" / "a1-c0.json"
+    draw = json.loads(d.read_text())
+
+    def outcome(rationale, *extra):
+        d.write_text(json.dumps({**draw, "rationale": rationale}))
+        assert toy.cli("prs", "--open-prs", *names, *extra) == 0
+        return json.loads((toy.run_dir / "prs" / "readme.json").read_text())
+
+    # the private name standing alone, or inside another public name that no file declares: refused
+    for rationale in ("Same typo as in Foo-Bar-Baz.", "Same typo as in other/Foo-Bar-Baz-Docs."):
+        rec = outcome(rationale)
+        assert rec["outcome"] == "refused_unsafe_text" and "forbidden_name#" in rec["reason"] and not toy.gh.prs
+        assert "Foo-Bar-Baz" not in rec["reason"]  # reported by position, never echoed
+    # declared public: the PR opens, and its body names the target repository, whose name holds the private one
+    public_file.write_text("# public repositories named in PR text\nother/Foo-Bar-Baz-Docs\n")
+    rec = outcome("Same typo as in other/Foo-Bar-Baz-Docs.", "--public-names-file", str(public_file))
+    assert rec["outcome"] == "pr_opened", rec
+    body = next(iter(toy.gh.prs.values()))["body"]
+    assert '"own/Foo-Bar-Baz-Qux"' in body and jl.public_text_violations(body, ["Foo-Bar-Baz"]) == ["forbidden_name#0"]
 
 
 # ------------------------------------------------------------------ GPU path against a fake loopback Ollama

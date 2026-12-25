@@ -35,7 +35,8 @@ import re
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -382,10 +383,28 @@ def check_path_policy(path: str) -> None:
             raise PolicyViolation(f"data/binary file is off limits: {path}")
 
 
-def apply_edits(root: Path, proposal: Proposal) -> dict[str, str]:
-    """Return ``{path: new_content}``; nothing is written.  Raises PolicyViolation."""
+def apply_edits(root: Path, proposal: Proposal, *, creatable: Iterable[str] = ()) -> dict[str, str]:
+    """Return ``{path: new_content}``; nothing is written.  Raises PolicyViolation.
+
+    ``creatable`` is empty by default (the night waves): see :func:`apply_edits_report`."""
+    return apply_edits_report(root, proposal, creatable=creatable)[0]
+
+
+def apply_edits_report(root: Path, proposal: Proposal, *,
+                       creatable: Iterable[str] = ()) -> tuple[dict[str, str], list[str]]:
+    """``({path: new_content}, paths created from a block whose SEARCH was not empty)``.  Nothing is written.
+
+    A block for a file that does not exist must have an empty SEARCH.  One exception, opt-in, for the
+    guided junior loop (``docs/junior_pr_loops/PREREG_LOOP1_AMENDMENT_4.md``): such a block with a
+    non-empty SEARCH is read as the creation of the file, with REPLACE as its whole content, when the
+    file is in ``creatable`` (the task's allowed files), the block is the only one for that file in the
+    proposal and its REPLACE is not blank.  The path is then returned in the second list.  Every other
+    case is refused as before.  The diff policy (:func:`validate_diff`) is not touched by this rule."""
     root = root.resolve()
+    may_create = {str(PurePosixPath(p)) for p in creatable}
+    blocks = Counter(str(PurePosixPath(e.path)) for e in proposal.edits)
     new: dict[str, str] = {}
+    created: list[str] = []
     for edit in proposal.edits:
         rel = check_rel_path(edit.path)
         check_path_policy(rel)
@@ -407,17 +426,26 @@ def apply_edits(root: Path, proposal: Proposal) -> dict[str, str]:
             current = None  # new file
         if current is None:
             if edit.search.strip():
-                raise PolicyViolation(f"SEARCH text given for a file that does not exist: {rel}")
+                if not may_create:
+                    raise PolicyViolation(f"SEARCH text given for a file that does not exist: {rel}")
+                why = ("it is not a file the task allows" if rel not in may_create else
+                       f"the answer has {blocks[rel]} blocks for it" if blocks[rel] != 1 else
+                       "its REPLACE is empty" if not edit.replace.strip() else "")
+                if why:
+                    raise PolicyViolation(f"SEARCH text given for a file that does not exist: {rel} ({why}; to create "
+                                          "a file, leave SEARCH empty and put the whole file in REPLACE)")
+                created.append(rel)
             updated = edit.replace if edit.replace.endswith("\n") else edit.replace + "\n"
         elif not edit.search.strip():
             raise PolicyViolation(f"empty SEARCH for existing file {rel} (would overwrite it)")
         else:
-            updated = _replace_once(current, edit.search, edit.replace, rel)
+            updated = _replace_once(current, edit.search, edit.replace, rel, edited=rel in new)
         new[rel] = updated
-    return new
+    return new, created
 
 
-def _replace_once(content: str, search: str, replace: str, rel: str) -> str:
+def _replace_once(content: str, search: str, replace: str, rel: str, *, edited: bool = False) -> str:
+    """``edited``: an earlier block of the same answer already changed the file."""
     count = content.count(search)
     if count == 1:
         return content.replace(search, replace, 1)
@@ -429,8 +457,13 @@ def _replace_once(content: str, search: str, replace: str, rel: str) -> str:
     norm = [ln.rstrip() for ln in lines]
     s_norm = [ln.rstrip() for ln in s_lines]
     hits = [i for i in range(len(lines) - len(s_lines) + 1) if norm[i:i + len(s_lines)] == s_norm]
-    if len(hits) != 1:
-        raise PolicyViolation(f"SEARCH text not found exactly once in {rel}")
+    if len(hits) > 1:
+        raise PolicyViolation(f"SEARCH text is not unique in {rel} ({len(hits)} matches up to trailing whitespace)")
+    if not hits:
+        where = ("the file as left by the earlier blocks of this answer" if edited else
+                 "the original file as shown in the prompt")
+        raise PolicyViolation(f"SEARCH text not found in {rel}: the text is not in {where} (SEARCH must copy "
+                              "that file exactly, never text of an earlier answer)")
     i = hits[0]
     return "\n".join(lines[:i] + replace.split("\n") + lines[i + len(s_lines):])
 

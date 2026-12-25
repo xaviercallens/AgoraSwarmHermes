@@ -7,6 +7,8 @@ This page is for the session that operates a loop. The runner and its commands a
 The rules of loop 1 are in [PREREG_LOOP1.md](PREREG_LOOP1.md); Amendment 2 (d) holds the policies of this page.
 Amendment 3 (the cross-repository validation run before the freeze, and the loop-1 sets drawn with a seed) is its
 own file, `PREREG_LOOP1_AMENDMENT_3.md`, with `loop1_sets.json` (pull request #46).
+Amendment 4 (`PREREG_LOOP1_AMENDMENT_4.md`): the harness fixes after the cross-repository run (edit rules, create
+rule, `--public-names-file`); loop 1 is frozen from the commit that holds it, and its 130 records pass `selfcheck` again.
 
 - Code: `src/agora_control/junior_loop_supervisor.py` (state machine, no subprocess),
   `src/agora_control/junior_loop_review_queue.py` (review packets and verdicts),

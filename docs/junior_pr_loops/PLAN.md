@@ -127,6 +127,8 @@ a dry run of 5 simple PR tasks on a single specialisation comes before the loop.
 
 If the harness changes after the dry run, the change is written down before the pilot: which files,
 which settings, and why. `report --dryrun-receipt` lists the files and settings that differ.
+The harness fixes after the cross-repository validation run (edit rules, create rule, private names inside public
+names; loop 1 is frozen from the commit that holds them) are in [PREREG_LOOP1_AMENDMENT_4.md](PREREG_LOOP1_AMENDMENT_4.md).
 
 ## One loop, step by step
 

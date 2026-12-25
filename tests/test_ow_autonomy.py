@@ -248,6 +248,65 @@ def test_apply_refusals(tmp_path, files, edit, match):
         ow.apply_edits(tmp_path, ow.Proposal("t", "r", [ow.Edit(*edit)]))
 
 
+PLACEHOLDER = "(this file does not exist yet: create it with an empty SEARCH section)"  # what the junior copied
+
+
+def test_create_rule_is_opt_in_and_narrow(tmp_path):
+    """Amendment 4 (a) of the junior loop: a non-empty SEARCH for a missing file is a create only for an allowed
+    file, as the only block for it, with a REPLACE that is not blank.  The night waves (no ``creatable``) keep refusing."""
+    (tmp_path / "calc.py").write_text("def sub(a, b):\n    return a - b\n")
+    full = "from calc import sub\n\n\ndef test_sub():\n    assert sub(5, 3) == 2"
+    allowed = ("calc.py", "tests/test_sub.py")
+
+    def prop(*edits):
+        return ow.Proposal("t", "r", [ow.Edit(*e) for e in edits])
+
+    # empty SEARCH: the plain create, never flagged
+    assert ow.apply_edits_report(tmp_path, prop(("tests/test_sub.py", "", full)), creatable=allowed) == \
+        ({"tests/test_sub.py": full + "\n"}, [])
+    # non-empty SEARCH for an allowed new file: accepted, REPLACE is the whole file, flagged
+    new, created = ow.apply_edits_report(tmp_path, prop(("calc.py", "return a - b", "return a - b  # sub"),
+                                                        ("./tests/test_sub.py", PLACEHOLDER, full)), creatable=allowed)
+    assert new == {"calc.py": "def sub(a, b):\n    return a - b  # sub\n", "tests/test_sub.py": full + "\n"}
+    assert created == ["tests/test_sub.py"]
+    # the same block without the opt-in (night waves): refused with the old message, unchanged
+    with pytest.raises(ow.PolicyViolation, match=r"^SEARCH text given for a file that does not exist: tests/test_sub.py$"):
+        ow.apply_edits(tmp_path, prop(("tests/test_sub.py", PLACEHOLDER, full)))
+    # a file the task does not allow: refused
+    with pytest.raises(ow.PolicyViolation, match="does not exist: tests/test_other.py .it is not a file the task allows"):
+        ow.apply_edits_report(tmp_path, prop(("tests/test_other.py", PLACEHOLDER, full)), creatable=allowed)
+    # two blocks for the missing file (also when the paths only differ in spelling): refused
+    for second in ("tests/test_sub.py", "tests//test_sub.py"):
+        with pytest.raises(ow.PolicyViolation, match="the answer has 2 blocks for it"):
+            ow.apply_edits_report(tmp_path, prop(("tests/test_sub.py", PLACEHOLDER, full), (second, "assert", "assert 1")),
+                                  creatable=allowed)
+    # an empty-SEARCH create followed by an edit of the new file: as before, not flagged
+    new, created = ow.apply_edits_report(tmp_path, prop(("tests/test_sub.py", "", full), ("tests/test_sub.py", "== 2", "== 2  # ok")),
+                                         creatable=allowed)
+    assert new["tests/test_sub.py"].endswith("== 2  # ok\n") and created == []
+    # a blank REPLACE: refused
+    with pytest.raises(ow.PolicyViolation, match="its REPLACE is empty"):
+        ow.apply_edits_report(tmp_path, prop(("tests/test_sub.py", PLACEHOLDER, "  \n")), creatable=allowed)
+    # the rule never reaches the path policy: a CI file stays refused
+    with pytest.raises(ow.PolicyViolation, match="CI"):
+        ow.apply_edits_report(tmp_path, prop((".github/workflows/x.yml", "on: push", "on: pull_request")),
+                              creatable=(".github/workflows/x.yml",))
+
+
+def test_search_from_an_earlier_answer_is_refused_with_a_clear_message(tmp_path):
+    (tmp_path / "T.lean").write_text("theorem a : 1 = 1 := rfl\n\nend X\n")
+    earlier = "example : 2 = 2 := rfl\n\nend X"  # text the junior's earlier answer added, never in the file
+    with pytest.raises(ow.PolicyViolation, match=r"not found in T.lean: the text is not in the original file as shown in "
+                                                 r"the prompt .SEARCH must copy that file exactly, never text of an earlier answer"):
+        ow.apply_edits(tmp_path, ow.Proposal("t", "r", [ow.Edit("T.lean", earlier, "example : 3 = 3 := rfl\n\nend X")]))
+    chained = [ow.Edit("T.lean", "end X", "end Y"), ow.Edit("T.lean", "end X", "end Z")]
+    with pytest.raises(ow.PolicyViolation, match="not in the file as left by the earlier blocks of this answer"):
+        ow.apply_edits(tmp_path, ow.Proposal("t", "r", chained))
+    (tmp_path / "w.md").write_text("a  \nb\na\nb\n")
+    with pytest.raises(ow.PolicyViolation, match=r"not unique in w.md \(2 matches up to trailing whitespace\)"):
+        ow.apply_edits(tmp_path, ow.Proposal("t", "r", [ow.Edit("w.md", "a \nb", "c")]))
+
+
 def test_apply_refuses_symlink_binary_and_dirs(tmp_path):
     (tmp_path / "real.md").write_text("x\n")
     (tmp_path / "link.md").symlink_to(tmp_path / "real.md")
