@@ -18,7 +18,10 @@ This module holds what needs no subprocess, so it is unit tested with a fake mod
 * candidate selection (a judge score only orders candidates that already passed);
 * reviews, task outcomes, the metrics with Wilson 95 % intervals, the kill criteria;
 * the text of a PR, with a fail-closed check that it holds no VM path, home path, e-mail
-  address, secret or private name;
+  address, secret or private name (a private name that stands only inside a public repository name,
+  such as the target repository's own, is not a leak: :func:`private_name_hits`);
+* the edit rules the junior is told (:data:`EDIT_RULES`) and the record of the create rule
+  (:func:`apply_passed_gate`), both from Amendment 4 of the loop-1 pre-registration;
 * the conditions under which the frontier session may merge a loop PR;
 * the training export (split by task cluster, anchor tasks never exported) and the seal;
 * the agreement control (owner decision of 25 Dec 2026, the agreement step of GWAYA): the draws that
@@ -67,8 +70,9 @@ NUM_PREDICT = 2048
 NUM_CTX = 8192
 PROMPT_MARGIN_TOKENS = 344  # prompt budget = 8192 - 2048 - 344 = 5800 estimated tokens
 # Room a first-attempt prompt must leave for the correction round: the cut copy of the first answer
-# (1200 characters), the feedback (2000), the gates' summary (about 1250) and the fixed text.
-CORRECTION_RESERVE_TOKENS = 1650
+# (1200 characters), the feedback (2000), the gates' summary (about 1250) and the fixed text.  1650 until
+# Amendment 4 (the correction round repeats the edit rules: its largest addition grew from 1576 to 1703 tokens).
+CORRECTION_RESERVE_TOKENS = 1800
 PREVIOUS_ANSWER_CHARS = 1200
 DEFAULT_TEMPERATURES = (0.2, 0.7, 0.7)
 SEED_BASE = 20261224
@@ -763,6 +767,14 @@ def check_feedback(task: Task, feedback: str) -> None:
 
 # --- prompt ------------------------------------------------------------------------------
 
+# The two edit-format rules (Amendment 4 of the loop-1 pre-registration, after the cross-repository run of
+# 25 Dec 2026): in the system prompt, in every task prompt, and again right before the reviewer's feedback.
+RULE_SEARCH_ORIGINAL = ("SEARCH must copy text of the ORIGINAL file as shown in this prompt, never text of an "
+                        "earlier answer.")
+RULE_CREATE_FILE = "To create a new file, leave SEARCH empty and put the whole file in REPLACE."
+EDIT_RULE_LINES = f"- {RULE_SEARCH_ORIGINAL}\n- {RULE_CREATE_FILE}\n"
+EDIT_RULES = "Edit rules:\n" + EDIT_RULE_LINES
+
 JUNIOR_SYSTEM_PROMPT = (
     "You are a junior software maintainer. A senior reviewer gives you one small, precise task on "
     "an open-source repository. Do exactly that task and nothing else. "
@@ -771,6 +783,7 @@ JUNIOR_SYSTEM_PROMPT = (
     "files; never delete or rename a file; never invent functions or APIs that you have not seen in "
     "the files shown to you. You cannot run code. In RATIONALE, describe only what your edit really "
     "changes: a description that does not match the edit makes the work useless. "
+    f"Edit rules: {RULE_SEARCH_ORIGINAL} {RULE_CREATE_FILE} "
     "Be precise and conservative."
 )
 
@@ -793,10 +806,12 @@ def prompt_paths(task: Task) -> list[ContextFile]:
 
 
 def show_file(path: str, content: str | None, ranges: Sequence[Any] | None = None) -> str:
-    """One block per line range (``ranges`` is one ``(start, end)`` pair or several), or the whole file."""
+    """One block per line range (``ranges`` is one ``(start, end)`` pair or several), or the whole file.
+
+    A file that does not exist gets one line and no FILE block: in the cross-repository run of 25 Dec 2026
+    the junior copied a note written inside such a block into SEARCH, as if it were the file's text."""
     if content is None:
-        return (f"=== FILE: {path} ===\n(this file does not exist yet: create it with an empty SEARCH section)\n"
-                "=== END FILE ===")
+        return f"{path}: this file does not exist yet, there is no text to copy into SEARCH. {RULE_CREATE_FILE}"
     rows = content.splitlines()
     pairs = [tuple(ranges)] if ranges and isinstance(ranges[0], int) else [tuple(r) for r in ranges or ()]
     if not pairs or (len(pairs) == 1 and pairs[0][0] == 1 and pairs[0][1] >= len(rows)):
@@ -813,7 +828,8 @@ def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correct
                 *, with_previous: bool = True) -> str:
     """The user prompt.  The acceptance check appears only when the task marks it visible."""
     allowed = "\n".join(
-        f"- {p}" + ("" if files.get(p) is not None else " (does not exist yet: create it)") for p in task.allowed_files)
+        f"- {p}" + ("" if files.get(p) is not None else " (does not exist yet: create it with an empty SEARCH)")
+        for p in task.allowed_files)
     shown = "\n\n".join(show_file(c.path, files.get(c.path), c.ranges) for c in prompt_paths(task))
     parts = [
         f"Repository: {task.repo}\nTask {task.id} ({task.category}, {task.specialisation})\n",
@@ -829,13 +845,17 @@ def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correct
         prev = ""
         if with_previous and correction.previous_answer.strip():
             cut = correction.previous_answer.strip()[:PREVIOUS_ANSWER_CHARS]
-            prev = f"Your first answer (it may be cut here):\n-----\n{cut}\n-----\n\n"
+            prev = ("Here is your previous answer (NOT the current file content); it may be cut here:\n"
+                    f"-----\n{cut}\n-----\n\n")
         parts.append(
-            "This is your second and last try. Your first answer was not accepted.\n\n" + prev
+            "This is your second and last try. Your first answer was not accepted and it was NOT applied: "
+            "the files shown above are the original files.\n\n" + prev
             + f"What the automatic checks said:\n{correction.mechanical.strip() or '(nothing)'}\n\n"
+            + "Before the feedback, the edit rules again:\n" + EDIT_RULE_LINES + "\n"
             + f"Feedback from the senior reviewer:\n-----\n{correction.feedback.strip()}\n-----\n"
-            + "Read the feedback, fix the problem and answer again in the same format.\n")
-    parts.append("Implement the task.\n" + ow.EDIT_FORMAT)
+            + "Read the feedback, fix the problem and answer again in the same format, as a complete answer "
+              "on the original files.\n")
+    parts.append("Implement the task.\n" + EDIT_RULES + ow.EDIT_FORMAT)
     return "\n".join(parts)
 
 
@@ -903,6 +923,26 @@ def gate(name: str, status: str, detail: str = "", **extra: Any) -> dict[str, An
     if name not in GATES or status not in ("passed", "failed", "not_applicable", "not_run"):
         raise ValueError(f"bad gate record {name!r} / {status!r}")
     return {"gate": name, "status": status, "detail": detail[:600], **extra}
+
+
+def apply_passed_gate(created: Sequence[str] | None) -> dict[str, Any]:
+    """The ``apply`` record of an edit that applied.  ``created``: the files the create rule of Amendment 4 (a)
+    made from a block whose SEARCH was not empty (``None`` for a unified diff, which that rule does not touch)."""
+    if created is None:
+        return gate("apply", "passed")
+    if not created:
+        return gate("apply", "passed", created_from_nonempty_search=False)
+    return gate("apply", "passed", f"created {', '.join(created)} from a block whose SEARCH was not empty: REPLACE "
+                                   "taken as the whole file (create rule, Amendment 4)",
+                created_from_nonempty_search=True, created_files=list(created))
+
+
+def create_rule_block(draws: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Draws whose edit went through the create rule of Amendment 4 (a), and how many of them passed every gate."""
+    flagged = [d for d in draws if any(g.get("gate") == "apply" and g.get("created_from_nonempty_search")
+                                       for g in d.get("gates", []))]
+    return {"draws": len(flagged), "passed": sum(1 for d in flagged if d.get("passed")),
+            "by_draw": sorted(f"{d.get('task_id')}/a{d.get('attempt')}-c{d.get('candidate')}" for d in flagged)}
 
 
 def required_gates(task: Task) -> tuple[str, ...]:
@@ -1504,11 +1544,49 @@ def redact_public(text: str, roots: Iterable[str] = ()) -> str:
     return scrub_text(text).scrubbed_text
 
 
-def public_text_violations(text: str, forbidden: Iterable[str] = ()) -> list[str]:
+_NAME_CHARS = "A-Za-z0-9_-"  # a name token: a run of letters, digits, '-' and '_'
+
+
+def repo_public_names(repos: Iterable[str]) -> list[str]:
+    """The public names of repositories: ``owner/name`` and the bare ``name`` of each (or the bare name given)."""
+    out: list[str] = []
+    for repo in repos:
+        r = repo.strip()
+        for n in (r, r.rsplit("/", 1)[-1]) if "/" in r else (r,):
+            if n and n not in out:
+                out.append(n)
+    return out
+
+
+def private_name_hits(text: str, name: str, public: Iterable[str] = ()) -> int:
+    """Occurrences of the private ``name`` in ``text`` that count as a leak (Amendment 4 (b)).
+
+    The private name is found as before: case-insensitive, as a plain substring, so a private name glued
+    to other words is still found.  An occurrence is ignored only when it lies wholly inside an occurrence
+    of a public name (a public repository name) that stands on token boundaries, that is, that is neither
+    preceded nor followed by a letter, a digit, '-' or '_'.  A public name equal to the private name
+    exempts nothing."""
+    low, tok = text.lower(), name.strip().lower()
+    if len(tok) < 3:
+        return 0
+    spans = [m.span() for p in {q.strip().lower() for q in public}
+             if len(p) >= 3 and p != tok and tok in p
+             for m in re.finditer(rf"(?<![{_NAME_CHARS}]){re.escape(p)}(?![{_NAME_CHARS}])", low)]
+    hits, at = 0, low.find(tok)
+    while at != -1:
+        if not any(a <= at and at + len(tok) <= b for a, b in spans):
+            hits += 1
+        at = low.find(tok, at + 1)
+    return hits
+
+
+def public_text_violations(text: str, forbidden: Iterable[str] = (), *, public: Iterable[str] = ()) -> list[str]:
     """Reasons why ``text`` may not go into a public PR.  Empty list = safe.
 
     ``forbidden`` holds names that must never be published (private repository names, the host
-    name, the VM user).  They are reported by position, never echoed.
+    name, the VM user).  They are reported by position, never echoed.  ``public`` holds public names
+    (the target repository's own name, the names of ``--public-names-file``): an occurrence of a
+    forbidden name that lies inside one of them is not a leak (:func:`private_name_hits`).
     """
     plain = text.replace(ZWSP, "")
     out: list[str] = []
@@ -1517,15 +1595,15 @@ def public_text_violations(text: str, forbidden: Iterable[str] = ()) -> list[str
     if _EMAIL_RE.search(plain):
         out.append("email_address")
     out += [f"secret:{name}" for name in scan_secrets(plain)]
-    low = plain.lower()
-    out += [f"forbidden_name#{i}" for i, tok in enumerate(forbidden)
-            if len(tok.strip()) >= 3 and tok.strip().lower() in low]
+    public = list(public)
+    out += [f"forbidden_name#{i}" for i, tok in enumerate(forbidden) if private_name_hits(plain, tok, public)]
     return out
 
 
-def diff_public_violations(diff_text: str, forbidden: Iterable[str] = ()) -> list[str]:
+def diff_public_violations(diff_text: str, forbidden: Iterable[str] = (), *, public: Iterable[str] = ()) -> list[str]:
     """Same check on the lines a diff adds.  A match that already stands in a removed line of the
-    same diff is the repository's own text being edited, not a new leak."""
+    same diff is the repository's own text being edited, not a new leak; a match inside a public name
+    counts in neither the added nor the removed lines."""
     added: list[str] = []
     removed: list[str] = []
     in_hunk = False
@@ -1540,13 +1618,15 @@ def diff_public_violations(diff_text: str, forbidden: Iterable[str] = ()) -> lis
             removed.append(line[1:])
     old = "\n".join(removed)
     names = [t.strip() for t in forbidden]
+    public = list(public)
+    in_old = [private_name_hits(old, tok, public) > 0 for tok in names]
     out: set[str] = set()
     for line in added:
         for label, pattern in (("vm_or_home_path", _VM_PATH_RE), ("email_address", _EMAIL_RE)):
             if any(m.group(0) not in old for m in pattern.finditer(line)):
                 out.add(label)
         for i, tok in enumerate(names):
-            if len(tok) >= 3 and tok.lower() in line.lower() and tok.lower() not in old.lower():
+            if not in_old[i] and private_name_hits(line, tok, public):
                 out.add(f"forbidden_name#{i}")
     return sorted(out)
 

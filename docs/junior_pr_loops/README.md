@@ -100,7 +100,7 @@ repository must still say so in its checks.
 
 The prompt holds the guide, the context files and the allowed files. It must fit the context:
 `--num-ctx` (default 8192) minus `--num-predict` (default 2048) minus a margin gives a budget of
-5800 estimated tokens, of which 1650 are kept for the correction round. Use `context_files` with
+5800 estimated tokens, of which 1800 are kept for the correction round (1650 before Amendment 4). Use `context_files` with
 line ranges to show a part of a large file. Several ranges of one file are shown as several blocks, each with
 its own line numbers. `selfcheck` reports a task whose prompt is too large, and a range that starts after the last line.
 
@@ -268,6 +268,8 @@ Written by the loop supervisor, when one watches the run ([OPERATIONS.md](OPERAT
 - The sandbox copies the whole tree for every draw that reaches the checks. A large repository makes this slow.
 - The public-text check knows machine paths, e-mail addresses, the secret patterns of
   `agora_control.scrubber`, the host name, the VM user and the names in `--private-names-file`. It knows nothing else.
+  A private name that stands only inside a public repository name (the task's own, or one of `--public-names-file`)
+  is not refused (Amendment 4 (b)).
 - GitHub has not been asked whether it accepts the loop's commits with an empty e-mail field.
   `prs --commit-email` gives a fallback. An address given there is published.
 - The merge command was tested against a fake `gh` only.

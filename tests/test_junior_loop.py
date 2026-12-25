@@ -319,7 +319,10 @@ def test_prompt_hides_the_acceptance_check_unless_visible():
     p = jl.task_prompt(t, files)
     assert "ACCEPTANCE_SECRET_LINE" not in p and "acceptance check" not in p
     assert "=== FILE: calc.py (lines 2-3 of 4) ===\n    return a + b\ndef sub(a, b):" in p
-    assert "- tests/test_sub.py (does not exist yet: create it)" in p and "empty SEARCH section" in p
+    assert "- tests/test_sub.py (does not exist yet: create it with an empty SEARCH)" in p and "empty SEARCH section" in p
+    # a file that does not exist gets one line and no FILE block: nothing in it looks like text to copy into SEARCH
+    assert "=== FILE: tests/test_sub.py" not in p and "(this file does not exist yet" not in p
+    assert "tests/test_sub.py: this file does not exist yet, there is no text to copy into SEARCH." in p
     assert "Add a test for sub() in calc.py." in p and p.rstrip().endswith("Keep the total change under 100 lines.")
     assert [c.path for c in jl.prompt_paths(t)] == ["calc.py", "tests/test_sub.py"]
     row = mutation_row()
@@ -338,7 +341,8 @@ def test_correction_prompt_and_budget():
     p = jl.task_prompt(t, files, corr)
     assert "second and last try" in p and "Copy the line exactly" in p and "Gate 'apply' failed" in p
     assert "y" * 1190 in p and "y" * 1300 not in p  # the first answer is cut
-    assert "Your first answer (it may be cut here)" in p
+    assert "your previous answer (NOT the current file content); it may be cut here:" in p
+    assert "it was NOT applied: the files shown above are the original files" in p
     assert "it may be cut here" not in jl.task_prompt(t, files, corr, with_previous=False)
     assert "(nothing)" in jl.task_prompt(t, files, jl.Correction("", "", "fb"))
     ok = jl.build_prompt(t, files)
@@ -346,11 +350,37 @@ def test_correction_prompt_and_budget():
     assert ok["fits"] and ok["budget_tokens"] == 8192 - 2048 - 344 == 5800 and len(ok["prompt_sha256"]) == 64
     assert ok["estimated_tokens"] == jl.estimate_tokens(jl.JUNIOR_SYSTEM_PROMPT) + jl.estimate_tokens(ok["prompt"])
     # a correction that does not fit first drops the copy of the first answer
-    tight = jl.build_prompt(t, files, corr, num_ctx=jl.NUM_PREDICT + jl.PROMPT_MARGIN_TOKENS + ok["estimated_tokens"] + 150)
+    tight = jl.build_prompt(t, files, corr, num_ctx=jl.NUM_PREDICT + jl.PROMPT_MARGIN_TOKENS + ok["estimated_tokens"] + 260)
     assert tight["dropped_previous_answer"] and tight["fits"] and "it may be cut here" not in tight["prompt"]
     big = jl.build_prompt(t, {"README.md": "x" * 20000})
     assert not big["fits"] and big["estimated_tokens"] > big["budget_tokens"]
     assert jl.build_prompt(t, {"README.md": "x" * 20000}, num_ctx=16384)["fits"]  # the context is a parameter
+
+
+def test_edit_rules_are_in_the_system_prompt_every_task_prompt_and_before_the_feedback():
+    rules = (jl.RULE_SEARCH_ORIGINAL, jl.RULE_CREATE_FILE)
+    assert rules == ("SEARCH must copy text of the ORIGINAL file as shown in this prompt, never text of an earlier answer.",
+                     "To create a new file, leave SEARCH empty and put the whole file in REPLACE.")
+    assert all(r in jl.JUNIOR_SYSTEM_PROMPT for r in rules)
+    t = jl.parse_task(task_row())
+    files = {"README.md": "# Proj\nHello teh world\n"}
+    first = jl.task_prompt(t, files)
+    assert all(first.count(r) == 1 for r in rules) and first.index(jl.EDIT_RULES) < first.index("Answer in EXACTLY")
+    corr = jl.Correction(previous_answer="TITLE: x\nFILE: README.md\n<<<<<<< SEARCH\nHello the world\n=======\nHi\n"
+                                         ">>>>>>> REPLACE", mechanical="Gate 'apply' failed: SEARCH text not found",
+                         feedback="Keep the greeting, fix the typo only.")
+    for with_previous in (True, False):
+        second = jl.task_prompt(t, files, corr, with_previous=with_previous)
+        assert all(second.count(r) == 2 for r in rules)  # once right before the feedback, once with the format
+        feedback_at = second.index("Feedback from the senior reviewer")
+        again = second.index("Before the feedback, the edit rules again:")
+        assert second.index("What the automatic checks said") < again < feedback_at
+        assert all(again < second.index(r, again) < feedback_at for r in rules)
+    # the previous answer is labelled, and it comes after the original file, never in its place
+    second = jl.task_prompt(t, files, corr)
+    label = second.index("your previous answer (NOT the current file content")
+    assert second.index("=== FILE: README.md ===\n# Proj\nHello teh world\n=== END FILE ===") < label
+    assert second.index("Hello the world") > label
 
 
 def test_first_prompt_keeps_room_for_the_largest_correction_round():
@@ -693,6 +723,49 @@ def test_diff_public_check_ignores_text_the_repository_already_had():
     assert jl.diff_public_violations(diff(["Secret-Repo-X"], ["secret-repo-x again"]), ["secret-repo-x"]) == []
 
 
+PRIVATE = "Foo-Bar-Baz"            # synthetic: a private repository name ...
+PUBLIC = "own/Foo-Bar-Baz-Qux"     # ... that is a substring of the name of a public target repository
+
+
+def test_private_name_inside_the_target_repositorys_own_public_name_is_not_a_leak():
+    public = jl.repo_public_names([PUBLIC])
+    assert public == ["own/Foo-Bar-Baz-Qux", "Foo-Bar-Baz-Qux"] and jl.repo_public_names(["solo", "solo"]) == ["solo"]
+    text = ("Fix in own/Foo-Bar-Baz-Qux: see https://github.com/own/foo-bar-baz-qux/pull/3 and the "
+            "Foo-Bar-Baz-Qux README (`Foo-Bar-Baz-Qux.git`).")
+    assert jl.public_text_violations(text, [PRIVATE]) == ["forbidden_name#0"]       # without the public name: refused
+    assert jl.public_text_violations(text, [PRIVATE], public=public) == []          # every hit inside the public name
+    assert jl.private_name_hits(text, PRIVATE, public) == 0 and jl.private_name_hits(text, PRIVATE) == 4
+    # a standalone private name still refuses, even next to the public name
+    for bad in ("Same fix as in Foo-Bar-Baz.", "foo-bar-baz", f"{PUBLIC} and Foo-Bar-Baz", "Foo-Bar-Baz/Qux"):
+        assert jl.public_text_violations(bad, [PRIVATE], public=public) == ["forbidden_name#0"], bad
+    # glued to other words: still refused (the private name is found as a substring, the public one on token bounds)
+    for glued in ("xFoo-Bar-Baz", "Foo-Bar-Baz_notes", "Foo-Bar-Baz-Quxx", "Foo-Bar-Baz-Qux-notes", "my-Foo-Bar-Baz-Qux",
+                  "Foo-Bar-Baz-Qux2"):
+        assert jl.public_text_violations(glued, [PRIVATE], public=public) == ["forbidden_name#0"], glued
+    # a public name equal to the private name exempts nothing; a short or empty public name is ignored
+    assert jl.public_text_violations("Foo-Bar-Baz", [PRIVATE], public=["foo-bar-baz", "Fo", ""]) == ["forbidden_name#0"]
+    # the bare name of a public repository given with its owner also counts, and other names are still checked
+    assert jl.public_text_violations("Foo-Bar-Baz-Qux on node-seven", [PRIVATE, "node-seven"], public=public) == \
+        ["forbidden_name#1"]
+
+
+def test_diff_check_with_public_names():
+    def diff(removed, added):
+        body = "".join(f"-{x}\n" for x in removed) + "".join(f"+{x}\n" for x in added)
+        return f"diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1,2 +1,2 @@\n{body}"
+
+    public = jl.repo_public_names([PUBLIC])
+    assert jl.diff_public_violations(diff(["x"], ["Clone own/Foo-Bar-Baz-Qux first."]), [PRIVATE], public=public) == []
+    assert jl.diff_public_violations(diff(["x"], ["As in Foo-Bar-Baz."]), [PRIVATE], public=public) == ["forbidden_name#0"]
+    # a removed line that holds the public name does not excuse a new standalone private name
+    assert jl.diff_public_violations(diff(["See Foo-Bar-Baz-Qux."], ["See Foo-Bar-Baz."]), [PRIVATE], public=public) == \
+        ["forbidden_name#0"]
+    # without public names the old rule holds: a removed line that holds the private name excuses the added one
+    assert jl.diff_public_violations(diff(["See Foo-Bar-Baz-Qux."], ["See Foo-Bar-Baz."]), [PRIVATE]) == []
+    # a standalone private name already in a removed line is the repository's own text, as before
+    assert jl.diff_public_violations(diff(["As in Foo-Bar-Baz."], ["Like Foo-Bar-Baz."]), [PRIVATE], public=public) == []
+
+
 # ------------------------------------------------------------------ PR text
 
 def _body(producer, task=None, **over):
@@ -941,8 +1014,12 @@ def test_docs_state_the_frozen_numbers_and_the_example_file_is_valid():
     assert f"a code fence longer than **{jl.MAX_FEEDBACK_FENCE_LINES} lines**" in rubric
     budget = jl.NUM_CTX - jl.NUM_PREDICT - jl.PROMPT_MARGIN_TOKENS
     assert f"{jl.NUM_CTX} − {jl.NUM_PREDICT} − {jl.PROMPT_MARGIN_TOKENS} = {budget}" in prereg
-    assert f"| room kept for the correction round | {jl.CORRECTION_RESERVE_TOKENS} tokens" in prereg
-    assert f"at most {budget - jl.CORRECTION_RESERVE_TOKENS} estimated tokens" in prereg
+    # the room kept for the correction round was 1650 tokens in section 2; Amendment 4 sets the value the code uses
+    assert "| room kept for the correction round | 1650 tokens" in prereg
+    amend4 = (docs / "PREREG_LOOP1_AMENDMENT_4.md").read_text()
+    assert f"room kept for the correction round: **{jl.CORRECTION_RESERVE_TOKENS} tokens**" in amend4
+    assert f"at most **{budget - jl.CORRECTION_RESERVE_TOKENS} estimated tokens**" in amend4
+    assert jl.RULE_SEARCH_ORIGINAL in amend4 and jl.RULE_CREATE_FILE in amend4
     assert "| 8192 | 7,032 tokens | 6,465 MiB | 8,447 MiB | 875 tokens/s | 29.9 tokens/s |" in prereg
     assert f"{jl.SEED_BASE} + candidate index" in prereg and "**≥ 10 %**" in prereg and "**≥ 20 %**" in prereg
     lo10, hi10 = jl.wilson(10, 100)
@@ -957,7 +1034,8 @@ def test_docs_state_the_frozen_numbers_and_the_example_file_is_valid():
     assert jl.DRYRUN_LABEL in prereg and jl.DRYRUN_LABEL in plan and "--include-dryrun" in plan
     assert "dry run, then pilot, then the other 90" in plan.lower()
     assert f"{jl.MAX_LOOP_PRS} PRs per loop, {jl.MAX_REPO_PRS} per repository" in plan
-    for name in ("PLAN.md", "PREREG_LOOP1.md", "TRAINING_PROTOCOL.md", "REVIEW_RUBRIC.md", "README.md"):
+    for name in ("PLAN.md", "PREREG_LOOP1.md", "TRAINING_PROTOCOL.md", "REVIEW_RUBRIC.md", "README.md",
+                 "PREREG_LOOP1_AMENDMENT_4.md"):
         assert jl.public_text_violations((docs / name).read_text().replace("/mnt/disks/disk-socrateai-local-1", "")) == [], name
 
 

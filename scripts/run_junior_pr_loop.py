@@ -182,6 +182,10 @@ class Loop:
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
+        for flag in ("private_names_file", "public_names_file"):  # said before anything is cloned, drawn or pushed
+            f = getattr(args, flag, None)
+            if f and not Path(f).is_file():
+                raise Refused(f"--{flag.replace('_', '-')} {f} does not exist")
         self.run_dir = run_dir_for(args)
         lock = read_json(self.run_dir / "tasks.lock.json")
         if lock is None:
@@ -371,10 +375,18 @@ class Loop:
         names = [n for n in (socket.gethostname(), getpass.getuser()) if len(n) >= 8]  # "root", "runner": not identifying
         f = getattr(self.args, "private_names_file", None)
         if f:
-            if not Path(f).is_file():
-                raise Refused(f"--private-names-file {f} does not exist")
             names += [x.strip() for x in Path(f).read_text().splitlines() if x.strip()]
         return names
+
+    def public_names(self, task: jl.Task) -> list[str]:
+        """Public names a private name may stand inside (Amendment 4 (b)): the task's own repository
+        (``owner/name`` and ``name``) and the repositories of --public-names-file (one per line, '#' starts
+        a comment line)."""
+        repos = [task.repo]
+        f = getattr(self.args, "public_names_file", None)
+        if f:
+            repos += [x.strip() for x in Path(f).read_text().splitlines() if x.strip() and not x.strip().startswith("#")]
+        return jl.repo_public_names(repos)
 
     # ---- gates
     def materialise(self, task: jl.Task, text: str, *, kind: str = "proposal") -> dict[str, Any]:
@@ -382,6 +394,7 @@ class Loop:
         wt = self.worktree(task)
         out: dict[str, Any] = {"gates": [], "diff": "", "files": [], "title": "", "rationale": "", "wt": wt}
         gates = out["gates"]
+        created: list[str] | None = None  # files made by the create rule (a unified diff has none to make)
         if kind == "patch":
             pf = self.cache / "tmp" / f"{task.id}.patch"
             pf.parent.mkdir(parents=True, exist_ok=True)
@@ -408,7 +421,8 @@ class Loop:
                           jl.gate("policy", "failed", str(exc))]
                 return out
             try:
-                new = ow.apply_edits(wt, proposal)
+                # the create rule of Amendment 4 (a): only for the task's allowed files, flagged on the gate
+                new, created = ow.apply_edits_report(wt, proposal, creatable=task.allowed_files)
                 for rel, content in new.items():
                     (wt / rel).parent.mkdir(parents=True, exist_ok=True)
                     (wt / rel).write_text(content)
@@ -420,7 +434,7 @@ class Loop:
         if not diff.strip():
             gates.append(jl.gate("apply", "failed", "the edit changes nothing"))
             return out
-        gates.append(jl.gate("apply", "passed"))
+        gates.append(jl.apply_passed_gate(created))
         out["diff"] = diff
         out["result_classes"] = self.result_classes(task, wt)
         try:
@@ -430,7 +444,7 @@ class Loop:
             return out
         gates.append(jl.gate("policy", "passed", f"{len(stats.files)} file(s), +{stats.added} / -{stats.removed}"))
         out["files"], out["added"], out["removed"] = stats.files, stats.added, stats.removed
-        bad = jl.diff_public_violations(diff, self.forbidden_names())
+        bad = jl.diff_public_violations(diff, self.forbidden_names(), public=self.public_names(task))
         if bad:
             gates.append(jl.gate("public", "failed", f"added lines are not safe for a public repository: {bad}"))
             return out
@@ -1229,7 +1243,7 @@ def open_pr(loop: Loop, task: jl.Task, st: dict[str, Any], draw: dict[str, Any],
     producer = st["outcome"]
     rec: dict[str, Any] = {"task_id": task.id, "repo": task.repo, "producer": producer, "created_by_loop": False,
                            "pr_url": None, "pr_number": None, "merged": False}
-    forbidden = loop.forbidden_names()
+    forbidden, public = loop.forbidden_names(), loop.public_names(task)
     # integrity: the commit is rebuilt from the stored diff and must be byte-identical to it
     wt = loop.worktree(task)
     pf = loop.cache / "tmp" / f"{task.id}.pr.patch"
@@ -1244,7 +1258,7 @@ def open_pr(loop: Loop, task: jl.Task, st: dict[str, Any], draw: dict[str, Any],
     try:
         stats = ow.validate_diff(staged)
         jl.check_scope(task, stats.files)
-        bad = jl.diff_public_violations(staged, forbidden)
+        bad = jl.diff_public_violations(staged, forbidden, public=public)
         if bad:
             raise ow.PolicyViolation(f"added lines not safe for a public repository: {bad}")
     except ow.PolicyViolation as exc:
@@ -1259,7 +1273,7 @@ def open_pr(loop: Loop, task: jl.Task, st: dict[str, Any], draw: dict[str, Any],
                       junior_rationale=draw.get("rationale", ""), stats=stats, commands=draw.get("commands", []),
                       roots=loop.roots(), remote_reviewers=remote, agreement=agreement)
     message = jl.commit_message(task, producer=producer, model=model, model_digest=digest)
-    unsafe = jl.public_text_violations("\n".join([task.pr_title, body, message]), forbidden)
+    unsafe = jl.public_text_violations("\n".join([task.pr_title, body, message]), forbidden, public=public)
     if unsafe:
         return {**rec, "outcome": "refused_unsafe_text", "reason": f"PR text is not safe to publish: {unsafe}"}
     branch = jl.branch_name(task)
@@ -1617,6 +1631,8 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
                    "refused": sum(1 for r in merge_rows if r.get("decision") == "refused")},
         "prompt_tokens": jl.prompt_token_block(all_draws, num_ctx=int(cfg.get("num_ctx", jl.NUM_CTX)),
                                                num_predict=int(cfg.get("num_predict", jl.NUM_PREDICT))),
+        # the create rule of Amendment 4 (a): reported, so that its effect can be read apart from the rest
+        "create_rule": jl.create_rule_block(all_draws),
         "draws": draw_rows,
         "inputs": {name: file_sha(name) for name in ("tasks.frozen.jsonl", "selfcheck.json", "reviews_attempt1.jsonl",
                                                      "reviews_attempt2.jsonl", "reviews_merge.jsonl", "merges.jsonl",
@@ -1738,6 +1754,10 @@ class _ExactParser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
 
 
+PUBLIC_NAMES_HELP = ("public repository names (owner/name or name), one per line: a private name that stands only "
+                     "inside one of them, or inside the task's own repository name, is not refused (Amendment 4)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                 allow_abbrev=False)
@@ -1805,6 +1825,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--min-draw-seconds", type=float, default=300.0, help="do not start a draw closer than this to the hard stop")
     a.add_argument("--judge-scores", default=None, help="JSONL {task_id, attempt, candidate, score}: ranking only")
     a.add_argument("--private-names-file", default=None, help="names the 'public' gate must refuse in added lines")
+    a.add_argument("--public-names-file", default=None, help=PUBLIC_NAMES_HELP)
     a.add_argument("--no-gpu", action="store_true", help="tests only (with --fake-responses)")
     a.add_argument("--fake-responses", default=None, help="tests only: scripted fake model")
     f = sub.add_parser("frontier")
@@ -1812,10 +1833,12 @@ def build_parser() -> argparse.ArgumentParser:
     sandbox(f)
     f.add_argument("--patches", required=True, help="directory with <task id>.patch (unified diff) or <task id>.proposal")
     f.add_argument("--private-names-file", default=None, help="names the 'public' gate must refuse in added lines")
+    f.add_argument("--public-names-file", default=None, help=PUBLIC_NAMES_HELP)
     pr = sub.add_parser("prs")
     common(pr)
     pr.add_argument("--open-prs", action="store_true", help="really push branches and open PRs")
     pr.add_argument("--private-names-file", default=None, help="one name per line that must never be published")
+    pr.add_argument("--public-names-file", default=None, help=PUBLIC_NAMES_HELP)
     pr.add_argument("--max-loop-prs", type=int, default=jl.MAX_LOOP_PRS)
     pr.add_argument("--max-per-repo", type=int, default=jl.MAX_REPO_PRS)
     pr.add_argument("--max-open", type=int, default=10, help="loop PRs open at the same time per repository")

@@ -135,7 +135,8 @@ def build_packet(view: RunView, task: jl.Task, attempt: int, selection: Mapping[
     chosen = next((d for d in draws if d.get("candidate") == selected), None) if selected is not None else None
     diff = str((chosen or {}).get("diff", ""))
     prose = text.replace(diff.replace("```", "'''").rstrip(), "") if diff.strip() else text
-    bad = jl.public_text_violations(prose, names) + jl.diff_public_violations(diff, names)
+    public = jl.repo_public_names([task.repo])  # the target repository's own name is public (Amendment 4 (b))
+    bad = jl.public_text_violations(prose, names, public=public) + jl.diff_public_violations(diff, names, public=public)
     if bad:
         return {"ok": False, "reason": f"the packet is not safe to share: {sorted(set(bad))}", "packet_sha256": sha}
     data = {"schema": REVIEW_SCHEMA, "run": view.name, "loop": view.loop, "attempt": attempt, "task_id": task.id,
