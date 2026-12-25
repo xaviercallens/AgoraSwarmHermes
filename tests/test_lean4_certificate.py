@@ -111,3 +111,78 @@ def test_live_certificate_generation_verification_and_all_tamper_controls(tmp_pa
     eres = verify_lean4_certificate(ep, lean4_dir)
     assert eres.valid is False
     assert len(eres.errors) >= 6
+
+
+@pytest.mark.skipif(shutil.which("lake") is None or shutil.which("lean") is None, reason="lake/lean not installed")
+def test_cli_lean_certify_and_verify_respect_lean_dir_without_mutating_control_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    lean4_dir = repo_root / "lean4"
+
+    # Separate control root and isolated worktree sandbox
+    ctrl_dir = tmp_path / "ctrl_root"
+    ctrl_repo = ctrl_dir / "repo"
+    ctrl_lean = ctrl_repo / "lean4"
+    shutil.copytree(lean4_dir, ctrl_lean)
+
+    worktree_lean = tmp_path / "worktree_lean4"
+    shutil.copytree(lean4_dir, worktree_lean)
+
+    sentinel = b'{"sentinel":"control_root_must_stay_untouched"}\n'
+    ctrl_cert = ctrl_lean / "AGORA_SPEC_CERTIFICATE.json"
+    ctrl_cert.write_bytes(sentinel)
+
+    # Run from an unrelated cwd (no lean-toolchain in cwd) to verify cwd=lean4_dir resolution
+    unrelated_cwd = tmp_path / "unrelated_cwd"
+    unrelated_cwd.mkdir()
+    monkeypatch.chdir(unrelated_cwd)
+
+    out_cert = worktree_lean / "AGORA_SPEC_CERTIFICATE.json"
+    rc_cert = cli_main(
+        [
+            "--control-root",
+            str(ctrl_dir),
+            "lean-certify",
+            "--lean-dir",
+            str(worktree_lean),
+            "--out",
+            str(out_cert),
+        ]
+    )
+    assert rc_cert == 0
+    # Positive control: control root certificate was NOT mutated
+    assert ctrl_cert.read_bytes() == sentinel
+    cert_payload = json.loads(out_cert.read_text(encoding="utf-8"))
+    assert "4.34.0-rc2" in cert_payload["lean_version"]
+
+    # Positive control: lean-cert-verify against --lean-dir passes
+    rc_ver = cli_main(
+        [
+            "--control-root",
+            str(ctrl_dir),
+            "lean-cert-verify",
+            "--lean-dir",
+            str(worktree_lean),
+            "--cert",
+            str(out_cert),
+        ]
+    )
+    assert rc_ver == 0
+
+    # Negative control: 1-byte source tamper in worktree_lean fails verification even though control root is untouched
+    src = worktree_lean / "AgoraSpec" / "EpistemicElenchus.lean"
+    src.write_text(src.read_text(encoding="utf-8") + "\n-- worktree tamper\n", encoding="utf-8")
+    rc_bad = cli_main(
+        [
+            "--control-root",
+            str(ctrl_dir),
+            "lean-cert-verify",
+            "--lean-dir",
+            str(worktree_lean),
+            "--cert",
+            str(out_cert),
+        ]
+    )
+    assert rc_bad == 1
+
