@@ -5,6 +5,8 @@ restart of the VM, publish their state over AMCP, and let other AI coding agents
 
 This page is for the session that operates a loop. The runner and its commands are in [README.md](README.md).
 The rules of loop 1 are in [PREREG_LOOP1.md](PREREG_LOOP1.md); Amendment 2 (d) holds the policies of this page.
+Amendment 3 (the cross-repository validation run before the freeze, and the loop-1 sets drawn with a seed) is its
+own file, `PREREG_LOOP1_AMENDMENT_3.md`, with `loop1_sets.json` (pull request #46).
 
 - Code: `src/agora_control/junior_loop_supervisor.py` (state machine, no subprocess),
   `src/agora_control/junior_loop_review_queue.py` (review packets and verdicts),
@@ -256,7 +258,24 @@ The AMCP key is shared by every session that holds it, so a sender name is a cla
 advisory default this costs nothing. With the optional policy, anyone who holds the key and uses an allow-listed
 name can decide an attempt review (never a merge); that is why the policy is the owner's to turn on.
 
-## 9. Limits known today
+## 9. Open points
+
+- **Feedback rule and common idioms** (note of 25 December 2026 from the session that wrote the cross-repository
+  tasks). Feedback is refused when it holds a whole line of 25 characters or more of a hidden acceptance or
+  agreement file. That also catches idioms the hidden file shares with visible code, such as
+  `with pytest.raises(ValueError):`. The same test refuses the review packet of a candidate whose own diff holds
+  such a line, so that review stays local. Not changed here: the rule is a frozen setting of the pre-registration
+  (section 2). Proposal for an amendment: a hidden line is exempt when the junior already sees it, that is when the
+  same line stands in the prompt of that attempt (guide, context files, allowed files) or in the candidate's own
+  answer; every other hidden line stays refused. The check then needs the prompt and the draws, so it moves from
+  the review row alone to the runner, the supervisor and the review queue together, with one shared function.
+- **Stale binaries.** Every sandbox copy now gives fresh file times to the allowed files and to the mutant's file
+  (README, "File times in a sandbox copy"). Not covered: another file that differs between two base commits of
+  one repository while the copies share one Cargo target directory. A target directory per base commit would
+  close it, at the price of one more full build per base commit.
+- **Check names** are cut at 60 characters in the task file and in the PR's table (README, task-file table).
+
+## 10. Limits known today
 
 - Not run on a real loop. The units were printed and checked with `systemd-analyze verify`, not installed.
 - One tick runs one step for each run, one run after the other. A long attempt of one run delays the others.

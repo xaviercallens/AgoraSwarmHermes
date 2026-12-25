@@ -520,6 +520,13 @@ class Loop:
             if target.exists() and not (dst / d).exists():
                 (dst / d).parent.mkdir(parents=True, exist_ok=True)
                 (dst / d).symlink_to(target)
+        # rsync keeps file times, and the cached worktree keeps the time of its checkout for every file no
+        # candidate touched.  A build tool that goes by file times (cargo with the target directory the copies
+        # share, make) could then take the binary built from another tree for this one.  So every copy gives the
+        # time of the copy to the files a candidate may change and to the file the mutant changes.
+        for rel in {*task.allowed_files, *([task.mutation.path] if task.mutation is not None else [])}:
+            if (dst / rel).is_file():
+                os.utime(dst / rel, None)
 
     def sandbox_gates(self, task: jl.Task, tree_src: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Gates checks, acceptance, mutation on throw-away copies.  Returns (gates, command records)."""

@@ -424,3 +424,23 @@ of this is part of loop 1, and loop 1 claims nothing about it. Detail: [TRAINING
 | commit of the frozen checkout the launcher runs from | to fill |
 | supervisor: `prs` for loop 1 (`ask`, `open` or `skip`) (owner) | to fill |
 | supervisor: `--accept-remote-after-hours` (owner; default: not used) | to fill |
+
+## Amendment 2, addendum (25 December 2026, about 08:50 UTC, before any pilot draw)
+
+One more change of the harness, in the same pull request as Amendment 2, after a note from the session that wrote
+the cross-repository tasks. `run_junior_pr_loop.py`: every sandbox copy now gives the time of the copy to the files
+a candidate may change and to the file the mutant changes. Reason: a copy keeps file times; the cached worktree
+keeps the time of its checkout for every file no candidate touched; the Cargo target directory is shared by the
+copies of one repository. A build that goes by file times could then test a tree with the binary of another tree.
+The Rust tasks worked around it with a first check that touches the changed file. No definition, gate, rule or
+setting of this file changes.
+
+The harness fingerprint therefore differs once more from commit `bb9adfb`. The cross-repository validation run of
+Amendment 3 (its own file, `PREREG_LOOP1_AMENDMENT_3.md`, with `loop1_sets.json`) runs on commit `3be8d96`, that is
+on the harness of Amendment 2 without this change; it is outside the 100. The loop file is not frozen yet, so the
+pilot and the other 90 tasks run on one harness: the one of the commit the loop is frozen from.
+
+Left open, on purpose. The feedback rule of section 2 ("no line of a hidden acceptance file") also refuses a
+common idiom that a hidden file shares with visible code, for example `with pytest.raises(ValueError):`. Relaxing
+it changes a frozen setting and needs its own amendment; a proposal is in [OPERATIONS.md](OPERATIONS.md),
+"Open points". Until then a reviewer describes the idiom instead of quoting it.

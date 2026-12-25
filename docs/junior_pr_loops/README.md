@@ -28,7 +28,7 @@ One JSON object per line. Example with two invented tasks: [example_tasks.jsonl]
 | `allowed_files` | 1 to 5 files the junior may change. Each must be allowed by the diff policy |
 | `context_files` | optional `{path, lines}` excerpts shown to the junior, to keep the prompt small. `lines` is `[start, end]` or several ranges `[[s1, e1], [s2, e2]]` (1-based, in file order, not overlapping, at most 8) |
 | `guide` | what to change and why. No solution in it (same rule as feedback) |
-| `checks` | the repository's own checks: `{name, cmd, timeout_s}`. `cmd` is a list, not a shell line |
+| `checks` | the repository's own checks: `{name, cmd, timeout_s}`. `cmd` is a list, not a shell line. `name` is cut at 60 characters; it is the label in the PR's table of checks, so keep the first 60 characters distinct |
 | `acceptance` | `{cmd, files, visible, timeout_s, expect_base, tool_probe}`. `files` are written into the sandbox only. Hidden unless `visible: true`. `expect_base` and `tool_probe` are optional: see "The designed failure" below |
 | `mutation` | needed for `tests`: `{path, search, replace}`, a seeded mutant of the code under test. `path` may be an allowed file: see "Controls in the file of the code under test" below |
 | `pr_title`, `pr_body` | written by the frontier. The runner adds who produced the change, the checks and the contract |
@@ -89,6 +89,14 @@ selection record; the groups are the connected components of "agree". `selfcheck
 against a copy of itself, where it must exit 0, and refuses a task whose command is not an executable.
 The command and its files are hidden like the acceptance check: never in a prompt, a review file or a PR, and
 feedback that quotes one of their lines (25 characters or more) is refused.
+
+**File times in a sandbox copy.** Checks run on a copy of the cached worktree, and the copy keeps file times.
+A file no candidate touched keeps the time of the worktree's checkout, which can be older than the last build of
+another tree in a build directory the copies share (the Cargo target directory is one per repository). A tool that
+goes by file times would then test this tree with that binary. Every copy therefore gives the time of the copy to
+the task's allowed files and to the file its mutant changes; a task needs no `touch` check for them. Other files
+keep their times: a task whose result depends on another file that differs between two base commits of one
+repository must still say so in its checks.
 
 The prompt holds the guide, the context files and the allowed files. It must fit the context:
 `--num-ctx` (default 8192) minus `--num-predict` (default 2048) minus a margin gives a budget of

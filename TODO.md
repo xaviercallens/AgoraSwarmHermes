@@ -43,6 +43,9 @@
 - [ ] Après la boucle 1 : rejouer le juge JEPA-X² sur les tirages gardés, le calibrer (AUROC sur les grappes tenues à l'écart,
       taux de `ok` des candidats `AGREED` contre `SINGLE`), puis le ré-entraîner ; jamais sur le jeu d'ancrage
 - [ ] Boucle 2 : pré-enregistrer la règle « `AGREED` + juge au-dessus du seuil » et son garde-fou sur les faux accepts
+- [ ] Règle des retours : elle refuse aussi les idiomes courants qu'un test caché partage avec le code visible
+      (`with pytest.raises(ValueError):`) ; proposition d'amendement dans `docs/junior_pr_loops/OPERATIONS.md`, « Open points »
+- [ ] Binaires périmés : un répertoire cible Cargo par commit de base, si un fichier hors de la tâche diffère entre deux bases
 
 ## Modèle en boucle (décision du 23/12)
 - [ ] Pré-enregistrer la comparaison profondeur fixe + KV terminal contre modèle ordinaire (3 graines chacun, seuils modestes)
