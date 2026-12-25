@@ -1,6 +1,6 @@
 # Loop 1 pre-registration: Amendment 3 (25 December 2026, before any draw)
 
-Written on 25 December 2026, about 08:30 UTC, by the coordinating session, **before any draw** of the run described in
+Written on 25 December 2026, about 07:55 UTC, by the coordinating session, **before any draw** of the run described in
 (a) and before the loop file is frozen. It adds to `PREREG_LOOP1.md` (Amendments 1 and 2) and changes none of its
 definitions, targets or rules. It is a separate file because Amendment 2 was still being completed on its branch.
 Sources: the owner's messages of 25 December ("continue et lance le pilote dès que les tâches sont gelées";
