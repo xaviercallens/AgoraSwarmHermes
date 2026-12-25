@@ -120,7 +120,11 @@ def test_switches_of_a_lock_default_to_loop_1():
 
 def test_the_switch_file_of_loop_2_is_valid():
     switches = jl.parse_switches(json.loads((ROOT / "docs" / "junior_pr_loops" / "loop2_switches.json").read_text()))
-    assert switches.prompt_heuristics
+    assert switches.prompt_heuristics and switches.test_skeleton and switches.fewshot
+    assert dict(switches.draws_by_category) == {"maintenance": 3, "tests": 5, "improvement": 5}
+    assert switches.strict_blocks and switches.lint_new_files and switches.doc_check == "warn"
+    assert switches.post_edit_tools == ("ruff_fix", "ruff_format", "cargo_fmt")
+    assert switches.self_repair == jl.SelfRepair(max_mechanical=3, max_total=5, draws=1) and not switches.think_for
 
 
 # ------------------------------------------------------------------ stage 1: prompt heuristics

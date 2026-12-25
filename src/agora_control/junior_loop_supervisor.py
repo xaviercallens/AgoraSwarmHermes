@@ -371,6 +371,39 @@ class RunView:
             self._draws[key] = [r for r in rows if isinstance(r, dict)]
         return self._draws[key]
 
+    def round_draws(self, tid: str, rnd: int) -> list[dict[str, Any]]:
+        """Draws of one round of attempt 1: round 0 is attempt 1, round r the mechanical attempt r + 1 (loop 2)."""
+        if not rnd:
+            return self.draws(tid, 1)
+        d = self.run_dir / "draws" / tid
+        paths = sorted(d.glob(f"a1r{rnd}-c*.json"), key=lambda p: int(p.stem.split("-c")[1])) if d.is_dir() else []
+        rows = [self.read_json(str(p.relative_to(self.run_dir))) for p in paths]
+        return [r for r in rows if isinstance(r, dict)]
+
+    def rounds(self, tid: str) -> list[list[dict[str, Any]]]:
+        out = [self.draws(tid, 1)]
+        while self.switches.self_repair is not None and (more := self.round_draws(tid, len(out))):
+            out.append(more)
+        return out
+
+    def reviewed_draws(self, tid: str, attempt: int) -> list[dict[str, Any]]:
+        """The draws a review of this attempt is about (with self-repair: the selected round of attempt 1)."""
+        if attempt != 1:
+            return self.draws(tid, attempt)
+        return self.round_draws(tid, int((self.selection(tid, 1) or {}).get("repair_round") or 0))
+
+    def all_draws(self, tid: str) -> list[dict[str, Any]]:
+        return [d for rnd in self.rounds(tid) for d in rnd] + self.draws(tid, 2)
+
+    def repair_due(self, tid: str) -> bool:
+        """A mechanical attempt is decided and not drawn yet (``repairs/<task>.json`` of the runner)."""
+        rows = (self.read_json(f"repairs/{tid}.json") or {}).get("decisions", [])
+        last = max(rows, key=lambda r: int(r.get("round", 0)), default=None)
+        if not last or not last.get("due"):
+            return False
+        nxt = int(last["round"]) + 1
+        return len(self.round_draws(tid, nxt)) < (self.switches.self_repair.draws if self.switches.self_repair else 1)
+
     def reviews(self, attempt: int) -> dict[str, jl.Review]:
         if attempt not in self._reviews:
             f = self.run_dir / f"reviews_attempt{attempt}.jsonl"
@@ -403,10 +436,11 @@ class RunView:
                 sel1, sel2 = self.selection(t.id, 1), self.selection(t.id, 2)
                 r1, r2 = self._checked(t, 1, sel1), self._checked(t, 2, sel2)
                 frontier = self.read_json(f"draws/{t.id}/frontier.json")
+                repair = int((sel1 or {}).get("repair_round") or 0) if self.switches.self_repair is not None else None
                 o = jl.task_outcome(selected1=sel1["selected"] if sel1 else None, review1=r1,
                                     attempt2_done=sel2 is not None, selected2=sel2["selected"] if sel2 else None,
                                     review2=r2, frontier_passed=bool(frontier and frontier.get("passed")),
-                                    anchor=t.role == "anchor")
+                                    anchor=t.role == "anchor", repair_round1=repair)
                 owed = "attempt 1" if sel1 is None else o["owed"]
                 out[t.id] = TaskFacts(t, sel1, sel2, r1, r2, frontier, o["outcome"], o["complete"], owed,
                                       self.read_json(f"prs/{t.id}.json"))
@@ -427,7 +461,7 @@ class RunView:
         """Which tasks count, by the runner's rule (the harness fingerprints of the draws)."""
         if self._counted is None:
             prints = {t.id: sorted({str(d.get("harness")) + ":" + str(d.get("gate_harness", ""))
-                                    for n in (1, 2) for d in self.draws(t.id, n)}) for t in self.tasks}
+                                    for d in self.all_draws(t.id)}) for t in self.tasks}
             self._counted = jl.counted_tasks(self.tasks, prints)
         return self._counted
 
@@ -448,7 +482,7 @@ class RunView:
             d = self.run_dir / rel
             return sum(1 for _ in d.rglob("*.json")) if d.is_dir() else 0
 
-        gated = sum(1 for t in self.tasks for n in (1, 2) for d in self.draws(t.id, n) if d.get("gated"))
+        gated = sum(1 for t in self.tasks for d in self.all_draws(t.id) if d.get("gated"))
         digest = hashlib.sha256()
         names = ["selfcheck.json", "merges.jsonl", self.receipt_name]
         prs = self.run_dir / "prs"
@@ -472,7 +506,7 @@ class RunView:
             prs_with_ci_infra=sorted(tid for tid, r in recs if not r.get("merged") and (r.get("ci") or {}).get("infra")))
 
     def gpu_seconds(self) -> dict[str, float]:
-        model = sum(float(x.get("model_seconds", 0.0)) for t in self.tasks for n in (1, 2) for x in self.draws(t.id, n))
+        model = sum(float(x.get("model_seconds", 0.0)) for t in self.tasks for x in self.all_draws(t.id))
         return {"lease_seconds": round(sum(float(p.get("lease_seconds", 0)) for p in self._phases()), 1),
                 "model_seconds": round(model, 1)}
 
@@ -594,8 +628,16 @@ def _plan_set(view: RunView, facts: Mapping[str, TaskFacts], name: str, tasks: S
     """Steps and items of one task set.  Returns whether the set is finished."""
     todo1 = [t for t in tasks if facts[t.id].sel1 is None]
     if todo1:
-        gpu = any(len(view.draws(t.id, 1)) < view.k_for(t) for t in todo1)
-        p.steps.append(Step(f"attempt-1-{name}", "attempt", ("--attempt", "1", "--only", name), gpu=gpu,
+        first = [t for t in todo1 if len(view.draws(t.id, 1)) < view.k_for(t)]
+        repairs = [t for t in todo1 if view.repair_due(t.id)]
+        if not first and repairs:  # loop 2: only mechanical attempts are left; no frontier wait before them
+            p.steps.append(Step(f"repair-1-{name}", "attempt", ("--attempt", "1", "--only", name), gpu=True,
+                                why=f"{len(repairs)} task(s) of '{name}' owe a mechanical attempt (attempts 2 to 4)"))
+            p.phase = p.phase or f"{name}: mechanical repair"
+            return False
+        # with self-repair a gated attempt 1 can lead to a mechanical attempt in the same command: a GPU step
+        p.steps.append(Step(f"attempt-1-{name}", "attempt", ("--attempt", "1", "--only", name),
+                            gpu=bool(first) or view.switches.self_repair is not None,
                             why=f"{len(todo1)} task(s) of '{name}' have no selection for attempt 1"))
         p.phase = p.phase or f"{name}: attempt 1"
         return False

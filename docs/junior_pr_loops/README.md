@@ -256,6 +256,17 @@ In the run directory:
   with Wilson intervals. An older receipt has no such section and stays valid.
   The sealed receipt keeps the state at the seal. A merge made later is in `merges.jsonl` and in a later `report`.
 
+Written only by a run with switches (loop 2, [IMPLEMENTATION_PLAN_LOOP2.md](IMPLEMENTATION_PLAN_LOOP2.md)):
+
+- `fewshot.frozen.jsonl`: the past successes of `freeze --fewshot-file` (its sha256 is in the lock).
+- With `self_repair`: `draws/<task>/a1r<r>-c<i>.json` and `prompts/<task>/a1r<r>.txt` for the mechanical attempt
+  r + 1 (attempts 2 to 4), and `repairs/<task>.json`, the decision after each round of attempt 1 (due or not, and
+  why). `selection/a1/<task>.json` is written when the mechanical attempts are over and names the round it selects
+  from (`repair_round`). Every draw records its `physical_attempt` (1 to 5), which also sets its seed.
+- In a draw: `prompt_extras` (what the switches added to its prompt), `post_edit_tools` and `raw` (the tools that
+  ran after the edit, and the gates of the model's own edit), `attached_blocks` on the gate `parse`. In the receipt:
+  `switches`, `post_edit_tools` ("junior alone" and "junior + tools") and `self_repair`.
+
 Written by the loop supervisor, when one watches the run ([OPERATIONS.md](OPERATIONS.md)); the runner reads none of them:
 
 - `supervisor_config.json`, `supervisor_state.json`, `supervisor_events.jsonl` (chained log), `supervisor.lock`,

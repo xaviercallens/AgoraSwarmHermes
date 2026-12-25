@@ -696,6 +696,20 @@ class SwitchError(ValueError):
     """A switch file names an unknown switch or a bad value."""
 
 
+MAX_ATTEMPTS = 5  # attempt 1, mechanical attempts 2 to 4, the frontier-feedback attempt (5 at most)
+
+
+@dataclass(frozen=True)
+class SelfRepair:
+    """Mechanical self-repair (B of LOOP2_PROPOSAL.md): after attempt 1, up to ``max_mechanical`` attempts with the
+    output of the gates that is not hidden, with no reviewer; then the frontier review and one feedback attempt, the
+    whole at most ``max_total`` attempts.  ``draws``: draws per mechanical attempt."""
+
+    max_mechanical: int = 3
+    max_total: int = 5
+    draws: int = 1
+
+
 @dataclass(frozen=True)
 class Switches:
     prompt_heuristics: bool = False  # C1, C3, C4: a final checklist and the conventions of the task's languages
@@ -707,6 +721,7 @@ class Switches:
     lint_new_files: bool = False     # A2: a check's lint allow-list applies to the files of the base tree only
     doc_check: str = "off"           # A3: selfcheck on a guide that asks for a doc comment the acceptance does not test
     post_edit_tools: tuple[str, ...] = ()  # D: deterministic tools after the edit, before the gates (owner, 25 Dec)
+    self_repair: SelfRepair | None = None  # B: mechanical attempts 2 to 4 on the visible gates' output, then the review
 
 
 LOOP1_SWITCHES = Switches()
@@ -748,6 +763,17 @@ def parse_switches(obj: Any) -> Switches:
     if not isinstance(tools, list) or not set(tools) <= set(POST_EDIT_TOOLS) or len(set(tools)) != len(tools):
         raise SwitchError(f"post_edit_tools must be a list of distinct tools of {POST_EDIT_TOOLS}")
     out["post_edit_tools"] = tuple(t for t in POST_EDIT_TOOLS if t in tools)  # always run in this order
+    repair = obj.get("self_repair")
+    if repair is not None:
+        if not isinstance(repair, Mapping) or set(repair) - {"max_mechanical", "max_total", "draws"} or not all(
+                isinstance(v, int) and not isinstance(v, bool) for v in repair.values()):
+            raise SwitchError("self_repair must be {max_mechanical, max_total, draws} with whole numbers")
+        sr = SelfRepair(**repair)
+        if not (2 <= sr.max_total <= MAX_ATTEMPTS and 0 <= sr.max_mechanical <= sr.max_total - 2
+                and 1 <= sr.draws <= MAX_DRAWS):
+            raise SwitchError(f"self_repair: max_total 2..{MAX_ATTEMPTS}, max_mechanical 0..max_total-2 (one attempt is "
+                              f"kept for the frontier's feedback), draws 1..{MAX_DRAWS}")
+        out["self_repair"] = sr
     return Switches(**out)
 
 
@@ -757,6 +783,9 @@ def switches_dict(switches: Switches) -> dict[str, Any]:
     out["draws_by_category"] = dict(switches.draws_by_category) or None
     out["think_for"] = list(switches.think_for)
     out["post_edit_tools"] = list(switches.post_edit_tools)
+    out["self_repair"] = None if switches.self_repair is None else {
+        "max_mechanical": switches.self_repair.max_mechanical, "max_total": switches.self_repair.max_total,
+        "draws": switches.self_repair.draws}
     return out
 
 
@@ -900,6 +929,17 @@ class Correction:
     feedback: str
 
 
+@dataclass(frozen=True)
+class Repair:
+    """What the junior gets for a mechanical attempt (loop 2, switch ``self_repair``): the output of a gate that is
+    not hidden, and its own previous answer.  No reviewer wrote anything."""
+
+    previous_answer: str
+    output: str
+    attempt: int    # the attempt being drawn (2 to 4)
+    max_total: int
+
+
 def prompt_paths(task: Task) -> list[ContextFile]:
     """Files shown to the junior: the context files, then the allowed files not already listed."""
     shown = list(task.context_files)
@@ -993,6 +1033,8 @@ class PromptExtras:
     skeleton_from: str = ""   # the existing test file it was made from
     fewshot: str = ""         # the text block of one past success (switch ``fewshot``)
     fewshot_task: str = ""    # the task id of that success
+    self_repair: bool = False  # the run has mechanical attempts: the feedback attempt is the last of several
+    repair: Repair | None = None  # a mechanical attempt (switch ``self_repair``)
 
 
 def prompt_extras(switches: Switches) -> PromptExtras | None:
@@ -1000,7 +1042,7 @@ def prompt_extras(switches: Switches) -> PromptExtras | None:
     (loop 1: the prompt of loop 1).  The skeleton and the few-shot example are added per task by the runner."""
     if switches == LOOP1_SWITCHES:
         return None
-    return PromptExtras(heuristics=switches.prompt_heuristics)
+    return PromptExtras(heuristics=switches.prompt_heuristics, self_repair=switches.self_repair is not None)
 
 
 # --- test skeleton (switch ``test_skeleton``, C2) ----------------------------------------------------------
@@ -1243,14 +1285,30 @@ def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correct
             cut = correction.previous_answer.strip()[:PREVIOUS_ANSWER_CHARS]
             prev = ("Here is your previous answer (NOT the current file content); it may be cut here:\n"
                     f"-----\n{cut}\n-----\n\n")
-        parts.append(
+        opening = ("This is your last try. Your earlier answers were not accepted and they were NOT applied: the files "
+                   "shown above are the original files.\n\n") if extras is not None and extras.self_repair else (
             "This is your second and last try. Your first answer was not accepted and it was NOT applied: "
-            "the files shown above are the original files.\n\n" + prev
+            "the files shown above are the original files.\n\n")
+        parts.append(
+            opening + prev
             + f"What the automatic checks said:\n{correction.mechanical.strip() or '(nothing)'}\n\n"
             + "Before the feedback, the edit rules again:\n" + EDIT_RULE_LINES + "\n"
             + f"Feedback from the senior reviewer:\n-----\n{correction.feedback.strip()}\n-----\n"
             + "Read the feedback, fix the problem and answer again in the same format, as a complete answer "
               "on the original files.\n")
+    repair = extras.repair if extras is not None else None
+    if repair is not None:
+        prev = ""
+        if with_previous and repair.previous_answer.strip():
+            cut = repair.previous_answer.strip()[:PREVIOUS_ANSWER_CHARS]
+            prev = ("Here is your previous answer (NOT the current file content); it may be cut here:\n"
+                    f"-----\n{cut}\n-----\n\n")
+        parts.append(
+            f"This is attempt {repair.attempt} of at most {repair.max_total}. Your previous answer was NOT applied: the "
+            "files shown above are the original files. It failed an automatic check; no reviewer has read it.\n\n"
+            + prev + f"What the automatic check said:\n-----\n{repair.output.strip()}\n-----\n\n"
+            + "Fix what the check says, keep the rest of your answer, and answer again in the same format, as a "
+              "complete answer on the original files. The edit rules again:\n" + EDIT_RULE_LINES)
     if extras is not None and extras.skeleton:
         parts.append(extras.skeleton)
     if extras is not None and extras.fewshot:
@@ -1276,7 +1334,8 @@ def build_prompt(task: Task, files: Mapping[str, str | None], correction: Correc
     (``extras.heuristics_tokens``).  Without extras the result is the one of loop 1."""
     budget = num_ctx - num_predict - PROMPT_MARGIN_TOKENS
     system_tokens = estimate_tokens(JUNIOR_SYSTEM_PROMPT)
-    reserve = CORRECTION_RESERVE_TOKENS if correction is None else 0
+    repair = extras.repair if extras is not None else None
+    reserve = CORRECTION_RESERVE_TOKENS if correction is None and repair is None else 0
     prompt = task_prompt(task, files, correction, extras=extras)
     dropped_extras: list[str] = []
     while extras is not None and system_tokens + estimate_tokens(prompt) > budget - reserve \
@@ -1287,8 +1346,14 @@ def build_prompt(task: Task, files: Mapping[str, str | None], correction: Correc
         dropped_extras.append(drop)
         prompt = task_prompt(task, files, correction, extras=extras)
     dropped = False
-    if correction is not None and system_tokens + estimate_tokens(prompt) > budget:
+    if (correction is not None or repair is not None) and system_tokens + estimate_tokens(prompt) > budget:
         prompt, dropped = task_prompt(task, files, correction, with_previous=False, extras=extras), True
+    over = system_tokens + estimate_tokens(prompt) - budget
+    if repair is not None and over > 0:  # the gate's output is cut to the room left, never below 600 characters
+        keep = max(600, len(repair.output) - 3 * over - 3)
+        extras = replace(extras, repair=replace(repair, output=repair.output[:keep]))
+        prompt = task_prompt(task, files, correction, with_previous=False, extras=extras)
+        dropped_extras.append("repair_output_cut")
     tokens = system_tokens + estimate_tokens(prompt)
     out = {"prompt": prompt, "estimated_tokens": tokens, "budget_tokens": budget, "fits": tokens <= budget,
            "leaves_room_for_correction": tokens <= budget - reserve,
@@ -1298,6 +1363,8 @@ def build_prompt(task: Task, files: Mapping[str, str | None], correction: Correc
                          "heuristics_tokens": estimate_tokens("\n" + heuristics_text(task)) if extras.heuristics else 0,
                          "skeleton_from": extras.skeleton_from or None, "fewshot_task": extras.fewshot_task or None,
                          "dropped": dropped_extras}
+        if extras.repair is not None:
+            out["extras"]["repair_attempt"] = extras.repair.attempt
     return out
 
 
@@ -1635,6 +1702,130 @@ def mechanical_summary(task: Task, draw: Mapping[str, Any] | None) -> str:
     return f"Gate '{failed}' failed: {record.get('detail', '')}".strip() + (f"\nOutput tail:\n{tail}" if tail else "")
 
 
+# --- mechanical self-repair (loop 2, switch ``self_repair``: B of LOOP2_PROPOSAL.md) -------------------------
+#
+# After attempt 1, when no draw passed every gate and the furthest draw failed a gate whose output is not hidden,
+# the junior gets that output (cut to the failing lines) with the original files, and tries again: attempts 2 to 4,
+# no reviewer.  A draw that fails only the hidden acceptance check or the mutation goes straight to the frontier
+# review.  Two attempts in a row with the same normalised output end the repairs.  The output of a hidden check never
+# reaches the junior: only the gates of an allow-list are used, and a text that holds a line of a hidden file is
+# withheld.  Files: ``draws/<task>/a1r<r>-c<i>.json`` for repair round r (attempt r + 1), ``repairs/<task>.json``.
+
+REPAIR_GATES = ("parse", "apply", "policy", "scope", "checks")
+REPAIR_OUTPUT_CHARS = 4500  # about 1,500 tokens at 3 characters per token
+_FAILING_LINE_RE = re.compile(
+    r"error|warning|fail|panicked|assert|traceback|exception|^\s*E\s|-->|^\s*\d+\s*\||^[^\s:]+:\d+(:\d+)?:|"
+    r"^Diff in|^[+-](?![+-])|\b[A-Z]{1,3}\d{3,4}\b", re.IGNORECASE)
+
+
+def failing_lines(text: str, limit: int = REPAIR_OUTPUT_CHARS) -> str:
+    """The lines of a tool's output that say what failed, with one line before and two after each; the last lines
+    when none looks like a failure.  At most ``limit`` characters (the end is kept)."""
+    lines = text.splitlines()
+    keep: set[int] = set()
+    for i, line in enumerate(lines):
+        if _FAILING_LINE_RE.search(line):
+            keep.update(range(max(0, i - 1), min(len(lines), i + 3)))
+    chosen = [lines[i] for i in sorted(keep)] if keep else lines[-40:]
+    return "\n".join(chosen)[-limit:]
+
+
+def repair_visible(task: Task, draw: Mapping[str, Any]) -> bool:
+    """Is the gate that stopped this draw one whose output the junior may see?"""
+    failed = draw.get("failed_gate")
+    return failed in REPAIR_GATES or (failed == "acceptance" and task.acceptance.visible)
+
+
+def repair_output(task: Task, draw: Mapping[str, Any]) -> str:
+    """What a mechanical attempt is told: the gate, its one-line detail and the failing lines of its output.  Empty
+    for a gate that is not on the allow-list.  Fail-closed: a text that holds a line of a hidden file is withheld."""
+    if not repair_visible(task, draw):
+        return ""
+    failed = str(draw.get("failed_gate"))
+    record = next((g for g in draw.get("gates", []) if g.get("gate") == failed), {})
+    head = f"Gate '{failed}' failed: {record.get('detail', '')}".strip()
+    lines = failing_lines(str(record.get("repair_output") or record.get("tail") or ""))
+    text = (head + (f"\nOutput (the failing lines):\n{lines}" if lines.strip() else ""))[:REPAIR_OUTPUT_CHARS]
+    if hidden_line_quoted(task, text) is not None:
+        return f"Gate '{failed}' failed (its output is withheld: it quotes a file the junior does not see)."
+    return text
+
+
+def failure_signature(draw: Mapping[str, Any] | None) -> str:
+    """The failure of a draw with paths, addresses, times and positions taken out: two attempts with the same
+    signature made no progress."""
+    if draw is None:
+        return "none"
+    failed = str(draw.get("failed_gate"))
+    record = next((g for g in draw.get("gates", []) if g.get("gate") == failed), {})
+    text = f"{record.get('detail', '')}\n{record.get('repair_output') or record.get('tail') or ''}"
+    text = re.sub(r"(?<![\w.])/[^\s:'\"`)]+", "<path>", text)
+    text = re.sub(r"\b0x[0-9a-fA-F]+\b", "<addr>", text)
+    text = re.sub(r"\b\d+(\.\d+)?\s*(ms|s|sec|seconds)\b", "<time>", text)
+    text = re.sub(r":\d+(:\d+)?", ":<pos>", text)
+    text = re.sub(r"\bline \d+", "line <n>", text)
+    return failed + "|" + re.sub(r"\s+", " ", text).strip()
+
+
+def repair_decision(task: Task, rounds: Sequence[Sequence[Mapping[str, Any]]], switches: Switches) -> dict[str, Any]:
+    """After the last gated round of attempt 1 (``rounds[0]``: attempt 1, ``rounds[r]``: repair round r, attempt
+    r + 1): is a mechanical attempt due?  ``{"due", "why", "round", "attempt", ...}``."""
+    sr = switches.self_repair
+    last = list(rounds[-1])
+    r = len(rounds) - 1
+    out: dict[str, Any] = {"round": r, "attempt": r + 1, "due": False}
+    best = furthest_draw(last)
+    out["signature"] = failure_signature(best) if best is not None and not best.get("passed") else None
+    if sr is None:
+        return {**out, "why": "no self-repair in this run"}
+    if task.role == "anchor":
+        return {**out, "why": "an anchor task has attempt 1 only"}
+    if any(d.get("passed") for d in last):
+        return {**out, "why": "a draw passed every gate"}
+    if best is None:
+        return {**out, "why": "no answer"}
+    out["gate"] = best.get("failed_gate")
+    if not repair_visible(task, best):
+        return {**out, "why": f"stopped at the gate '{best.get('failed_gate')}', whose output is hidden or not useful: "
+                              "straight to the frontier review"}
+    if r >= sr.max_mechanical:
+        return {**out, "why": f"{sr.max_mechanical} mechanical attempt(s) made"}
+    if r >= 1 and out["signature"] == failure_signature(furthest_draw(list(rounds[-2]))):
+        return {**out, "why": "two attempts in a row failed with the same output: no progress"}
+    return {**out, "due": True, "why": "a gate whose output the junior may see failed", "next_attempt": r + 2,
+            "output": repair_output(task, best)}
+
+
+def feedback_attempt_number(selection1: Mapping[str, Any] | None) -> int:
+    """The physical number of the frontier-feedback attempt: 2, or 2 plus the repair rounds of attempt 1."""
+    return 2 + int((selection1 or {}).get("repair_round") or 0)
+
+
+def self_repair_block(rows: Sequence[Mapping[str, Any]], draws: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Reported measures of the mechanical self-repair: success after mechanical repair only, after the frontier's
+    feedback, the draws and model seconds per attempt, and why the repairs stopped."""
+    per: dict[str, dict[str, Any]] = {}
+    for d in draws:
+        n = str(d.get("physical_attempt") or d.get("attempt"))
+        cell = per.setdefault(n, {"draws": 0, "passed": 0, "model_seconds": 0.0})
+        cell["draws"] += 1
+        cell["passed"] += 1 if d.get("passed") else 0
+        cell["model_seconds"] = round(cell["model_seconds"] + float(d.get("model_seconds") or 0.0), 1)
+    stops: dict[str, int] = {}
+    for r in rows:
+        why = r.get("repair_stop")
+        if why:
+            stops[why] = stops.get(why, 0) + 1
+    n = len(rows)
+    mechanical = sum(1 for r in rows if r.get("outcome") == "corrected" and r.get("corrected_by") == "mechanical")
+    frontier = sum(1 for r in rows if r.get("outcome") == "corrected" and r.get("corrected_by") != "mechanical")
+    return {"tasks_with_repairs": sum(1 for r in rows if (r.get("repair_rounds") or 0) > 0),
+            "repair_rounds": sum(int(r.get("repair_rounds") or 0) for r in rows),
+            "success_after_mechanical_repair_only": rate(mechanical, n),
+            "success_after_frontier_feedback": rate(frontier, n),
+            "by_attempt": dict(sorted(per.items())), "stops": dict(sorted(stops.items()))}
+
+
 # --- selection ---------------------------------------------------------------------------
 
 def parse_judge_scores(rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, int, int], float]:
@@ -1888,8 +2079,10 @@ def check_review(task: Task, review: Review, selected: int | None) -> None:
             raise ReviewError(f"review {tid}: {exc}") from exc
 
 
-def review_markdown(task: Task, attempt: int, draws: Sequence[Mapping[str, Any]], selection: Mapping[str, Any]) -> str:
-    """The file the reviewer reads for one task: the guide, every draw with its gates, the selected diff."""
+def review_markdown(task: Task, attempt: int, draws: Sequence[Mapping[str, Any]], selection: Mapping[str, Any],
+                    history: Sequence[Mapping[str, Any]] = ()) -> str:
+    """The file the reviewer reads for one task: the guide, every draw with its gates, the selected diff.
+    ``history`` (loop 2): the earlier draws of the mechanical repair rounds of this review round."""
     selected = selection.get("selected")
     lines = [f"# Review: task {task.id}, attempt {attempt}", "",
              f"- repository: {task.repo} at {task.base_sha[:12]} ({task.category}, {task.specialisation}, set {task.role})",
@@ -1902,6 +2095,17 @@ def review_markdown(task: Task, attempt: int, draws: Sequence[Mapping[str, Any]]
         detail = next((g.get("detail", "") for g in d.get("gates", []) if g.get("gate") == failed), "")
         lines.append(f"| {d.get('candidate')} | {'yes' if d.get('passed') else 'no'} | {failed or ''} | "
                      f"{str(detail).replace('|', '/')[:160]} |")
+    if history:
+        lines += ["", f"## Mechanical repair: earlier attempts (no reviewer; the draws above are of attempt "
+                      f"{int(selection.get('repair_round') or 0) + 1})", "",
+                  "| attempt | candidate | first gate not passed | detail |", "|---|---|---|---|"]
+        for d in history:
+            failed = d.get("failed_gate")
+            detail = next((g.get("detail", "") for g in d.get("gates", []) if g.get("gate") == failed), "")
+            lines.append(f"| {d.get('physical_attempt', d.get('attempt'))} | {d.get('candidate')} | {failed or ''} | "
+                         f"{str(detail).replace('|', '/')[:160]} |")
+        if selection.get("repair_stop"):
+            lines.append(f"\nRepairs stopped: {selection['repair_stop']}.")
     if "groups" in selection:
         lines += ["", *agreement_markdown(task, selection)]
     chosen = next((d for d in draws if d.get("candidate") == selected), None) if selected is not None else None
@@ -1959,7 +2163,8 @@ def review_template_row(task: Task, attempt: int, selected: int | None) -> dict[
 
 def task_outcome(*, selected1: int | None, review1: Review | None, attempt2_done: bool = False,
                  selected2: int | None = None, review2: Review | None = None,
-                 frontier_passed: bool = False, anchor: bool = False) -> dict[str, Any]:
+                 frontier_passed: bool = False, anchor: bool = False,
+                 repair_round1: int | None = None) -> dict[str, Any]:
     """Final state of one task.
 
     ``direct``: a candidate of the first attempt passed every gate and its review is ``ok``.
@@ -1967,10 +2172,17 @@ def task_outcome(*, selected1: int | None, review1: Review | None, attempt2_done
     ``frontier``: neither, and a frontier-written patch passed the same gates.  Never a junior success.
     ``failed``: none of the above.  ``complete`` is false while a junior step is still owed.
     An anchor task has one attempt only: it is ``direct`` or ``failed``.
+
+    ``repair_round1`` (a run with mechanical self-repair, loop 2): the repair round of the reviewed candidate of the
+    first review round.  A candidate of a repair round that is reviewed ``ok`` is ``corrected`` with
+    ``corrected_by: mechanical`` (never ``direct``); after the frontier's feedback ``corrected_by: frontier``.
+    Without it (loop 1) the result is as it always was.
     """
     if review1 is None:
         return {"outcome": "failed", "complete": False, "owed": "review of attempt 1"}
     if selected1 is not None and review1.verdict == "ok":
+        if repair_round1:
+            return {"outcome": "corrected", "complete": True, "owed": None, "corrected_by": "mechanical"}
         return {"outcome": "direct", "complete": True, "owed": None}
     if anchor:
         return {"outcome": "failed", "complete": True, "owed": None}
@@ -1980,7 +2192,8 @@ def task_outcome(*, selected1: int | None, review1: Review | None, attempt2_done
     elif selected2 is not None and review2 is None:
         owed = "review of attempt 2"
     elif selected2 is not None and review2 is not None and review2.verdict == "ok":
-        return {"outcome": "corrected", "complete": True, "owed": None}
+        return {"outcome": "corrected", "complete": True, "owed": None,
+                **({"corrected_by": "frontier"} if repair_round1 is not None else {})}
     return {"outcome": "frontier" if frontier_passed else "failed", "complete": owed is None, "owed": owed}
 
 
@@ -2274,7 +2487,8 @@ def pr_labels(task: Task) -> list[str]:
 
 
 def producer_statement(producer: str, *, model: str, model_digest: str, k: int, candidate: int | None,
-                       remote_reviewers: Sequence[str] = ()) -> str:
+                       remote_reviewers: Sequence[str] = (), corrected_by: str | None = None,
+                       attempt_number: int | None = None) -> str:
     """One honest paragraph on who wrote the change, and on who reviewed it when a review was remote.
 
     ``remote_reviewers``: the ``reviewer`` fields of the attempt reviews whose ``source`` is ``remote``
@@ -2291,6 +2505,17 @@ def producer_statement(producer: str, *, model: str, model_digest: str, k: int, 
                     "A frontier model (Claude Code) wrote the task and reviewed the result. It did not edit the change.")
         return (f"**Junior, direct.** The change was written by {who} at its first try (candidate "
                 f"{(candidate or 0) + 1} of {k}). {reviewed}{remote}")
+    if producer == "corrected" and corrected_by == "mechanical":
+        reviewer = "another AI coding agent" if names else "a frontier model (Claude Code)"
+        return (f"**Junior, after mechanical repair.** The first try of {who} did not pass the automatic checks. The "
+                "model then got the output of those checks (never the hidden acceptance check), with no reviewer's "
+                f"feedback, and wrote this change at attempt {attempt_number or 2} (candidate {(candidate or 0) + 1} of "
+                f"{k}). A frontier model (Claude Code) wrote the task; {reviewer} reviewed the result. Nobody edited "
+                f"the change.{remote}")
+    if producer == "corrected" and attempt_number is not None:  # loop 2: the feedback attempt may come after repairs
+        return (f"**Junior, after the reviewer's feedback.** The earlier tries of {who} were not accepted. A reviewer "
+                f"then gave written feedback once, with no code, and the model wrote this change at attempt "
+                f"{attempt_number} (candidate {(candidate or 0) + 1} of {k}). No reviewer edited it.{remote}")
     if producer == "corrected":
         if names:
             return (f"**Junior, after one correction.** The first try of {who} was not accepted. A reviewer then "
@@ -2313,7 +2538,8 @@ def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int,
             junior_title: str, junior_rationale: str, stats: ow.DiffStats,
             commands: Sequence[Mapping[str, Any]], roots: Iterable[str] = (),
             remote_reviewers: Sequence[str] = (), agreement: Mapping[str, Any] | None = None,
-            tools: Sequence[Mapping[str, Any]] | None = None, raw_ok: bool = True) -> str:
+            tools: Sequence[Mapping[str, Any]] | None = None, raw_ok: bool = True,
+            corrected_by: str | None = None, attempt_number: int | None = None) -> str:
     """PR description.  Tool output is redacted first; the caller still runs
     :func:`public_text_violations` on the result and refuses to publish on any hit.
     ``remote_reviewers``: see :func:`producer_statement` (a remote review is always said).
@@ -2333,7 +2559,7 @@ def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int,
         task.pr_body, "", agora_task_block(task, producer), "",
         "## Who produced this change",
         producer_statement(producer, model=model, model_digest=model_digest, k=k, candidate=candidate,
-                           remote_reviewers=remote_reviewers),
+                           remote_reviewers=remote_reviewers, corrected_by=corrected_by, attempt_number=attempt_number),
         "",
         f"This PR belongs to the guided junior PR loop {task.loop} (task `{task.id}`, {task.category}, "
         f"{task.specialisation}). The loop runner opened it and does not merge it.",
@@ -2374,10 +2600,13 @@ def agreement_line(record: Mapping[str, Any]) -> str:
             "is a control of the loop: it is reported and it rejected nothing.")
 
 
-def commit_message(task: Task, *, producer: str, model: str, model_digest: str) -> str:
+def commit_message(task: Task, *, producer: str, model: str, model_digest: str, corrected_by: str | None = None) -> str:
     who = {"direct": f"open-weight model {model} (digest {model_digest}), first try, reviewed by the frontier",
            "corrected": f"open-weight model {model} (digest {model_digest}), after one written correction",
            "frontier": f"frontier model, after the open-weight model {model} failed twice"}[producer]
+    if producer == "corrected" and corrected_by == "mechanical":
+        who = (f"open-weight model {model} (digest {model_digest}), after a mechanical repair on the output of the "
+               "automatic checks (no reviewer feedback), reviewed by the frontier")
     return (f"{task.pr_title}\n\nGuided junior PR loop {task.loop}, task {task.id} "
             f"({task.category}, {task.specialisation}).\nWritten by: {who}.\n")
 
@@ -2688,7 +2917,9 @@ def cluster_split(cluster: str, *, salt: str = SPLIT_SALT, heldout_percent: int 
 
 def training_rows(task: Task, *, prompts: Mapping[int, str], draws: Sequence[Mapping[str, Any]],
                   selected: Mapping[int, int | None], reviews: Mapping[int, Review],
-                  frontier_draw: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+                  frontier_draw: Mapping[str, Any] | None = None,
+                  review_rounds: Mapping[int, int] | None = None,
+                  round_prompts: Mapping[int, str] | None = None) -> list[dict[str, Any]]:
     """(task prompt, candidate, label, source) rows of one task.  An anchor task gives no row.
 
     Labels: 1 for a junior candidate that passed the gates and the review, and for the frontier's
@@ -2706,17 +2937,21 @@ def training_rows(task: Task, *, prompts: Mapping[int, str], draws: Sequence[Map
         review = reviews.get(attempt)
         if not d.get("passed"):
             label, kind, failed = 0, "junior_failure", d.get("failed_gate")
-        elif selected.get(attempt) == idx and review is not None:
+        elif selected.get(attempt) == idx and review is not None and \
+                int(d.get("repair_round") or 0) == (review_rounds or {}).get(attempt, 0):
             ok = review.verdict == "ok"
             label, kind, failed = (1, "junior_success", None) if ok else (0, "junior_failure", "review")
         else:
             label, kind, failed = None, "gates_pass_unreviewed", None
         rows.append({**base, "attempt": attempt, "candidate": idx, "source": "junior", "label": label,
                      "label_kind": kind, "failed_gate": failed, "has_frontier_feedback": attempt == 2,
+                     **({"repair_round": d.get("repair_round"), "physical_attempt": d.get("physical_attempt")}
+                        if "physical_attempt" in d else {}),
                      "review_source": review.source if review is not None else None,
                      "agreement_status": (d.get("agreement") or {}).get("status"),
                      "agreement_group_size": (d.get("agreement") or {}).get("group_size"),
-                     "prompt": prompts.get(attempt, ""), "candidate_text": d.get("text", ""),
+                     "prompt": (round_prompts or {}).get(int(d.get("repair_round") or 0)) or prompts.get(attempt, ""),
+                     "candidate_text": d.get("text", ""),
                      "diff": d.get("diff", ""), "judge_score": d.get("judge_score"),
                      # loop 2: the diff is the tool-fixed one; say whether the model's own edit passed alone
                      **({"raw_passed": raw_passed(d), "tools_changed": tools_changed(d)}

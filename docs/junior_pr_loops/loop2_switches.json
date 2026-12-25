@@ -15,5 +15,10 @@
   "ruff_fix",
   "ruff_format",
   "cargo_fmt"
- ]
+ ],
+ "self_repair": {
+  "max_mechanical": 3,
+  "max_total": 5,
+  "draws": 1
+ }
 }
