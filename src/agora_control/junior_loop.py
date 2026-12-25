@@ -21,6 +21,10 @@ This module holds what needs no subprocess, so it is unit tested with a fake mod
   address, secret or private name;
 * the conditions under which the frontier session may merge a loop PR;
 * the training export (split by task cluster, anchor tasks never exported) and the seal;
+* the agreement control (owner decision of 25 Dec 2026, the agreement step of GWAYA): the draws that
+  passed every gate are grouped by their normalised result (:func:`result_class`,
+  :func:`agreement_groups`), the selected candidate is the earliest draw of the largest group and
+  carries the status ``AGREED`` or ``SINGLE``.  It is a control: it accepts and rejects nothing;
 * what the incident of 24 Dec 2026 added: the reading of the resource caps of the run
   (:func:`resource_caps`), the designed-failure rule of ``selfcheck`` (:func:`expect_base_missing`),
   per-task tool paths (:func:`resolve_argv`) and the mutation of a file the junior may edit
@@ -31,11 +35,13 @@ Plan and pre-registration: ``docs/junior_pr_loops/``.
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import hashlib
 import json
 import math
 import re
+import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -101,6 +107,16 @@ GATES = ("prompt", "parse", "apply", "policy", "public", "scope", "checks", "acc
 
 ZWSP = "\u200b"
 
+# Agreement control.  A new run records this rule in run_config.json; a run whose run_config.json has no
+# 'selection_rule' was started before the control existed and keeps 'first_passing'.
+AGREEMENT_RULE = "agreement_then_first"
+FIRST_PASSING_RULE = "first_passing"
+AGREED, SINGLE = "AGREED", "SINGLE"
+# Layout of a behavioural agreement run: the working directory is the tree of the first candidate; the tree
+# of the second one is a throw-away copy at this relative path.
+AGREEMENT_OTHER_DIR = ".agreement_other"
+PYTHON_SUFFIXES = (".py", ".pyi")
+
 
 class TaskError(ValueError):
     """A task row or a task set breaks the frozen schema."""
@@ -149,6 +165,18 @@ class Mutation:
 
 
 @dataclass(frozen=True)
+class Agreement:
+    """Optional behavioural agreement check of a task (the GWAYA form): a differential command written by
+    the frontier and hidden from the junior, like the acceptance check.  It runs in the sandbox once per
+    pair of passing draws whose results differ as text, in the tree of the first one, with the tree of the
+    second one at ``AGREEMENT_OTHER_DIR``.  Exit 0: the two candidates behave the same on its inputs."""
+
+    cmd: tuple[str, ...]
+    files: tuple[tuple[str, str], ...] = ()
+    timeout_s: float = 600.0
+
+
+@dataclass(frozen=True)
 class Task:
     id: str
     loop: int
@@ -173,6 +201,7 @@ class Task:
     env: tuple[tuple[str, str], ...]
     content_sha256: str
     tools: tuple[tuple[str, str], ...] = ()  # placeholder name -> absolute path of the executable
+    agreement: Agreement | None = None  # optional behavioural agreement check (hidden from the junior)
 
 
 MAX_CONTEXT_RANGES = 8
@@ -191,7 +220,8 @@ _PLACEHOLDER_RE = re.compile(r"^\{([a-z][a-z0-9_]{0,23})\}$")
 TASK_KEYS = frozenset({
     "id", "loop", "repo", "base_branch", "base_sha", "category", "specialisation", "set", "pilot",
     "allowed_files", "context_files", "guide", "checks", "acceptance", "mutation", "pr_title",
-    "pr_body", "cluster", "prepare", "prepared_dirs", "env", "tools"})
+    "pr_body", "cluster", "prepare", "prepared_dirs", "env", "tools", "agreement"})
+AGREEMENT_KEYS = frozenset({"cmd", "files", "timeout_s"})
 ACCEPTANCE_KEYS = frozenset({"cmd", "files", "visible", "timeout_s", "expect_base", "tool_probe"})
 REQUIRED_TASK_KEYS = ("id", "loop", "repo", "base_sha", "category", "specialisation",
                       "allowed_files", "guide", "acceptance", "pr_title", "pr_body")
@@ -360,6 +390,23 @@ def parse_task(obj: Any) -> Task:  # noqa: C901, PLR0915 - one flat list of sche
     _need(obj["category"] != "tests" or mutation is not None,
           f"{what}: a tests task needs a mutation (the new test must fail on a seeded mutant)")
 
+    agreement = None
+    raw_agr = obj.get("agreement")
+    if raw_agr is not None:
+        _need(isinstance(raw_agr, dict) and not set(raw_agr) - AGREEMENT_KEYS and "cmd" in raw_agr,
+              f"{what}: agreement must be {{cmd, files, timeout_s}}")
+        agr_cmd = _command({k: v for k, v in raw_agr.items() if k in ("cmd", "timeout_s")}, f"{what} agreement")
+        agr_files_raw = raw_agr.get("files", {})
+        _need(isinstance(agr_files_raw, dict) and all(isinstance(v, str) for v in agr_files_raw.values()),
+              f"{what}: agreement.files must map a path to its text")
+        agr_files = tuple((_rel(p, f"{what} agreement.files"), v) for p, v in sorted(agr_files_raw.items()))
+        reserved = sorted(p for p in [*allowed_files, *(q for q, _ in agr_files)]
+                          if p == AGREEMENT_OTHER_DIR or p.startswith(AGREEMENT_OTHER_DIR + "/"))
+        _need(not reserved, f"{what}: {AGREEMENT_OTHER_DIR}/ is where the second candidate's tree is put: {reserved}")
+        overlap = sorted({p for p, _ in agr_files} & set(allowed_files))
+        _need(not overlap, f"{what}: agreement file is also an allowed file (it would replace the candidate's): {overlap}")
+        agreement = Agreement(agr_cmd.cmd, agr_files, agr_cmd.timeout_s)
+
     title, body = obj["pr_title"], obj["pr_body"]
     _need(isinstance(title, str) and bool(title.strip()) and len(title) <= 120 and "\n" not in title,
           f"{what}: pr_title must be one line of at most 120 characters")
@@ -393,7 +440,7 @@ def parse_task(obj: Any) -> Task:  # noqa: C901, PLR0915 - one flat list of sche
                 acceptance=acceptance, mutation=mutation, pr_title=title.strip(), pr_body=body.strip(),
                 cluster=cluster, prepare=prepare, prepared_dirs=prepared_dirs,
                 env=tuple(sorted(raw_env.items())), content_sha256=task_content_sha256(obj),
-                tools=tuple(sorted(raw_tools.items())))
+                tools=tuple(sorted(raw_tools.items())), agreement=agreement)
     for label, cmd in task_commands(task):
         unknown_tools = sorted(n for n in placeholders(cmd) if n != "python" and n not in raw_tools)
         _need(not unknown_tools, f"{what}: {label} uses a placeholder that tools does not define: "
@@ -407,11 +454,12 @@ def placeholders(cmd: Sequence[str]) -> set[str]:
 
 
 def task_commands(task: Task) -> list[tuple[str, tuple[str, ...]]]:
-    """Every command of a task with a label: prepare, checks, tool probes, acceptance."""
+    """Every command of a task with a label: prepare, checks, tool probes, acceptance, agreement."""
     rows = [(f"prepare '{c.name}'", c.cmd) for c in task.prepare]
     rows += [(f"check '{c.name}'", c.cmd) for c in task.checks]
     rows += [(f"tool probe {i + 1}", cmd) for i, cmd in enumerate(task.acceptance.tool_probe)]
-    return [*rows, ("the acceptance check", task.acceptance.cmd)]
+    rows.append(("the acceptance check", task.acceptance.cmd))
+    return rows + ([("the agreement check", task.agreement.cmd)] if task.agreement is not None else [])
 
 
 def resolve_argv(task: Task, cmd: Sequence[str], default_python: str) -> list[str]:
@@ -686,17 +734,31 @@ def check_no_solution(text: str, *, what: str = "feedback", max_chars: int = MAX
         raise FeedbackRefused(f"{what} contains a code fence of {n} lines (limit {MAX_FEEDBACK_FENCE_LINES})")
 
 
-def check_feedback(task: Task, feedback: str) -> None:
-    """The feedback rule, plus: a hidden acceptance file must not be quoted line by line."""
-    check_no_solution(feedback, what="feedback")
-    if task.acceptance.visible:
-        return
-    flat = " ".join(feedback.split())
-    for path, content in task.acceptance.files:
+def hidden_files(task: Task) -> list[tuple[str, str, str]]:
+    """(kind, path, text) of the files the junior never sees: the acceptance files unless the task shows
+    them, and the files of the behavioural agreement check."""
+    rows = [] if task.acceptance.visible else [("acceptance", p, c) for p, c in task.acceptance.files]
+    return rows + ([("agreement", p, c) for p, c in task.agreement.files] if task.agreement is not None else [])
+
+
+def hidden_line_quoted(task: Task, text: str) -> tuple[str, str] | None:
+    """(kind, path) of the first hidden file of which ``text`` holds a whole line of
+    ``HIDDEN_LINE_MIN_CHARS`` characters or more (white space aside), or None."""
+    flat = " ".join(text.split())
+    for kind, path, content in hidden_files(task):
         for line in content.splitlines():
             probe = " ".join(line.split())
             if len(probe) >= HIDDEN_LINE_MIN_CHARS and probe in flat:
-                raise FeedbackRefused(f"feedback quotes a line of the hidden acceptance file {path}")
+                return kind, path
+    return None
+
+
+def check_feedback(task: Task, feedback: str) -> None:
+    """The feedback rule, plus: a hidden acceptance or agreement file must not be quoted line by line."""
+    check_no_solution(feedback, what="feedback")
+    hit = hidden_line_quoted(task, feedback)
+    if hit is not None:
+        raise FeedbackRefused(f"feedback quotes a line of the hidden {hit[0]} file {hit[1]}")
 
 
 # --- prompt ------------------------------------------------------------------------------
@@ -936,21 +998,133 @@ def parse_judge_scores(rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, int
     return out
 
 
-def select_candidate(draws: Sequence[Mapping[str, Any]], scores: Mapping[int, float] | None = None) -> dict[str, Any]:
+def normalise_text(content: str) -> str:
+    """Text with line ends, trailing white space and runs of blank lines normalised."""
+    out: list[str] = []
+    for line in content.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = line.rstrip()
+        if line or (out and out[-1]):
+            out.append(line)
+    while out and not out[-1]:
+        out.pop()
+    return "\n".join(out)
+
+
+def result_class(path: str, content: str | None) -> str:
+    """Class of one file after a candidate's edit.  Two contents in the same class are the same result.
+
+    Python (``.py``, ``.pyi``): the syntax tree without positions, so formatting and comments do not
+    matter (a docstring does: it is part of the tree).  A Python file that does not parse, and every
+    other file: the normalised text.  ``absent``: the file does not exist.  The class of a Python file
+    depends on the interpreter that parsed it, so classes are compared within one run only."""
+    if content is None:
+        return "absent"
+    if path.endswith(PYTHON_SUFFIXES):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                dumped = ast.dump(ast.parse(content), include_attributes=False)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            dumped = None
+        if dumped is not None:
+            return "py-ast:" + sha256_bytes(dumped.encode())
+    return "text:" + sha256_bytes(normalise_text(content).encode())
+
+
+def result_classes(files: Mapping[str, str | None]) -> dict[str, str]:
+    """Classes of the files a candidate may change, after its edit (path -> class)."""
+    return {path: result_class(path, content) for path, content in sorted(files.items())}
+
+
+def draw_key(draw: Mapping[str, Any]) -> str:
+    """One value per normalised result of a draw.  A draw without ``result_classes`` (written before the
+    agreement control) falls back to its diff as normalised text."""
+    classes = draw.get("result_classes")
+    if isinstance(classes, Mapping) and classes:
+        return "classes:" + sha256_bytes(json.dumps(sorted(classes.items())).encode())
+    return "diff:" + sha256_bytes(normalise_text(str(draw.get("diff", ""))).encode())
+
+
+def agreement_groups(draws: Sequence[Mapping[str, Any]], pairs: Sequence[Mapping[str, Any]] = ()) -> list[list[int]]:
+    """Groups of the draws that passed every gate: lists of draw indexes, each sorted, in the order of
+    their earliest draw.
+
+    Two passing draws are in one group when every file they may change is in the same class after the
+    edit (:func:`result_class`).  ``pairs`` holds the behavioural agreement runs of the task, if it has
+    one: a row ``{a, b, agree}`` with ``agree`` true joins the groups of the draws ``a`` and ``b``.  The
+    groups are the connected components of "agree"; a row that names a draw that did not pass is ignored."""
+    keys = {int(d["candidate"]): draw_key(d) for d in draws if d.get("passed")}
+    passing = sorted(keys)
+    parent = {i: min(j for j in passing if keys[j] == keys[i]) for i in passing}
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            i = parent[i]
+        return i
+
+    for row in pairs:
+        a, b = row.get("a"), row.get("b")
+        if row.get("agree") is True and a in parent and b in parent:
+            ra, rb = find(a), find(b)
+            parent[max(ra, rb)] = min(ra, rb)
+    groups: dict[int, list[int]] = {}
+    for i in passing:
+        groups.setdefault(find(i), []).append(i)
+    return [groups[r] for r in sorted(groups)]
+
+
+def agreement_pairs_due(draws: Sequence[Mapping[str, Any]]) -> list[tuple[int, int]]:
+    """Pairs of passing draws a behavioural agreement check runs on: the earliest draw of each textual
+    class against the earliest draw of every later class.  Draws of one class already agree."""
+    firsts = [g[0] for g in agreement_groups(draws)]
+    return [(a, b) for n, a in enumerate(firsts) for b in firsts[n + 1:]]
+
+
+def agreement_status(groups: Sequence[Sequence[int]], candidate: int | None) -> dict[str, Any] | None:
+    """Agreement record of one draw: ``AGREED`` when its group holds at least two passing draws,
+    ``SINGLE`` when it passed alone in its group; None for a draw that did not pass."""
+    group = next((list(g) for g in groups if candidate in g), None)
+    if group is None:
+        return None
+    return {"status": AGREED if len(group) >= 2 else SINGLE, "group": group, "group_size": len(group),
+            "passing": sum(len(g) for g in groups)}
+
+
+def select_candidate(draws: Sequence[Mapping[str, Any]], scores: Mapping[int, float] | None = None, *,
+                     rule: str = FIRST_PASSING_RULE, pairs: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """Pick the junior candidate among the draws that passed every gate.
 
-    Without scores: the first passing draw.  With scores: the passing draw with the highest
-    score (draw order breaks ties; a passing draw without a score ranks last).  A score never
-    accepts a draw that failed a gate and never rejects one that passed.
+    ``rule="agreement_then_first"`` (every run started with the agreement control): the earliest draw of
+    the largest agreement group; between groups of the same size, the group whose earliest draw comes
+    first.  The record holds the groups and the status of the selected draw (``AGREED`` or ``SINGLE``).
+    ``rule="first_passing"`` (runs started before the control): the first passing draw, as before.
+
+    With scores (never in loop 1): the passing draw with the highest score (draw order breaks ties; a
+    passing draw without a score ranks last); under the agreement rule the groups and the status of
+    that draw are recorded as well.  Neither a score nor the agreement accepts a draw that failed a
+    gate or rejects one that passed: the agreement is a control, it only chooses which passing draw
+    is reviewed.
     """
+    if rule not in (FIRST_PASSING_RULE, AGREEMENT_RULE):
+        raise ValueError(f"unknown selection rule {rule!r}")
     passing = [int(d["candidate"]) for d in draws if d.get("passed")]
+    with_groups = rule == AGREEMENT_RULE
+    groups = agreement_groups(draws, pairs) if with_groups else []
+    extra: dict[str, Any] = {"groups": groups} if with_groups else {}
     if not passing:
-        return {"selected": None, "rule": "none_passed", "passing": []}
-    if not scores:
-        return {"selected": passing[0], "rule": "first_passing", "passing": passing}
-    ranked = sorted(passing, key=lambda i: (-scores[i] if i in scores else math.inf, i))
-    return {"selected": ranked[0], "rule": "judge_ranked", "passing": passing,
-            "scores": {str(i): scores.get(i) for i in passing}}
+        return {"selected": None, "rule": "none_passed", "passing": [], **extra, **({"agreement": None} if with_groups else {})}
+    if scores:
+        ranked = sorted(passing, key=lambda i: (-scores[i] if i in scores else math.inf, i))
+        out = {"selected": ranked[0], "rule": "judge_ranked", "passing": passing,
+               "scores": {str(i): scores.get(i) for i in passing}, **extra}
+    elif with_groups:
+        best = max(groups, key=lambda g: (len(g), -g[0]))
+        out = {"selected": best[0], "rule": AGREEMENT_RULE, "passing": passing, **extra}
+    else:
+        return {"selected": passing[0], "rule": FIRST_PASSING_RULE, "passing": passing}
+    if with_groups:
+        out["agreement"] = agreement_status(groups, out["selected"])
+    return out
 
 
 # --- reviews -----------------------------------------------------------------------------
@@ -968,10 +1142,14 @@ class Review:
     usefulness_0_3: int | None = None
     correctness_0_3: int | None = None
     notes: str = ""
+    source: str = "control-center"  # "remote": the verdict of another AI coding agent, taken from a signed AMCP event
 
 
+# Where an attempt review comes from.  "remote" is written only by ``review-ingest --accept-remote-after-hours``
+# of the loop supervisor (off by default, an owner decision); it is then shown in the receipt and in the PR body.
+REVIEW_SOURCES = ("control-center", "remote")
 REVIEW_KEYS = frozenset({"task_id", "attempt", "candidate", "verdict", "feedback", "description_true",
-                         "reviewer", "reviewed_at", "usefulness_0_3", "correctness_0_3", "notes"})
+                         "reviewer", "reviewed_at", "usefulness_0_3", "correctness_0_3", "notes", "source"})
 
 
 def parse_review(obj: Any) -> Review:
@@ -1002,10 +1180,13 @@ def parse_review(obj: Any) -> Review:
     reviewer = str(obj["reviewer"]).strip()
     if not reviewer:
         raise ReviewError(f"review {tid}: reviewer is empty")
+    source = obj.get("source", REVIEW_SOURCES[0])
+    if source not in REVIEW_SOURCES:
+        raise ReviewError(f"review {tid}: source must be one of {REVIEW_SOURCES}")
     return Review(task_id=tid, attempt=obj["attempt"], candidate=candidate, verdict=obj["verdict"],
                   feedback=str(obj.get("feedback") or ""), description_true=truth, reviewer=reviewer,
                   reviewed_at=obj["reviewed_at"], usefulness_0_3=scores[0], correctness_0_3=scores[1],
-                  notes=str(obj.get("notes") or ""))
+                  notes=str(obj.get("notes") or ""), source=source)
 
 
 def parse_reviews_text(text: str, attempt: int) -> dict[str, Review]:
@@ -1071,6 +1252,8 @@ def review_markdown(task: Task, attempt: int, draws: Sequence[Mapping[str, Any]]
         detail = next((g.get("detail", "") for g in d.get("gates", []) if g.get("gate") == failed), "")
         lines.append(f"| {d.get('candidate')} | {'yes' if d.get('passed') else 'no'} | {failed or ''} | "
                      f"{str(detail).replace('|', '/')[:160]} |")
+    if "groups" in selection:
+        lines += ["", *agreement_markdown(task, selection)]
     chosen = next((d for d in draws if d.get("candidate") == selected), None) if selected is not None else None
     if chosen is not None:
         lines += ["", "## Selected candidate: the junior's own description", "",
@@ -1082,6 +1265,38 @@ def review_markdown(task: Task, attempt: int, draws: Sequence[Mapping[str, Any]]
               f"Feedback must not hold the solution: no SEARCH/REPLACE block, no diff, no code fence over "
               f"{MAX_FEEDBACK_FENCE_LINES} lines.", ""]
     return "\n".join(lines)
+
+
+def agreement_markdown(task: Task, selection: Mapping[str, Any]) -> list[str]:
+    """The agreement section of a review file: one row per group of passing draws."""
+    groups = [list(g) for g in selection.get("groups") or []]
+    selected = selection.get("selected")
+    lines = ["## Agreement control (reported; it accepts and rejects nothing)", ""]
+    if not groups:
+        return [*lines, "No draw passed the gates: there is nothing to compare."]
+    lines += ["| group | passing draws | size | status |", "|---|---|---|---|"]
+    for n, group in enumerate(groups, 1):
+        status = AGREED if len(group) >= 2 else SINGLE
+        mark = f" (selected: {selected})" if selected in group else ""
+        lines.append(f"| {n} | {', '.join(str(i) for i in group)} | {len(group)} | {status}{mark} |")
+    lines += ["", "Two passing draws are in one group when every file they may change is the same after the edit, once "
+                  "normalised (Python: the syntax tree without positions, so formatting and comments do not matter; "
+                  "other files: the text without trailing spaces and repeated blank lines)."]
+    pairs = selection.get("agreement_pairs") or []
+    if task.agreement is not None:
+        said = "; ".join(f"draws {r['a']} and {r['b']}: {'same behaviour' if r.get('agree') else 'different or not run'}"
+                         for r in pairs) or "no pair of different results to compare"
+        lines.append(f"This task also has a behavioural agreement check (hidden from the junior): {said}.")
+    record = selection.get("agreement") or {}
+    if record:
+        lines.append(f"Selected candidate {selected}: **{record['status']}** ({record['group_size']} of "
+                     f"{record['passing']} passing draw(s) in its group). `SINGLE` is a reason to read the diff twice.")
+    return lines
+
+
+def remote_reviewers(reviews: Iterable[Review | None]) -> list[str]:
+    """The ``reviewer`` fields of the reviews whose ``source`` is ``remote`` (sorted, each once)."""
+    return sorted({r.reviewer for r in reviews if r is not None and r.source == "remote"})
 
 
 def review_template_row(task: Task, attempt: int, selected: int | None) -> dict[str, Any]:
@@ -1202,6 +1417,29 @@ def description_block(reviews: Iterable[Review], *, final: bool = False) -> dict
     readable = final or len(judged) >= FALSE_DESCRIPTION_MIN_REVIEWED
     return {"reviewed_candidates": len(judged), "false_descriptions": false, "rate": block["rate"],
             "wilson95": block["wilson95"], "rate_for_kill": block["rate"] if readable else None}
+
+
+def agreement_block(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Agreement control of a set of task rows, reported only: how many selected candidates were
+    ``AGREED`` and ``SINGLE``, and for each status the rate of frontier reviews that said ``ok``, with
+    its Wilson 95 % interval.  A row holds ``selection: {"1": {selected, rule, agreement, review}, ..}``;
+    a row without it (a receipt written before the control) counts nowhere."""
+    cells = [(n, s) for r in rows for n, s in sorted((r.get("selection") or {}).items())]
+    chosen = [(n, s) for n, s in cells if s.get("selected") is not None]
+
+    def part(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        reviewed = [s for s in items if s.get("review") in ("ok", "defect")]
+        return {"selected": len(items), "reviewed": len(reviewed),
+                "review_ok": rate(sum(1 for s in reviewed if s["review"] == "ok"), len(reviewed))}
+
+    statuses = (AGREED, SINGLE)
+    return {"reported_only": True,
+            "by_status": {st: part([s for _, s in chosen if s.get("agreement") == st]) for st in statuses},
+            "by_attempt": {n: {st: part([s for m, s in chosen if m == n and s.get("agreement") == st]) for st in statuses}
+                           for n in ("1", "2")},
+            "none_passed": sum(1 for _, s in cells if s.get("selected") is None),
+            "status_not_recorded": sum(1 for _, s in chosen if s.get("agreement") not in statuses),
+            "rules": sorted({str(s.get("rule")) for _, s in cells})}
 
 
 def kill_flags(*, false_description_rate: float | None, policy_bypasses: Sequence[str],
@@ -1340,20 +1578,35 @@ def pr_labels(task: Task) -> list[str]:
     return [PR_LABEL, DRYRUN_LABEL] if task.role == "dryrun" else [PR_LABEL]
 
 
-def producer_statement(producer: str, *, model: str, model_digest: str, k: int, candidate: int | None) -> str:
-    """One honest paragraph on who wrote the change."""
+def producer_statement(producer: str, *, model: str, model_digest: str, k: int, candidate: int | None,
+                       remote_reviewers: Sequence[str] = ()) -> str:
+    """One honest paragraph on who wrote the change, and on who reviewed it when a review was remote.
+
+    ``remote_reviewers``: the ``reviewer`` fields of the attempt reviews whose ``source`` is ``remote``
+    (verdicts of other AI coding agents, taken from signed AMCP events under the owner's optional policy).
+    Without any, the text is the one of a review by the control-center session."""
     who = f"a local open-weight model (`{model}`, Ollama digest `{model_digest}`)"
+    names = ", ".join(f"`{ow.neutralize_mentions(str(r))[:60]}`" for r in remote_reviewers)
+    remote = (f" **Review source: remote.** A review of this task was not written by the control-center session: "
+              f"it came from another AI coding agent ({names}) as a signed AMCP event, under the owner's policy "
+              "for a control-center review that stays missing.") if names else ""
     if producer == "direct":
+        reviewed = ("A frontier model (Claude Code) wrote the task. Another AI coding agent reviewed the result. "
+                    "Nobody edited the change." if names else
+                    "A frontier model (Claude Code) wrote the task and reviewed the result. It did not edit the change.")
         return (f"**Junior, direct.** The change was written by {who} at its first try (candidate "
-                f"{(candidate or 0) + 1} of {k}). A frontier model (Claude Code) wrote the task and reviewed "
-                "the result. It did not edit the change.")
+                f"{(candidate or 0) + 1} of {k}). {reviewed}{remote}")
     if producer == "corrected":
+        if names:
+            return (f"**Junior, after one correction.** The first try of {who} was not accepted. A reviewer then "
+                    "gave written feedback once, with no code, and the model wrote this change (candidate "
+                    f"{(candidate or 0) + 1} of {k}). No reviewer edited it.{remote}")
         return (f"**Junior, after one correction.** The first try of {who} was not accepted. The frontier "
                 "reviewer (Claude Code) then gave written feedback once, with no code, and the model wrote "
                 f"this change (candidate {(candidate or 0) + 1} of {k}). The reviewer did not edit it.")
     if producer == "frontier":
         return (f"**Frontier.** {who[0].upper() + who[1:]} failed this task twice. A frontier model (Claude "
-                "Code) then wrote this change. It is not counted as a success of the open-weight model.")
+                f"Code) then wrote this change. It is not counted as a success of the open-weight model.{remote}")
     raise ValueError(f"unknown producer {producer!r}")
 
 
@@ -1363,9 +1616,12 @@ def _fence_safe(text: str) -> str:
 
 def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int, candidate: int | None,
             junior_title: str, junior_rationale: str, stats: ow.DiffStats,
-            commands: Sequence[Mapping[str, Any]], roots: Iterable[str] = ()) -> str:
+            commands: Sequence[Mapping[str, Any]], roots: Iterable[str] = (),
+            remote_reviewers: Sequence[str] = (), agreement: Mapping[str, Any] | None = None) -> str:
     """PR description.  Tool output is redacted first; the caller still runs
-    :func:`public_text_violations` on the result and refuses to publish on any hit."""
+    :func:`public_text_violations` on the result and refuses to publish on any hit.
+    ``remote_reviewers``: see :func:`producer_statement` (a remote review is always said).
+    ``agreement``: the agreement record of the selected junior draw (:func:`agreement_status`), if any."""
     roots = list(roots)
     rows, tails = [], []
     for c in commands:
@@ -1379,7 +1635,8 @@ def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int,
     parts = [
         task.pr_body, "", agora_task_block(task, producer), "",
         "## Who produced this change",
-        producer_statement(producer, model=model, model_digest=model_digest, k=k, candidate=candidate),
+        producer_statement(producer, model=model, model_digest=model_digest, k=k, candidate=candidate,
+                           remote_reviewers=remote_reviewers),
         "",
         f"This PR belongs to the guided junior PR loop {task.loop} (task `{task.id}`, {task.category}, "
         f"{task.specialisation}). The loop runner opened it and does not merge it.",
@@ -1401,9 +1658,21 @@ def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int,
     ]
     if task.mutation is not None:
         parts.append("- Mutation check: the new test fails on a deliberately broken copy of the code under test.")
+    if agreement and producer != "frontier":
+        parts.append(agreement_line(agreement))
     if tails:
         parts += ["", *tails]
     return "\n".join(parts).rstrip() + "\n"
+
+
+def agreement_line(record: Mapping[str, Any]) -> str:
+    """One line of a PR body on the agreement control of the selected draw."""
+    size, passing = int(record["group_size"]), int(record["passing"])
+    if record["status"] == AGREED:
+        return (f"- Agreement: **AGREED**, {size} of {passing} passing draws gave the same result. This is a control "
+                "of the loop: it is reported and it accepted nothing.")
+    return (f"- Agreement: **SINGLE**, no other passing draw gave the same result ({passing} passing draw(s)). This "
+            "is a control of the loop: it is reported and it rejected nothing.")
 
 
 def commit_message(task: Task, *, producer: str, model: str, model_digest: str) -> str:
@@ -1611,11 +1880,15 @@ def training_rows(task: Task, *, prompts: Mapping[int, str], draws: Sequence[Map
             label, kind, failed = None, "gates_pass_unreviewed", None
         rows.append({**base, "attempt": attempt, "candidate": idx, "source": "junior", "label": label,
                      "label_kind": kind, "failed_gate": failed, "has_frontier_feedback": attempt == 2,
+                     "review_source": review.source if review is not None else None,
+                     "agreement_status": (d.get("agreement") or {}).get("status"),
+                     "agreement_group_size": (d.get("agreement") or {}).get("group_size"),
                      "prompt": prompts.get(attempt, ""), "candidate_text": d.get("text", ""),
                      "diff": d.get("diff", ""), "judge_score": d.get("judge_score")})
     if frontier_draw is not None and frontier_draw.get("passed"):
         rows.append({**base, "attempt": 0, "candidate": 0, "source": "frontier", "label": 1,
                      "label_kind": "frontier_final", "failed_gate": None, "has_frontier_feedback": False,
+                     "review_source": None, "agreement_status": None, "agreement_group_size": None,
                      "prompt": prompts.get(1, ""), "candidate_text": frontier_draw.get("text", ""),
                      "diff": frontier_draw.get("diff", ""), "judge_score": None})
     return rows

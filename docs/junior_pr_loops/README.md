@@ -8,6 +8,8 @@
   `validate_diff`, the network-less sandbox, the loopback-only `LocalOllamaClient`. None of them is weakened.
 
 The harness was changed after the incident of 24 Dec 2026: see [Incident of 24 Dec 2026 and guards](#incident-of-24-dec-2026-and-guards).
+The dry run of 25 Dec 2026 ran on commit `37f2340` ([DRYRUN_REPORT_2026-12-25.md](DRYRUN_REPORT_2026-12-25.md)).
+The harness changed again after it: the agreement control and the review `source` (Amendment 2 of the pre-registration).
 Nothing has been run with the real model on this version of the harness.
 
 ## The task file
@@ -33,6 +35,7 @@ One JSON object per line. Example with two invented tasks: [example_tasks.jsonl]
 | `prepare`, `prepared_dirs` | trusted set-up commands on the base tree, and the directories they build (linked into the sandbox) |
 | `env` | extra variables for the sandbox. No provider key name, no `PATH`, no `HOME` |
 | `tools` | optional `{name: absolute path}`: the task's own executables. `{name}` as a whole argument of a command is replaced by the path |
+| `agreement` | optional `{cmd, files, timeout_s}`: a behavioural agreement check, hidden from the junior. See "The agreement control" below |
 
 **Tools per task.** A repository may need its own interpreter or toolchain. `"tools": {"python": "<venv>/bin/python"}`
 makes `{python}` mean that interpreter in the task's `checks`, `acceptance`, `tool_probe` and `prepare` commands.
@@ -63,6 +66,29 @@ the `mutation` gate is recorded as `not_run`, and a gate that did not run never 
 region to protect. When `mutation.path` is not an allowed file, nothing changes: a `search` text that does not
 apply is a defect of the task and the gate is `failed`.
 
+**The agreement control.** After the gates, the draws of an attempt that passed every gate are grouped by their
+normalised result, with no model call. For each allowed file, the content after the edit is put in a class: a Python
+file (`.py`, `.pyi`) by its syntax tree without positions, so formatting and comments do not matter (a docstring does);
+a Python file that does not parse and every other file by its text with line ends, trailing white space and runs of
+blank lines normalised. Two draws agree when every allowed file is in the same class. The selected candidate is the
+earliest draw of the largest group; between groups of the same size, the group whose earliest draw comes first
+(`rule: agreement_then_first`). Its status is `AGREED` (at least two passing draws in its group) or `SINGLE`.
+The control accepts and rejects nothing: a draw that failed a gate is never selected, a draw that passed is never
+refused, and the review decides as before. A run whose `run_config.json` has no `selection_rule` was started before
+the control and keeps `first_passing`. With `--judge-scores` the old rule `judge_ranked` applies and the groups are
+still recorded (no score is used in loop 1).
+
+A task may add a **behavioural** check, the form GWAYA uses: `"agreement": {"cmd": [...], "files": {...}, "timeout_s": 120}`.
+`cmd` is a differential command written by the frontier. It runs in the sandbox once per pair of passing draws whose
+results differ as text: the working directory is the tree of the first candidate, and the tree of the second one is
+a throw-away copy at `.agreement_other/` (a dot directory, so test collectors skip it). `files` are written into the
+first tree only, like acceptance files. Exit 0 means "same behaviour on the inputs the command generates": the two
+draws are then in one group. Any other end, a timeout included, means "different". Each pair result is kept in the
+selection record; the groups are the connected components of "agree". `selfcheck` runs the command on the base tree
+against a copy of itself, where it must exit 0, and refuses a task whose command is not an executable.
+The command and its files are hidden like the acceptance check: never in a prompt, a review file or a PR, and
+feedback that quotes one of their lines (25 characters or more) is refused.
+
 The prompt holds the guide, the context files and the allowed files. It must fit the context:
 `--num-ctx` (default 8192) minus `--num-predict` (default 2048) minus a margin gives a budget of
 5800 estimated tokens, of which 1650 are kept for the correction round. Use `context_files` with
@@ -83,8 +109,8 @@ and most take `--only all|main|pilot|anchor|reserve`, `--task-ids a,b` and `--dr
 | `validate --tasks T` | checks the file, prints its sha256. `--strict`, `--dryrun-receipt R` as for `freeze` | nothing |
 | `freeze --tasks T` | copies T into the run directory, locks its sha256. `--shape dryrun` for the 5-task dry run. `--strict`: warns about tasks without `expect_base` and `tool_probe`. `--dryrun-receipt R`: refuses a loop file that holds a task id of the dry run. Freezing the same file again does nothing, unless the harness code changed and the junior was not called yet: the lock is then renewed and `selfcheck` is to run again | run directory |
 | `prepare` | runs the tasks' `prepare` commands on the base tree (network allowed) | cache |
-| `selfcheck` | tools are there, checks pass, tool probes succeed, acceptance fails for the designed reason, mutant applies, prompt fits: on the base tree | `selfcheck.json` |
-| `attempt --attempt 1 --hard-stop ISO` | K draws per task, then the gates, then the review files. Stops | draws, selections, review files |
+| `selfcheck` | tools are there, checks pass, tool probes succeed, acceptance fails for the designed reason, mutant applies, an agreement check exits 0 on base against base, prompt fits: on the base tree | `selfcheck.json` |
+| `attempt --attempt 1 --hard-stop ISO` | K draws per task, then the gates, then the agreement control, then the review files. Stops | draws, selections, review files |
 | `attempt --attempt 2 --hard-stop ISO` | one more round for tasks reviewed `defect`, with the feedback | same |
 | `frontier --patches DIR` | applies `<task id>.patch` or `<task id>.proposal` through the same gates | `draws/<task>/frontier.json` |
 | `prs` | lists the PRs that would be opened | nothing |
@@ -202,11 +228,17 @@ In the run directory:
 - `prompts/<task>/a<attempt>.txt`: the exact prompt.
 - `draws/<task>/a<attempt>-c<i>.json`: one file per draw: text, diff, each gate, commands with their
   output tail, tokens, seconds, seed, model digest, harness fingerprint. `frontier.json` for a frontier patch.
-- `selection/a<attempt>/<task>.json`, `reviews/attempt<N>/<task>.md`, `reviews_attempt<N>.template.jsonl`.
-- `reviews_attempt<N>.jsonl`, `reviews_merge.jsonl`: written by the frontier.
+- `selection/a<attempt>/<task>.json`: the selected candidate, the rule, the agreement groups, the status of the
+  selected draw and the pair results of a behavioural check. Each draw file holds `result_classes` and its own
+  `agreement` record. `reviews/attempt<N>/<task>.md` (with the table of the groups), `reviews_attempt<N>.template.jsonl`.
+- `reviews_attempt<N>.jsonl`, `reviews_merge.jsonl`: written by the frontier. A review row may carry
+  `"source": "remote"` when it was taken from a signed AMCP verdict of another AI coding agent (off by default,
+  see [OPERATIONS.md](OPERATIONS.md)); the receipt (`remote_reviews`), the PR record and the PR body then say so.
 - `prs/<task>.json` and `.body.md`, `pr_state.json` (the caps), `merges.jsonl` (chained log).
 - `phases/*.json`: one summary per model phase (lease seconds, stops, VRAM).
-- `report.json`, `receipt_loop<N>.json` (sealed), `training_export/`.
+- `report.json`, `receipt_loop<N>.json` (sealed), `training_export/`. The receipt's `agreement` section is
+  reported only: selected candidates per status, and the rate of `ok` reviews for `AGREED` and for `SINGLE`
+  with Wilson intervals. An older receipt has no such section and stays valid.
   The sealed receipt keeps the state at the seal. A merge made later is in `merges.jsonl` and in a later `report`.
 
 ## Limits known today

@@ -22,6 +22,9 @@ One row = (task prompt, candidate, label, source):
 
 Each row also holds the system prompt, the full user prompt of that attempt, the model's text, the
 diff, the judge score if one was recorded, and `has_frontier_feedback` (true for the second attempt).
+Since Amendment 2 of the pre-registration it also holds `agreement_status` (`AGREED`, `SINGLE`, or null for a
+draw that failed a gate), `agreement_group_size`, and `review_source` (`control-center` or `remote`).
+The agreement status changes no label: it is a control of the loop, not a gate.
 
 Rules built into the export:
 
@@ -112,8 +115,59 @@ The anchor set chooses models at every loop, so its reading drifts upward over t
 The fresh tasks of each new loop are the independent check. If the two disagree for two loops in a
 row, draw a new anchor set from a new inventory and say so in the pre-registration.
 
-## 5. What is not done here
+## 5. After loop 1 (owner, 25 December 2026)
+
+Order of the owner, recorded in Amendment 2 (g) of [PREREG_LOOP1.md](PREREG_LOOP1.md). It starts once the
+first 100 tasks are sealed (`receipt_loop1.json`) and the export is written. Nothing below is started by the
+runner or by the supervisor. Each step has its own small pre-registration, written before its data is read,
+with modest thresholds, its own PR with a `t4_job` contract and its own GPU slot.
+
+### 5.1 Judge: replay, calibration, retraining
+
+1. **Replay.** The JEPA-X² judge scores every stored junior draw of loop 1 that reached the gates: the passing
+   ones and the failed ones, all attempts. The generator is unloaded first (section 2: the two do not fit on the
+   T4 together). The scores go into a JSONL file `{task_id, attempt, candidate, score}`; no draw, selection or
+   receipt of loop 1 is changed.
+2. **Labels.** 1 for a candidate that passed every gate and whose frontier review is `ok`; 0 for a draw that
+   failed a gate or whose review is `defect`. A draw that passed the gates and was not reviewed has no label and
+   is not used as a positive. A row whose `review_source` is `remote` is reported apart.
+3. **Calibration (no training).** On the held-out clusters: AUROC with a bootstrap interval, a shuffled-label
+   control, and the reliability of the score at the thresholds that would be used. Next to it, the two readings
+   that need no judge: the `ok` rate of `AGREED` and of `SINGLE` candidates from the receipt (section
+   `agreement`), and the judge's AUROC inside each of the two groups.
+4. **Retraining.** Only after step 3 is written down. One variable per run; controls: the base judge and a
+   judge trained on shuffled labels, scored by the same function. Held-out by cluster. **The anchor set is
+   never used for training**, here or anywhere.
+
+### 5.2 Generator: distillation
+
+Sections 3 and 4 apply. Data: `junior_success` rows (verified answers of the junior) and `frontier_final` rows
+(frontier corrections written as `.proposal` files). Evaluation on the anchor set, threshold +5 points, with the
+guard on the held-out clusters. Whether `AGREED` successes are weighted differently from `SINGLE` ones is a
+variable of that pre-registration, not a default.
+
+### 5.3 The complete stack for loop 2
+
+Loop 2 is prepared with the three parts together: the generator (retrained or not, by the result of 5.2), the
+agreement control (unchanged, or with the behavioural form on more tasks), and the calibrated judge.
+
+The pre-registration of loop 2 **may** hold a rule that lets a candidate skip a part of the frontier review
+when it is `AGREED` **and** its judge score is above a threshold fixed in advance. Such a rule needs, written
+before loop 2 starts:
+
+- the threshold, chosen on loop 1 data only, and the part of the review that is skipped;
+- **a guard on false accepts**: a random sample of the skipped candidates is still reviewed in full by the
+  frontier (the sample size and the draw are fixed in advance), and a false-accept rate above the stated bound
+  ends the rule for the rest of the loop;
+- what the two targets mean under the rule, so that a success with a lighter review is counted apart;
+- the kill criteria of section 9 of the loop 1 pre-registration, unchanged.
+
+Until such a pre-registration is merged, every candidate gets the full frontier review, and the judge is used
+for ranking only.
+
+## 6. What is not done here
 
 - No adapter is trained, exported or served by this repository's runner.
-- No threshold of the judge is set.
+- No threshold of the judge is set. No rule lets a candidate skip a review.
+- The judge has not been replayed on the dry-run draws: 18 draws on the 5 easiest tasks calibrate nothing.
 - No Qwen 4 work: deferred by the owner.
