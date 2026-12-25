@@ -90,8 +90,14 @@ No code.
 - **A1, `strict_blocks`.** A SEARCH/REPLACE block without its own `FILE:` line is attached to the previous `FILE:`
   line when nothing but blank lines or code fences stands between the two blocks; otherwise the draw is refused at the
   gate `parse` with the reason. Invariant in strict mode: as many edits as SEARCH markers, or a refusal. A run frozen
-  without the switch keeps the old parser (the night waves keep it too). The PR body reports how many loop-1 draws
-  dropped a block (read from the stored draw texts, read-only).
+  without the switch keeps the old parser (the night waves keep it too). A block that is not closed before the next
+  one starts, or that is cut at the end of the answer, is refused too.
+  **Read on loop 1's stored draws** (read only, 25 Dec 2026, 23:02 UTC, while its attempt 2 was running): of 468
+  junior draws (300 at attempt 1, 168 at attempt 2), 10 had a block ignored without a word (25 blocks). In 7 of them
+  (21 blocks) the block had no `FILE:` line of its own: strict parsing attaches it. In 3 a block was not closed (cut
+  at the end, or not closed before the next one): strict parsing refuses the draw at `parse`. None of the 10 passed
+  every gate (7 stopped at `acceptance`, 1 at `apply`, 2 not gated yet). The dry run had 1 such draw, the
+  cross-repository run none.
 - **A2, `lint_new_files`.** A check whose command carries a lint allow-list (`-A <lint>` after `--` for clippy) is run a
   second time when the edit creates a file: the allowed lints become warnings (`-W`), `-D warnings` is dropped and the
   output is JSON; a diagnostic whose primary span lies in a created file fails the gate `checks`. Findings in files of

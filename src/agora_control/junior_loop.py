@@ -703,10 +703,14 @@ class Switches:
     fewshot: bool = False            # C5: one past success of the same repository and category (freeze --fewshot-file)
     draws_by_category: tuple[tuple[str, int], ...] = ()  # C6: K per category; a category not named keeps the run's K
     think_for: tuple[str, ...] = ()  # C7: Ollama's ``think`` for these categories only (measured apart)
+    strict_blocks: bool = False      # A1: a block without its own FILE: line is attached or refused, never dropped
+    lint_new_files: bool = False     # A2: a check's lint allow-list applies to the files of the base tree only
+    doc_check: str = "off"           # A3: selfcheck on a guide that asks for a doc comment the acceptance does not test
 
 
 LOOP1_SWITCHES = Switches()
-_BOOL_SWITCHES = ("prompt_heuristics", "test_skeleton", "fewshot")
+_BOOL_SWITCHES = ("prompt_heuristics", "test_skeleton", "fewshot", "strict_blocks", "lint_new_files")
+DOC_CHECK_MODES = ("off", "warn", "refuse")
 MAX_DRAWS = 10
 
 
@@ -734,6 +738,10 @@ def parse_switches(obj: Any) -> Switches:
     if not isinstance(think, list) or not set(think) <= set(CATEGORIES) or len(set(think)) != len(think):
         raise SwitchError(f"think_for must be a list of distinct categories of {CATEGORIES}")
     out["think_for"] = tuple(sorted(think))
+    if "doc_check" in obj:
+        if obj["doc_check"] not in DOC_CHECK_MODES:
+            raise SwitchError(f"doc_check must be one of {DOC_CHECK_MODES}")
+        out["doc_check"] = obj["doc_check"]
     return Switches(**out)
 
 
@@ -1320,6 +1328,97 @@ def strip_thinking(content: str) -> tuple[str, int]:
     if "<think>" in content:
         return "", len(content.split("<think>", 1)[1].strip())
     return content, 0
+
+
+# --- A2: the lint allow-list of a check applies to the files of the base tree only (switch ``lint_new_files``) ---
+#
+# In loop 1 a check such as ``cargo clippy ... -- -D warnings -A clippy::needless_range_loop`` allowed a lint in the
+# whole crate, so a new test file could carry it unseen.  When an edit creates a file, such a check runs a second
+# time with the allowed lints at the warning level, no ``-D warnings`` and JSON output; a diagnostic whose primary
+# place is in a created file fails the gate ``checks``.  Diagnostics in files of the base tree stay allowed.  Only
+# ``cargo clippy`` allow-lists are read (``-A lint``, ``--allow lint``, ``-Alint`` after ``--``).
+
+def created_files(diff_text: str) -> list[str]:
+    """Files a diff creates (``new file mode``)."""
+    out, current = [], None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            m = re.match(r"^diff --git a/(\S+) b/(\S+)$", line)
+            current = m.group(2) if m else None
+        elif line.startswith("new file mode") and current:
+            out.append(current)
+    return out
+
+
+def lint_new_files_cmd(cmd: Sequence[str]) -> list[str] | None:
+    """The second pass of a ``cargo clippy`` check with an allow-list, or None for any other command."""
+    if "clippy" not in cmd or "--" not in cmd:
+        return None
+    cut = list(cmd).index("--")
+    head, tail = list(cmd[:cut]), list(cmd[cut + 1:])
+    out: list[str] = []
+    allowed = False
+    i = 0
+    while i < len(tail):
+        arg = tail[i]
+        if arg in ("-A", "--allow") and i + 1 < len(tail):
+            out += ["-W", tail[i + 1]]
+            allowed, i = True, i + 2
+            continue
+        if arg.startswith("-A") and len(arg) > 2:
+            out.append("-W" + arg[2:])
+            allowed = True
+        elif arg in ("-D", "--deny") and i + 1 < len(tail) and tail[i + 1] == "warnings":
+            i += 2
+            continue
+        elif arg != "-Dwarnings":
+            out.append(arg)
+        i += 1
+    if not allowed:
+        return None
+    return [*head, "--message-format=json", "--", *out]
+
+
+def _same_file(reported: str, created: str) -> bool:
+    a, b = Path(reported).as_posix().lstrip("./"), Path(created).as_posix()
+    return a == b or b.endswith("/" + a) or a.endswith("/" + b)
+
+
+def new_file_diagnostics(output: str, created: Sequence[str]) -> list[str]:
+    """The rendered diagnostics of a ``--message-format=json`` output whose primary span is in a created file."""
+    hits = []
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        message = row.get("message") if isinstance(row, dict) and row.get("reason") == "compiler-message" else None
+        if not isinstance(message, dict):
+            continue
+        spans = [sp for sp in message.get("spans") or [] if isinstance(sp, dict) and sp.get("is_primary")]
+        if any(_same_file(str(sp.get("file_name", "")), f) for sp in spans for f in created):
+            hits.append(str(message.get("rendered") or message.get("message") or "").rstrip())
+    return hits
+
+
+# --- A3: a guide that asks for a doc comment the acceptance check does not test (switch ``doc_check``) ---------
+
+_DOC_ASKED_RE = re.compile(r"\bdoc[ -]?comments?\b|\bdocstrings?\b|\bdocumentation comments?\b|`///`|`/--", re.IGNORECASE)
+_DOC_TESTED_RE = re.compile(r"__doc__|docstring|get_doc|///|//!|/--|#\[doc|doc[ _-]?comment", re.IGNORECASE)
+
+
+def doc_check_gap(task: Task) -> str | None:
+    """A sentence when the guide asks for a doc comment or a docstring and the acceptance check (its command and its
+    files) tests none; else None.  A heuristic on the texts: it can miss a check written another way."""
+    if not _DOC_ASKED_RE.search(task.guide):
+        return None
+    tested = " ".join(task.acceptance.cmd) + "\n" + "\n".join(text for _, text in task.acceptance.files)
+    if _DOC_TESTED_RE.search(tested):
+        return None
+    return (f"task {task.id}: the guide asks for a doc comment or a docstring, and the acceptance check tests none "
+            "(the review then has to catch a missing one)")
 
 
 # --- gates -------------------------------------------------------------------------------

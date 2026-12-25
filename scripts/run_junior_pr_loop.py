@@ -452,12 +452,14 @@ class Loop:
                 gates.append(jl.gate("apply", "failed", jl.redact_public(cp.stderr[-400:], self.roots())))
                 return out
         else:
+            strict = self.switches.strict_blocks and kind == "proposal"
             try:
-                proposal = ow.parse_proposal(text)
+                proposal = ow.parse_proposal(text, strict=strict)
             except ow.PolicyViolation as exc:
                 gates.append(jl.gate("parse", "failed", str(exc)))
                 return out
-            gates.append(jl.gate("parse", "passed"))
+            # A1 (loop 2): how many blocks were attached to the FILE: line before them; loop 1 records nothing
+            gates.append(jl.gate("parse", "passed", attached_blocks=proposal.attached) if strict else jl.gate("parse", "passed"))
             out["title"], out["rationale"] = proposal.title, proposal.rationale
             try:
                 for e in proposal.edits:
@@ -588,7 +590,7 @@ class Loop:
             if (dst / rel).is_file():
                 os.utime(dst / rel, None)
 
-    def sandbox_gates(self, task: jl.Task, tree_src: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def sandbox_gates(self, task: jl.Task, tree_src: Path, diff: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Gates checks, acceptance, mutation on throw-away copies.  Returns (gates, command records)."""
         (self.cache / "sandbox").mkdir(parents=True, exist_ok=True)
         sb = Path(tempfile.mkdtemp(prefix=f"jl-{task.id}-", dir=str(self.cache / "sandbox")))
@@ -601,7 +603,7 @@ class Loop:
             self.copy_tree(tree_src, tree, task)
             if not task.checks:
                 gates.append(jl.gate("checks", "not_applicable", "the task declares no repository check"))
-            failed = None
+            failed = why = None
             for c in task.checks:
                 r = self.sandboxed(task, c.cmd, tree, home, c.timeout_s, roots)
                 status = "passed" if r["rc"] == 0 else "failed"
@@ -609,9 +611,25 @@ class Loop:
                 if status == "failed":
                     failed = c.name
                     break
+            new_files = jl.created_files(diff) if self.switches.lint_new_files and not failed else []
+            for c in task.checks if new_files else ():  # A2 (loop 2): no allow-list on the files the edit creates
+                second = jl.lint_new_files_cmd(c.cmd)
+                if second is None:
+                    continue
+                r = self.sandboxed(task, tuple(second), tree, home, c.timeout_s, roots, keep_output=True)
+                hits = jl.new_file_diagnostics(r.pop("output"), new_files)
+                if hits:
+                    r["tail"] = jl.redact_public("\n\n".join(hits), roots)[-1500:]
+                commands.append({"name": f"{c.name} (new files, without the allow-list)", "kind": "check",
+                                 "status": "failed" if hits else "passed", **r})
+                if hits:
+                    failed = c.name
+                    why = (f"check '{c.name}' failed on the new file(s) {', '.join(new_files)}: {len(hits)} finding(s) "
+                           "of a lint that its allow-list allows on the files of the base tree only")
+                    break
             if task.checks:
-                gates.append(jl.gate("checks", "failed" if failed else "passed",
-                                     f"check '{failed}' failed" if failed else f"{len(task.checks)} check(s) passed",
+                why = why or (f"check '{failed}' failed" if failed else f"{len(task.checks)} check(s) passed")
+                gates.append(jl.gate("checks", "failed" if failed else "passed", why,
                                      tail=commands[-1]["tail"][-600:] if failed else ""))
             if failed:
                 return gates, commands
@@ -650,7 +668,7 @@ class Loop:
         m = self.materialise(task, text, kind=kind)
         gates, commands = m["gates"], []
         if gates[-1]["gate"] == "scope" and gates[-1]["status"] == "passed":
-            more, commands = self.sandbox_gates(task, m["wt"])
+            more, commands = self.sandbox_gates(task, m["wt"], m["diff"])
             gates += more
         passed, failed = jl.draw_verdict(task, gates)
         return {"gates": gates, "commands": commands, "passed": passed, "failed_gate": failed, "gated": True,
@@ -859,6 +877,12 @@ def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:  # noqa: C901 -
     for c in task.context_files:
         if files.get(c.path) is None:
             problems.append(f"context file {c.path} does not exist at the base commit")
+    gap = jl.doc_check_gap(task) if loop.switches.doc_check != "off" else None
+    if gap:  # A3 (loop 2): refused only on the word 'refuse', and never for a frozen anchor or reserve task
+        if loop.switches.doc_check == "refuse" and task.role not in ("anchor", "reserve"):
+            problems.append(gap)
+        else:
+            extra["warnings"] = [gap]
     problems += jl.range_problems(task, files)
     if task.mutation is not None:
         source = loop.file_at_base(task, task.mutation.path)
