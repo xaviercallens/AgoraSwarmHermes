@@ -928,11 +928,14 @@ def test_infra_on_the_default_branch_waits_and_never_writes_stop_merging(toy4, c
     # the merge commit's check never got a runner: not a broken default branch, so no STOP_MERGING
     toy.gh.merge_commit_checks = [{"name": "ci", "status": "completed", "conclusion": "success", "id": 3},
                                   {"name": "macos", "status": "completed", "conclusion": "failure", "id": 4,
+                                   "details_url": "https://github.com/own/proj/actions/runs/77/job/4",
                                    "output": {"annotations_count": 1}}]
     toy.gh.annotations["4"] = [NOT_ACQUIRED]
     assert toy.cli("collect") == 0 and not (toy.run_dir / "STOP_MERGING").exists()
     rec = json.loads((toy.run_dir / "prs" / "readme.json").read_text())
     assert rec["base_ci_after_merge"]["infra"] == ["macos"] and rec["base_ci_after_merge"]["failed"] == []
+    assert rec["base_ci_after_merge"]["infra_rerun"] == ["gh run rerun 77 --failed -R own/proj"]   # suggested only
+    assert "infra_rerun" not in toy.runner.commit_checks("own/proj", "main")                       # nothing to re-run
     # a check-run answer that says it has no annotation is not asked for them
     toy.gh.merge_commit_checks[1]["output"] = {"annotations_count": 0}
     before = len(toy.gh.calls)

@@ -706,6 +706,30 @@ def test_ci_stopped_by_github_infrastructure_waits_suggests_one_rerun_and_stops_
     assert sup.pr_phase(after, T0 - dt.timedelta(hours=1)) == "merged_unchecked"   # not settled on an infra reading
 
 
+def test_infra_on_the_default_branch_after_a_merge_is_waited_for_with_a_suggested_rerun(tmp_path):
+    """The merge commit's own CI has a job that no runner took: no STOP_MERGING, no NEEDS_HUMAN, a note with the
+    suggested re-run, a slow poll; once the default branch is green, the merge is settled."""
+    rig = reviewed_rig(tmp_path, prs="open")
+    rig.tick()                                         # prs
+    rig.tick()                                         # collect: CI green
+    add_merge_reviews(rig.run, ["t1", "t2"], clock=rig.clock)
+    rig.runner.base_ci = {**INFRA, "infra_rerun": ["gh run rerun 77 --failed -R own/proj"]}
+    seen = [rig.tick() for _ in range(8)]
+    assert any((r["ran"] or {}).get("step") == "merge-reviewed" for r in seen)
+    assert all(r["state"] != sup.NEEDS_HUMAN for r in seen) and not (rig.run / "STOP_MERGING").exists()
+    notes = [n for n in seen[-1]["notes"] if "after the merge of" in n]
+    assert notes and "CI stopped by GitHub infrastructure (macos), not a failure" in notes[0]
+    assert "gh run rerun 77 --failed -R own/proj" in notes[0] and "suggested, not run" in notes[0]
+    assert sup.RunView(rig.run).kill_flags()["merged_breaking_base"] == []
+    p = sup.plan(sup.RunView(rig.run), rig.cfg, adopted_at=jl.parse_utc(rig.state()["adopted_at"]), acks={},
+                 now=rig.clock())
+    assert [s.interval_minutes for s in p.steps if s.key == "collect"] == [float(rig.cfg.collect_idle_minutes)]
+    assert p.waiting_ci and not p.done
+    rig.runner.base_ci = dict(GREEN)                   # the re-run passed
+    states = [rig.tick()["state"] for _ in range(30)]
+    assert states[-1] == sup.DONE
+
+
 def test_a_moved_head_needs_a_merge_review_of_the_new_head(tmp_path):
     """rusty-SUNDIALS #106: "Update branch" moved the head; the supervisor asks for a review of the new head."""
     rig = reviewed_rig(tmp_path, prs="open")

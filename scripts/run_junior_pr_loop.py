@@ -1405,10 +1405,10 @@ def with_check_evidence(repo: str, rollup: Any) -> list[dict[str, Any]]:
     """The checks of a PR or commit, each failing GitHub Actions check with the evidence ``jl.check_is_infra``
     reads: the messages of its annotations and, for ``timed_out``, the number of steps its job ran.
 
-    Source: the raw conclusion of ``statusCheckRollup`` / the check-runs API, not the ``bucket`` of
-    ``gh pr checks``, which is derived from it, drops the conclusion and maps it differently across ``gh``
-    versions.  Annotations and steps come from the check-runs and jobs APIs (read-only; a job id of GitHub
-    Actions is its check-run id).  An answer that cannot be read adds nothing: the check then stays failed."""
+    Source: the raw conclusion of ``statusCheckRollup`` / the check-runs API.  The ``bucket`` of ``gh pr checks``
+    is derived from it and coarser (five buckets for more conclusions), and the annotations and steps need the
+    API anyway: the check-runs and jobs APIs (read-only; a job id of GitHub Actions is its check-run id).  An
+    answer that cannot be read adds nothing: the check then stays failed."""
     out = []
     for raw in rollup if isinstance(rollup, list) else []:
         item = dict(raw)
@@ -1435,7 +1435,11 @@ def commit_checks(repo: str, ref: str) -> dict[str, Any]:
     runs = [{"__typename": "CheckRun", "name": c.get("name"), "status": str(c.get("status", "")).upper(),
              "conclusion": str(c.get("conclusion") or "").upper(), "id": c.get("id"), "detailsUrl": c.get("details_url"),
              "annotations_count": (c.get("output") or {}).get("annotations_count", 1)} for c in data["check_runs"]]
-    return jl.ci_summary(with_check_evidence(repo, runs))
+    checks = with_check_evidence(repo, runs)
+    out = jl.ci_summary(checks)
+    if out["infra"]:  # suggested only: nothing runs it
+        out["infra_rerun"] = jl.ci_infra_reruns(checks, repo)
+    return out
 
 
 def base_update_evidence(task: jl.Task, rec: dict[str, Any], pr: dict[str, Any]) -> dict[str, Any]:

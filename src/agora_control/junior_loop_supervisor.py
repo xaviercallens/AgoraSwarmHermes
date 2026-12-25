@@ -809,7 +809,18 @@ def _plan_ci_and_merges(view: RunView, cfg: Config, scored: Sequence[jl.Task],  
             old_merges += 1 if "base_ci_after_merge" not in rec else 0
             continue
         if phase == "merged_unchecked":
-            poll_fast = True
+            after = rec.get("base_ci_after_merge")
+            if isinstance(after, dict) and after.get("infra") and not after.get("pending") and "error" not in after:
+                # the default branch after this merge has a check that GitHub ended without judging it: wait,
+                # re-run once later; every other merge into that repository waits too (merge-reviewed refuses)
+                poll_slow = True
+                p.waiting_ci = True
+                rerun = "; ".join(after.get("infra_rerun") or []) or "re-run the job from the commit's checks page"
+                p.notes.append(f"default branch of {t.repo} after the merge of {t.id}: CI stopped by GitHub "
+                               f"infrastructure ({', '.join(after['infra'])}), not a failure: wait, then re-run once "
+                               f"(suggested, not run: {rerun})")
+            else:
+                poll_fast = True
             continue
         ci = ci_state(rec, now)
         if ci in ("unread", "pending"):
