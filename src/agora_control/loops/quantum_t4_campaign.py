@@ -16,9 +16,10 @@ Implements the 3-stage neuro-symbolic Quantum + Constructive Lean 4 Quantum camp
     length-confounding audit (`|len_ratio - 1|`), `< 0.85` held-out deduplication, Disk-2 JSONL
     output (`quantumlm_sft.jsonl`, `quantumlm_dpo.jsonl`), and optional Redis STM sync.
   - **Stage 3 (`run_quantum_t4_ker_v0_training_and_ratchet`)**:
-    Executes `execute_t4_gpu_campaign(target="quantumlm", ...)` under exclusive `gpu_lease.py` /
-    Disk-2 lockfile + `<= 4,800 MiB` VRAM cap (`>= 4,300 MiB` free headroom preserved, `FP16 + NF4`,
-    `bf16=False`), trains and audits a length-invariant `ker(V_0)` orthogonal null-space adapter
+    Executes `execute_t4_gpu_campaign(target="quantumlm", ...)` (the P0 null-space proxy step: no base
+    model loaded) under exclusive `gpu_lease.py` / Disk-2 lockfile + `<= 4,800 MiB` VRAM cap (`>= 4,300 MiB`
+    free headroom preserved, fp32 parameters with FP16 autocast on CUDA, no quantization, `bf16=False`),
+    trains and audits a 64-dim rank-8 length-invariant `ker(V_0)` orthogonal null-space scorer
     (`||B A V_0^T||_F < 1e-5`), evaluates exact Dual-Path Mann-Whitney / ROC-trapezoid Honest AUROC
     + shuffled-label permutation control on 12 disjoint length-deconfounded Quantum + Lean4-Quantum
     evaluation pairs, runs the 5-Gate Monotone Ratchet, and seals a canonical SHA-256 JSON receipt.
@@ -2844,6 +2845,8 @@ def _fit_single_ker_v0_arm(
             device = torch.device("cuda:0")
             if safe_cuda_fraction > 0.0:
                 torch.cuda.set_per_process_memory_fraction(safe_cuda_fraction, device=0)
+            # The peak is per process: reset it so this arm's peak is not inherited from earlier work
+            torch.cuda.reset_peak_memory_stats(0)
             v0_t = torch.tensor(v0, device=device, dtype=torch.float32)
             p0_t = torch.eye(dim, device=device, dtype=torch.float32) - (v0_t.T @ v0_t)
             b_p = torch.nn.Parameter(torch.tensor(b_mat, device=device, dtype=torch.float32))
@@ -2870,7 +2873,7 @@ def _fit_single_ker_v0_arm(
                 b_mat = b_p.detach().cpu().tolist()
                 a_proj = (a_p @ p0_t).detach().cpu().tolist()
                 peak_cuda_mib = round(float(torch.cuda.max_memory_allocated(0)) / (1024.0 * 1024.0), 3)
-                backend = "pytorch_cuda_fp16_nf4_t4"
+                backend = "pytorch_cuda_fp16_t4"
 
     delta_w = [
         [sum(b_mat[i][r] * a_proj[r][j] for r in range(rank)) for j in range(dim)]
@@ -3157,6 +3160,8 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
         [sft_file, dpo_file],
         settings={
             "steps": int(steps),
+            # a CPU dry-run pass must never let a later CUDA-required run skip as "pass"
+            "require_cuda": bool(require_cuda),
             "held_out_count": len(held_out_pairs),
             **({"seed": int(seed)} if seed is not None else {}),
             **({"extra_held_out_pairs": len(extra_held_out_pairs)} if extra_held_out_pairs else {}),
@@ -3166,10 +3171,11 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
     fp_path = work_dir / LAST_TRAINED_QUANTUM_FINGERPRINT_FILE
     if skip_if_unchanged and fp_path.is_file() and fp_path.read_text(encoding="utf-8").strip() == current_fingerprint:
         skip_payload: dict[str, Any] = {
-            "schema": "agora.quantum_t4_campaign.stage3_receipt/1.1",
+            "schema": "agora.quantum_t4_campaign.stage3_receipt/1.2",
             "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "status": "pass",
             "training_skipped": True,
+            "execution_backend": "none",
             "dataset_fingerprint": current_fingerprint,
             "run_dir": str(immutable_run_dir),
             "reason": "Skipped redundant retraining: datasets, settings, and code fingerprint unchanged.",
@@ -3200,7 +3206,7 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
             gpu_lease_file=work_dir / "gpu_lease" / "t4.lock",
         )
 
-    # 1. Execute core T4 `quantumlm` job (`nf4_fp16_qlora`, `fp16=True`, `bf16=False`, `gpu_lease` in `finally`)
+    # 1. Execute the T4 `quantumlm` P0 proxy step (no base model, no quantization, `gpu_lease` in `finally`)
     t4_exec_rep = execute_t4_gpu_campaign(
         target="quantumlm",
         paths=paths,
@@ -3210,7 +3216,12 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
         require_cuda=require_cuda,
         nvidia_smi_runner=nvidia_smi_runner,
     )
-    if t4_exec_rep.status != "pass":
+    # A CPU fallback of the proxy step is `not_run` by design; an explicit CPU dry run may still go on to the
+    # measured scorer below, but a refusal with nothing executed (backend "none") stops here.
+    cpu_dry_run_ok = (
+        (not require_cuda) and t4_exec_rep.execution_backend == "cpu_fallback" and bool(t4_exec_rep.jobs_executed)
+    )
+    if t4_exec_rep.status != "pass" and not cpu_dry_run_ok:
         return {
             "status": t4_exec_rep.status,
             "exit_code": t4_exec_rep.exit_code,
@@ -3253,13 +3264,23 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
             break
 
     t4_job = t4_exec_rep.jobs_executed[0]
-    combined_max_p0 = max(
-        float(t4_job["metrics"]["leakage_frobenius_after_p0"]),
-        float(scorer_metrics["max_bav0t_fro"]),
-    )
+    # Only measured leakages count: the proxy step's CPU fallback trains nothing and reports null
+    measured_p0 = [float(scorer_metrics["max_bav0t_fro"])]
+    if t4_job["metrics"].get("leakage_frobenius_after_p0") is not None:
+        measured_p0.append(float(t4_job["metrics"]["leakage_frobenius_after_p0"]))
+    combined_max_p0 = max(measured_p0)
     peak_vram_used = max(
-        float(t4_job["metrics"].get("peak_cuda_allocated_mib", 0.0)),
+        float(t4_job["metrics"].get("peak_cuda_allocated_mib") or 0.0),
         float(scorer_metrics["peak_cuda_allocated_mib"]),
+    )
+    scorer_on_cuda = str(scorer_metrics.get("backend", "")).startswith("pytorch_cuda") and (
+        float(scorer_metrics["peak_cuda_allocated_mib"]) > 0.0
+    )
+    # cuda_t4 (or cuda:<device> off a T4) only when both the proxy step and the scorer ran on CUDA
+    stage3_backend = (
+        t4_exec_rep.execution_backend
+        if (t4_exec_rep.execution_backend.startswith("cuda") and scorer_on_cuda)
+        else "cpu_fallback"
     )
     min_free_observed = (
         min(snap.free_vram_mib, post_snap.free_vram_mib)
@@ -3277,7 +3298,7 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
 
     ratchet_verdict = evaluate_5gate_ratchet(
         CandidateEvalMetrics(
-            adapter_id="jepa-quantumlm-7b-ker-v0-v2.3.0-w17",
+            adapter_id="jepa-quantumlm-ker-v0-64d-scorer-v2.3.0-w17",
             incumbent_pass_rate=incumbent_pref,
             candidate_pass_rate=candidate_pref,
             shuffled_control_pass_rate=equal_ctrl_pref,
@@ -3296,17 +3317,26 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
         and length_ok
         and ratchet_verdict.promoted
     )
-    status_str: Literal["pass", "fail"] = "pass" if overall_ok else "fail"
+    status_str: Literal["pass", "fail", "not_run"] = "pass" if overall_ok else "fail"
+    if require_cuda and not stage3_backend.startswith("cuda"):
+        # CUDA was required but the proxy step or the scorer did not run on it: not a T4 result
+        status_str = "not_run"
 
     receipt_payload: dict[str, Any] = {
-        "schema": "agora.quantum_t4_campaign.stage3_receipt/1.1",
+        "schema": "agora.quantum_t4_campaign.stage3_receipt/1.2",
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "status": status_str,
         "training_skipped": False,
         "dataset_fingerprint": current_fingerprint,
         "run_dir": str(immutable_run_dir),
-        "execution_backend": t4_exec_rep.execution_backend,
-        "precision_policy": {"quantization": "nf4_fp16_qlora", "fp16": True, "bf16": False},
+        "execution_backend": stage3_backend,
+        "model_loaded": None,
+        "precision_policy": {
+            "quantization": "none",
+            "params_dtype": "float32" if scorer_on_cuda else "python float (CPU)",
+            "fp16_autocast": scorer_on_cuda,
+            "bf16": False,
+        },
         "vram_coexistence": {
             "max_vram_budget_mib": T4_QUANTUM_MAX_VRAM_MIB,
             "min_free_headroom_required_mib": T4_MIN_FREE_HEADROOM_MIB,
@@ -3325,6 +3355,8 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
             "job_id": t4_job["job_id"],
             "sft_records": len(sft_rows),
             "dpo_records": len(dpo_rows),
+            "upstream_status": t4_exec_rep.status,
+            "upstream_execution_backend": t4_exec_rep.execution_backend,
             "upstream_receipt_sha256": t4_exec_rep.receipt_sha256,
         },
         "ker_v0_honest_auroc_evaluation": scorer_metrics,
@@ -3342,7 +3374,7 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
         fp_path.write_text(current_fingerprint + "\n", encoding="utf-8")
     return {
         **receipt_payload,
-        "exit_code": 0 if status_str == "pass" else 1,
+        "exit_code": {"pass": 0, "fail": 1}.get(status_str, 2),
         "receipt_path": str(resolved_receipt),
     }
 

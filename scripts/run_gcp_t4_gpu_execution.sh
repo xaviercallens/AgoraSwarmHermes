@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
-# Turnkey GPU Execution Runner for AgoraSwarmHermes When the GCP Tesla T4 Is Free.
+# Runner for `agora-ctl t4-exec` on a free Tesla T4: the P0 null-space proxy step.
 #
-# Enforces all AgoraSwarmHermes AGENTS.md & AgoraSpec/HardwareFinOpsNightly.lean guards:
-#   - Disk-2 storage offload (`/mnt/disks/disk-socrateai-local-1/agora_control/`) for HF/Torch caches & checkpoints
-#   - Live Tesla T4 VRAM headroom check (`>= 6,200 MiB` free at admission; `>= 4,300 MiB` free preserved)
+# What runs: per job family, a 2,048-parameter adapter (B 64x16, A 16x64) trained on 64-dim hashed
+# character-trigram features. No base model is loaded, no quantization is applied, no ratchet is evaluated.
+#
+# Guards (AgoraSwarmHermes AGENTS.md & AgoraSpec/HardwareFinOpsNightly.lean):
+#   - Disk-2 storage offload (`/mnt/disks/disk-socrateai-local-1/agora_control/`) for caches & checkpoints
+#   - Live Tesla T4 VRAM headroom check (admission threshold per job; `>= 4,300 MiB` free preserved)
 #   - Exclusive `gpu_lease.py` / Disk-2 lockfile acquisition & `EXIT / INT / TERM` release
-#   - Turing `SM 7.5` `NF4 + FP16 GradScaler` precision discipline (`BF16` disabled)
-#   - Optional chaining of full 7B `JEPA-QuantumLM` `ker(V_0)` NF4+FP16 overnight training
-#     from `SocrateAI-Scientific-QuantumComputing` (`--with-full-quantumlm-7b`)
+#   - CUDA required: without torch CUDA in the ML interpreter the job is `not_run` (exit 2), never a CPU `pass`
+#   - FP16 autocast + GradScaler on Turing `SM 7.5` (`BF16` disabled)
+#   - Each run writes a new receipt under `nightly/receipts/t4_exec/` (never overwritten)
 #   - Optional `--auto-poweroff-ephemeral` ONLY for disposable Spot T4 VMs (never shuts down persistent host by default)
+#
+# `--with-full-quantumlm-7b` was removed (26 Dec 2026): it ran the QuantumComputing GPU suite without
+# `--with-hf-nf4`, so it trained no LLM at all. Run that repository's script directly when an LLM run is wanted.
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 JOB_TARGET="all"
 STEPS="32"
-WITH_FULL_QUANTUMLM_7B="0"
 AUTO_POWEROFF_EPHEMERAL="0"
 QUANTUM_REPO=""
 
@@ -34,15 +39,16 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --with-full-quantumlm-7b)
-      WITH_FULL_QUANTUMLM_7B="1"
-      shift
+      echo "ERROR: --with-full-quantumlm-7b was removed: it never trained a 7B model (the chained script ran without --with-hf-nf4)." >&2
+      echo "       Run SocrateAI-Scientific-QuantumComputing/scripts/run_agora_t4_quantum_pr.sh --with-hf-nf4 directly for an LLM run." >&2
+      exit 2
       ;;
     --auto-poweroff-ephemeral)
       AUTO_POWEROFF_EPHEMERAL="1"
       shift
       ;;
     *)
-      echo "Usage: $0 [--job all|jepa_x|gwaya|gwen|quantumlm] [--steps 32] [--quantum-repo PATH] [--with-full-quantumlm-7b] [--auto-poweroff-ephemeral]" >&2
+      echo "Usage: $0 [--job all|jepa_x|gwaya|gwen|quantumlm|biolm] [--steps 32] [--quantum-repo PATH] [--auto-poweroff-ephemeral]" >&2
       exit 2
       ;;
   esac
@@ -123,21 +129,11 @@ if [[ -n "${QUANTUM_REPO}" ]]; then
 fi
 PYTHONPATH="${REPO_ROOT}/src" "${TASKSET_PREFIX[@]}" "${PY_BIN}" -m agora_control.cli t4-exec "${PLAN_ARGS[@]}"
 
-echo "=== [3/4] Executing P0 Null-Space LoRA + Verifier-Reward RL on Free GCP Tesla T4 ==="
+echo "=== [3/4] Executing the P0 null-space proxy step on the free Tesla T4 (CUDA required) ==="
 EXEC_ARGS=(--mode execute --job "${JOB_TARGET}" --steps "${STEPS}")
 if [[ -n "${QUANTUM_REPO}" ]]; then
   EXEC_ARGS+=(--quantum-repo "${QUANTUM_REPO}")
 fi
 PYTHONPATH="${REPO_ROOT}/src" "${TASKSET_PREFIX[@]}" "${ML_PY_BIN}" -m agora_control.cli t4-exec "${EXEC_ARGS[@]}"
 
-if [[ "${WITH_FULL_QUANTUMLM_7B}" == "1" ]]; then
-  echo "=== [4/4] Chaining Coexistence-Safe NF4+FP16 ker(V_0) JEPA-QuantumLM Training & Honest AUROC Gate ==="
-  if [[ -z "${QUANTUM_REPO}" || ! -f "${QUANTUM_REPO}/scripts/run_agora_t4_quantum_pr.sh" ]]; then
-    echo "ERROR: SocrateAI-Scientific-QuantumComputing (Wave 8 PR #11) not found; clone it to Disk 2 or pass --quantum-repo." >&2
-    exit 2
-  fi
-  "${TASKSET_PREFIX[@]}" "${QUANTUM_REPO}/scripts/run_agora_t4_quantum_pr.sh" \
-    --out-dir "${AGORA_CONTROL_ROOT}/nightly/t4_checkpoints/jepa_quantumlm_t4"
-else
-  echo "=== [4/4] GPU Execution Complete — Sealed Receipt at ${AGORA_CONTROL_ROOT}/nightly/receipts/t4_gpu_execution_receipt.json ==="
-fi
+echo "=== [4/4] Done: this run's receipt is the newest file in ${AGORA_CONTROL_ROOT}/nightly/receipts/t4_exec/ (path also in the JSON above) ==="

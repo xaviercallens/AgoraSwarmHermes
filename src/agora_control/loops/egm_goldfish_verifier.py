@@ -847,7 +847,8 @@ def run_egm_goldfish_t4_verification(
         }
 
     if t4_snap.admission_ok:
-        backend: Literal["cuda_t4", "cpu_dry_run"] = "cuda_t4"
+        # nvidia-smi admitted the T4, but whether Ollama ran the verifier on it is not measured here
+        backend: Literal["ollama_device_unverified", "cpu_dry_run"] = "ollama_device_unverified"
     elif allow_cpu_dry_run and not t4_snap.gpu_present:
         backend = "cpu_dry_run"
     else:
@@ -1100,7 +1101,7 @@ def run_egm_goldfish_t4_verification(
                     summary = "GO (0 blocking findings across all cold Goldfish stages; awaiting H-TIER human review)."
 
             # Live T4 GPU mode: dispatch cold stateless Ollama critique with keep_alive=0
-            if backend == "cuda_t4":
+            if backend == "ollama_device_unverified":
                 cold_text = json.dumps(
                     {
                         "stage": stage_name,
@@ -1153,7 +1154,7 @@ def run_egm_goldfish_t4_verification(
 
     cpu_pin = apply_egm_cpu_pinning((2, 3, 4, 5, 6, 7))
     lease_meta: dict[str, Any] = {"acquired": False}
-    if backend == "cuda_t4":
+    if backend == "ollama_device_unverified":
         with acquire_t4_gpu_lease(
             owner="agora-egm-goldfish-verifier",
             lock_path=lock_path,

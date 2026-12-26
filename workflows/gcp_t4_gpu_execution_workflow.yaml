@@ -2,51 +2,60 @@ name: "gcp_t4_gpu_execution_workflow"
 version: "1.0"
 goal_ids: ["G0", "G2", "G3", "G4", "G5"]
 
+# `agora-ctl t4-exec`: the P0 null-space proxy step (corrected 26 Dec 2026).
+# Each job trains a 2,048-parameter adapter (B 64x16, A 16x64) on 64-dim hashed character-trigram
+# features of its rows. No base model is loaded, no quantization is applied, no ratchet is evaluated.
+# `model_declared` / `quantization_declared` name the family the data was prepared for, not what runs.
+job_kind: "p0_nullspace_proxy_step"
+
 hardware_contract:
   target_gpu: "NVIDIA Tesla T4 (15,360 MiB, Compute Capability 7.5 Turing)"
   min_free_headroom_mib: 4300
   default_admission_free_mib: 6200
-  precision_policy: "NF4 4-bit + FP16 GradScaler (BF16 strictly disabled on SM 7.5)"
+  precision_policy: "fp32 parameters, FP16 autocast + GradScaler on CUDA; no quantization; BF16 disabled on SM 7.5"
+  cuda_required: "default; without torch CUDA the run is not_run (exit 2). --allow-cpu-fallback trains nothing and is never a pass"
   exclusive_lease: "/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py + atomic Disk-2 lockfile"
   storage_offload_root: "/mnt/disks/disk-socrateai-local-1/agora_control"
+  receipts: "nightly/receipts/t4_exec/t4_exec_<job>_<UTC stamp>_<sha8>.json, one new file per run, never overwritten"
   finops_monthly_cap_usd: 150.0
 
 jobs:
-  - job_id: "dream-job-1-jepa-x-p0-grpo"
+  - job_id: "dream-job-1-jepa-x-p0-proxy-grpo"
     target_family: "jepa_x"
-    base_model: "Qwen/Qwen2.5-Coder-1.5B-Instruct"
-    quantization: "fp16_lora"
+    model_declared: "Qwen/Qwen2.5-Coder-1.5B-Instruct"
+    quantization_declared: "fp16_lora"
     rl_objective: "kernel_grpo"
     required_free_vram_mib: 5800
-  - job_id: "dream-job-2-gwaya-3b-repair-lora-dpo"
+  - job_id: "dream-job-2-gwaya-p0-proxy-repair-dpo"
     target_family: "gwaya"
-    base_model: "Qwen/Qwen2.5-Coder-3B-Instruct"
-    quantization: "nf4_fp16_qlora"
+    model_declared: "Qwen/Qwen2.5-Coder-3B-Instruct"
+    quantization_declared: "nf4_fp16_qlora"
     rl_objective: "cascade_dpo"
     required_free_vram_mib: 6200
-  - job_id: "dream-job-3-gwen-7b-last-resort-lora"
+  - job_id: "dream-job-3-gwen-p0-proxy-last-resort"
     target_family: "gwen"
-    base_model: "Qwen/Qwen2.5-Coder-7B-Instruct"
-    quantization: "nf4_fp16_qlora"
+    model_declared: "Qwen/Qwen2.5-Coder-7B-Instruct"
+    quantization_declared: "nf4_fp16_qlora"
     rl_objective: "kernel_grpo"
     required_free_vram_mib: 7800
-  - job_id: "dream-job-4-jepa-quantumlm-7b-ker-v0"
+  - job_id: "dream-job-4-jepa-quantumlm-p0-proxy-ker-v0"
     target_family: "quantumlm"
-    base_model: "Qwen/Qwen2.5-Coder-7B-Instruct"
-    quantization: "nf4_fp16_qlora"
+    model_declared: "Qwen/Qwen2.5-Coder-7B-Instruct"
+    quantization_declared: "nf4_fp16_qlora"
     rl_objective: "ker_v0_quantum_dpo"
     required_free_vram_mib: 7800
     sister_repository: "xaviercallens/SocrateAI-Scientific-QuantumComputing"
-  - job_id: "dream-job-5-jepa-biolm-7b-ker-v0"
+  - job_id: "dream-job-5-jepa-biolm-p0-proxy-ker-v0"
     target_family: "biolm"
-    base_model: "Qwen/Qwen2.5-Coder-7B-Instruct"
-    quantization: "nf4_fp16_qlora"
+    model_declared: "Qwen/Qwen2.5-Coder-7B-Instruct"
+    quantization_declared: "nf4_fp16_qlora"
     rl_objective: "ker_v0_biolm_dpo"
     required_free_vram_mib: 7800
     sister_repository: "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics"
     contamination_cutoff_commit: "d3e0aeb"
-    note: "Bioinformatics code model (not a biological predictor); real 7B Amendment B2 training runs via HiveMind T4_biolm_b2_oncology_queue.json (36-task bank, >=12 validation)."
+    note: "Bioinformatics code model (not a biological predictor). This job is the P0 proxy step only; 7B Amendment B2 training is a separate HiveMind queue (T4_biolm_b2_oncology_queue.json)."
 
+# Not evaluated by t4-exec (no held-out pass rate, control, RankMe or AUROC is measured); listed for jobs that do measure them.
 promotion_ratchet:
   gate_1_monotone_improvement: "candidate_pass_rate > incumbent_pass_rate"
   gate_2_shuffled_control_margin: "candidate_pass_rate - shuffled_control_pass_rate >= 0.08"
