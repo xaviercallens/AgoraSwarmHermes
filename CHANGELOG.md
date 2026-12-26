@@ -46,6 +46,23 @@ a run frozen or registered before v1.0.0 keeps its behaviour on this harness (go
   loop 1: 39 of 39 frontier PRs equal their validated patches, 6 of 6 carried-over rows equal their reviewed
   change). The live copies outside the repository were not changed.
 
+### T4 execution receipts (PR #55)
+- **Honest T4 receipts** (`agora-ctl t4-exec`): the device is labelled from what ran (`cuda_t4` only when every
+  job's own metrics show the CUDA backend and a CUDA peak above 0); a declared model is kept apart from a loaded
+  one, and `model_loaded` is `null` because the P0 null-space proxy step loads no model; the literal ratchet inputs
+  are gone and the ratchet is `not_evaluated`; each run writes its own immutable receipt instead of overwriting one
+  file.
+- **T4 PR watcher**: a torch CUDA preflight before any GPU job (no CUDA: `not_run`, no job, no lease, no receipt),
+  per-job VRAM admission (each job's own need, 7,800 MiB for the GPU jobs, so that 4,300 MiB stay free), and
+  timeouts that neither hang a head nor abort the pass.
+
+### Known limits
+- An EGM refusal race can still spend one of the T4 PR watcher's attempts.
+- A direct `t4-exec` on a CUDA GPU that is not a T4 can report `pass`; the receipt then carries the real device
+  name.
+- The night reviewer's deny rules match command text and cannot block every shell write; the wrapper's tamper and
+  ledger checks catch changes to the review files only (OPERATIONS.md section 11, residual risk).
+
 ### Version
 - The package version is 1.0.0 everywhere it is written (`pyproject.toml`, `agora_control.__version__`,
   `CITATION.cff`); before this release they said 0.5.0, 0.1.0 and 0.2.0.
