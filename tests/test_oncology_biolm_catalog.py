@@ -117,6 +117,8 @@ def test_t4_biolm_job_discovery_cli_and_builder(tmp_path: Path, monkeypatch) -> 
     ctrl = tmp_path / "ctrl"
     monkeypatch.setenv("AGORA_GPU_LEASE_FILE", str(ctrl / "gpu_lease" / "t4.lock"))
     monkeypatch.setenv("AGORA_GPU_LEASE_SCRIPT", "")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setitem(sys.modules, "torch", None)
     dream_dir = ctrl / "nightly" / "dream_datasets"
     onc_repo = tmp_path / "onc"
     onc_shards = onc_repo / "results" / "jepa_biolm"
@@ -139,7 +141,7 @@ def test_t4_biolm_job_discovery_cli_and_builder(tmp_path: Path, monkeypatch) -> 
 
     # Plan via dream_dir (auto-discovered) and via oncology_repo override
     specs_dream = build_free_t4_execution_plan(paths=paths, dream_dir=dream_dir, job_filter="biolm")
-    assert len(specs_dream) == 1 and specs_dream[0].job_id == "dream-job-5-jepa-biolm-7b-ker-v0"
+    assert len(specs_dream) == 1 and specs_dream[0].job_id == "dream-job-5-jepa-biolm-p0-proxy-ker-v0"
     assert specs_dream[0].rl_objective == "ker_v0_biolm_dpo"
 
     (onc_shards / "lora_sft_biolm.jsonl").write_text((dream_dir / "lora_sft_biolm.jsonl").read_text(encoding="utf-8"), encoding="utf-8")
@@ -156,4 +158,6 @@ def test_t4_biolm_job_discovery_cli_and_builder(tmp_path: Path, monkeypatch) -> 
         require_cuda=False,
         nvidia_smi_runner=lambda: None,
     )
-    assert exec_rep.status == "pass" and len(exec_rep.jobs_executed) == 1
+    # CPU fallback trains nothing: not_run (exit 2), labelled cpu_fallback, never pass
+    assert exec_rep.status == "not_run" and exec_rep.exit_code == 2 and len(exec_rep.jobs_executed) == 1
+    assert exec_rep.execution_backend == "cpu_fallback"

@@ -31,6 +31,8 @@ from agora_control.loops.nightly_distillation_loop import run_nightly_cycle
 from agora_control.loops.pr_swarm_loop import parse_pr_task_contract, plan_pr_dispatch
 from agora_control.loops.socrate_hermes_eval_loop import FOUR_STAGE_LADDER, OPENWEIGHT_CASCADE_ORDER
 from agora_control.loops.t4_gpu_execution import (
+    T4_JOB_DESCRIPTION,
+    T4_JOB_KIND,
     build_free_t4_execution_plan,
     execute_free_t4_training,
     probe_t4_device,
@@ -123,14 +125,21 @@ def main(argv: list[str] | None = None) -> int:
     p_dtrain.add_argument("--skip-7b", action="store_true", help="Skip local 7B Gwen stage and emit Spot T4 handoff")
     p_dtrain.add_argument("--receipt-out", type=Path, default=None, help="Optional extra JSON path for training receipt")
 
-    p_t4 = sub.add_parser("t4-exec", help="Check, plan, or execute P0 Null-Space LoRA + GRPO/DPO jobs on a free GCP Tesla T4")
+    p_t4 = sub.add_parser(
+        "t4-exec",
+        help="Check, plan, or execute the P0 null-space proxy step (2,048-parameter adapter, no base model) on a free Tesla T4",
+    )
     p_t4.add_argument("--mode", choices=("check", "plan", "execute"), default="check")
     p_t4.add_argument("--job", choices=("all", "jepa_x", "gwaya", "gwen", "quantumlm", "biolm"), default="all")
     p_t4.add_argument("--dream-dir", type=Path, default=None, help="Override Dream datasets directory")
     p_t4.add_argument("--quantum-repo", type=Path, default=None, help="Path to SocrateAI-Scientific-QuantumComputing checkout")
     p_t4.add_argument("--oncology-repo", type=Path, default=None, help="Path to SocrateAI-Scientific-Oncology-Epigenetics checkout")
-    p_t4.add_argument("--steps", type=int, default=24, help="Optimization steps per adapter job")
-    p_t4.add_argument("--allow-cpu-fallback", action="store_true", help="Allow deterministic CPU fallback when CUDA is absent")
+    p_t4.add_argument("--steps", type=int, default=24, help="Optimization steps per proxy job")
+    p_t4.add_argument(
+        "--allow-cpu-fallback",
+        action="store_true",
+        help="Without CUDA, run a CPU check that trains nothing; the run is reported not_run (exit 2), never pass",
+    )
 
     p_egm = sub.add_parser(
         "egm-verify",
@@ -311,7 +320,14 @@ def main(argv: list[str] | None = None) -> int:
                 oncology_repo=args.oncology_repo,
                 job_filter=args.job,
             )
-            _print_json({"control_root": str(paths.control_root), "jobs": [asdict(s) for s in specs]})
+            _print_json(
+                {
+                    "control_root": str(paths.control_root),
+                    "job_kind": T4_JOB_KIND,
+                    "job_description": T4_JOB_DESCRIPTION,
+                    "jobs": [asdict(s) for s in specs],
+                }
+            )
             return 0 if specs else 2
         rep_t4 = execute_free_t4_training(
             paths=paths,

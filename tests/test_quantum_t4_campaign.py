@@ -409,7 +409,10 @@ def test_dual_path_auroc_length_audit_and_end_to_end_cli_campaign(
         assert saved_sha == recomputed_sha
         s3 = saved["stage3_training_and_ratchet"]
         assert s3["p0_orthogonality"]["max_bav0t_fro"] < 1e-5
-        assert s3["precision_policy"] == {"quantization": "nf4_fp16_qlora", "fp16": True, "bf16": False}
+        # CPU dry run: no quantization, no fp16 autocast, and the backend says what ran
+        assert s3["precision_policy"]["quantization"] == "none" and s3["precision_policy"]["bf16"] is False
+        assert s3["execution_backend"] == "cpu_fallback" and s3["model_loaded"] is None
+        assert "nf4" not in json.dumps(s3).lower() and "-7b-" not in s3["ratchet_5gate_decision"]["summary"]
         assert s3["ratchet_5gate_decision"]["promoted"] is True
         auroc_eval = s3["ker_v0_honest_auroc_evaluation"]["held_out_honest_auroc"]
         assert auroc_eval["auroc_mann_whitney"] >= 0.80

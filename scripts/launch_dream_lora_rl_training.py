@@ -6,8 +6,11 @@ across `JEPA-X` (1.5B), `GWAYA` (3B), and `Gwen` (7B last resort).
 Modes:
   - `--mode dry-verify` (default, 0 MiB GPU VRAM): Validates all generated Dream datasets on Disk 2,
     executes an exact `P0 = I - V_0^T V_0` orthogonal subspace LoRA + GRPO policy-gradient step on CPU,
-    verifies `||B A_proj V_0^T||_F < 1e-9`, evaluates the 5-gate Monotone Ratchet, and emits exact
-    training commands for Local T4 (post-06:30 UTC under `gpu_lease`) and GCP Ephemeral Spot T4 (`~$0.16/h`).
+    verifies `||B A_proj V_0^T||_F < 1e-9`, and emits exact training commands for Local T4 (post-06:30 UTC
+    under `gpu_lease`) and GCP Ephemeral Spot T4 (`~$0.16/h`). The 5-gate ratchet is reported as
+    `not_evaluated`: dry-verify measures no candidate pass rate, control, RankMe or AUROC.
+  - `--mode execute-t4`: runs `agora-ctl t4-exec`'s P0 null-space proxy step (2,048-parameter adapter, no base
+    model loaded). With `--allow-cpu-fallback` and no CUDA it trains nothing and exits 2 (`not_run`).
   - `--mode spot-plan`: Prints the exact `jepa_x_t4_launcher.py --mode ephemeral-spot --auto-poweroff` commands
     respecting the `$150/mo` GCP FinOps ceiling.
 """
@@ -25,15 +28,14 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from agora_control.config import AgoraPaths  # noqa: E402
 from agora_control.loops.dream_lora_rl_pipeline import verify_p0_nullspace_lora_and_grpo_step  # noqa: E402
-from agora_control.loops.nightly_distillation_loop import CandidateEvalMetrics, evaluate_5gate_ratchet  # noqa: E402
 from agora_control.loops.socrate_hermes_eval_loop import wait_for_t4_or_spot_fallback  # noqa: E402
-from agora_control.loops.t4_gpu_execution import execute_free_t4_training  # noqa: E402
+from agora_control.loops.t4_gpu_execution import T4_RATCHET_NOT_EVALUATED, execute_free_t4_training  # noqa: E402
 
 DEFAULT_DREAM_DIR = Path("/mnt/disks/disk-socrateai-local-1/agora_control/nightly/dream_datasets")
 
 
 def verify_dream_datasets_and_ratchet(dream_dir: Path) -> dict[str, object]:
-    """Validate Dream SFT LoRA, GRPO, and DPO datasets + P0 null-space GRPO step + 5-gate ratchet."""
+    """Validate Dream SFT LoRA, GRPO, and DPO datasets + P0 null-space GRPO step (the ratchet is not evaluated)."""
     manifest_path = dream_dir / "dream_training_manifest.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"Dream manifest not found at {manifest_path}; run `run_nocturnal_10scenario_campaign.py` first.")
@@ -50,25 +52,12 @@ def verify_dream_datasets_and_ratchet(dream_dir: Path) -> dict[str, object]:
     p0_step = verify_p0_nullspace_lora_and_grpo_step()
     gpu_status = wait_for_t4_or_spot_fallback(required_free_mib=6200, max_wait_s=0.5)
 
-    # Evaluate 5-gate Monotone Promotion Ratchet readiness on candidate scorecard
-    ratchet_check = evaluate_5gate_ratchet(
-        CandidateEvalMetrics(
-            adapter_id="dream_nocturnal_cascade_p0_v2",
-            incumbent_pass_rate=0.636,
-            candidate_pass_rate=0.800,
-            shuffled_control_pass_rate=0.100,
-            wiki_prose_delta_abs=0.0008,
-            max_p0_annihilation=float(p0_step["leakage_frobenius_after_p0"]),
-            rankme=84.5,
-            trap_auroc=0.91,
-            gwaya_zero_stub_passed=True,
-        )
-    )
+    # No candidate is trained or scored here, so the ratchet has no measured inputs: never feed it literals
     return {
         "dream_dir": str(dream_dir),
         "verified_dataset_lines": verified_line_counts,
         "p0_nullspace_grpo_step": p0_step,
-        "ratchet_readiness": asdict(ratchet_check),
+        "ratchet_readiness": dict(T4_RATCHET_NOT_EVALUATED, reason="dry-verify measures no candidate: no pass rate, control, RankMe or AUROC."),
         "gpu_admission_status": asdict(gpu_status),
         "training_jobs": manifest.get("training_jobs", []),
     }
