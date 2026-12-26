@@ -6,7 +6,7 @@ the supervisor, the headless session) so that each rule is tested with fakes:
 * :mod:`.policy` - the owner policy file: repositories whose loop PRs get no CI, known pre-existing failures;
 * :mod:`.reviews` - a validated append of review rows under a lock (checked by the run's frozen harness,
   :mod:`.reviews_validate`), and the review claim;
-* :mod:`.diffs` - one hunk-aware comparison of two diffs, file by file;
+* :mod:`.diffs` - one comparison of two diffs: file by file, the changed lines in order;
 * :mod:`.night_reviewer` - when a separate headless frontier session may start, its prompt and settings, the
   tamper check of the review files and the kill-criterion-3 lines of its journal;
 * :mod:`.strict_updates` - one ``update-branch`` at a time on repositories that require up-to-date branches,

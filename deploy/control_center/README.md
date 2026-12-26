@@ -27,5 +27,5 @@ systemctl --user daemon-reload && systemctl --user enable --now agora-night-revi
 
 Every tool stops by itself after `--authorised-until` (exit 0, "nothing done"); disable its timer then. Off
 switches without touching the units: `~/ops/PAUSE` (all), `~/ops/NO_NIGHT_REVIEWER`, `~/ops/NO_BRANCH_UPDATER`,
-`~/ops/NO_FRONTIER_ROWS`, `~/ops/NO_KNOWN_FALSE_STOP`. Details: `docs/junior_pr_loops/OPERATIONS.md`, section
-"Control-center automation".
+`~/ops/NO_FRONTIER_ROWS`, `~/ops/NO_KNOWN_FALSE_STOP`, `~/ops/NO_HAND_MERGE`. Details:
+`docs/junior_pr_loops/OPERATIONS.md`, section 11 "Control-center automation".

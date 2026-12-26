@@ -62,10 +62,11 @@ hidden acceptance line.
   `fetch` with `--filter` against a local path. If a command is interrupted, do not rerun it before reading
   `sudo -n journalctl -k --since "-20 min" | grep -i -E "oom|Killed process"` and `pgrep -c git`.
 
-**Kill criterion 3 (false descriptions above 20 %).** {KILL3_STATUS}
-If you find a PR whose title or description is false although its attempt review said `description_true: true`,
-write its merge row as `defect` and start your journal entry with the line `KILL CRITERION 3: <task id>`.
-{KILL3_RULE} Do not write that line for any other reason.
+**False descriptions (kill criterion 3).** {KILL3_STATUS}
+If a PR's title or description is false although its attempt review said `description_true: true`, write its
+merge row as `defect` and put the line `FALSE DESCRIPTION: <task id>` in your journal entry (one line per PR, at the
+start of the line). The wrapper adds these findings to the run's count; when false descriptions are above 20 % of
+the reviewed candidates (from 10 reviewed on), {KILL3_RULE} Do not write that line for any other reason.
 
 If something is unexpected (a run in NEEDS_HUMAN, a kill flag, a PR that changed after its review, a merged PR
 that broke a branch), stop reviewing and write it at the top of the journal entry.

@@ -81,6 +81,7 @@ def cmd_review_claim(a: argparse.Namespace) -> int:
 # --- night reviewer ---------------------------------------------------------------------------------
 
 def supervisor_json_lines(supervisor: str, *args: str, timeout: float = 600) -> list[Any]:
+    """The JSON lines the supervisor prints (``list`` prints one object per line)."""
     p = subprocess.run([supervisor, *args], capture_output=True, text=True, timeout=timeout)
     out = []
     for line in p.stdout.splitlines():
@@ -89,6 +90,16 @@ def supervisor_json_lines(supervisor: str, *args: str, timeout: float = 600) -> 
         except ValueError:
             continue
     return out
+
+
+def supervisor_json(supervisor: str, *args: str, timeout: float = 600) -> Any:
+    """The one JSON document the supervisor prints (``tick --dry-run`` prints it indented, over several lines);
+    None when the output is not JSON."""
+    p = subprocess.run([supervisor, *args], capture_output=True, text=True, timeout=timeout)
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return None
 
 
 def launch_session(argv: list[str], cwd: Path, out_f: Path, err_f: Path, timeout_s: int,
@@ -131,7 +142,7 @@ def cmd_night_reviewer(a: argparse.Namespace) -> int:
         now=now,
         runs=lambda: [o["run_dir"] for o in supervisor_json_lines(sup, "list", timeout=300)
                       if isinstance(o, dict) and o.get("active") and o.get("run_dir")],
-        tick=lambda rd: next(iter(supervisor_json_lines(sup, "tick", "--run-dir", rd, "--dry-run")), None),
+        tick=lambda rd: supervisor_json(sup, "tick", "--run-dir", rd, "--dry-run"),
         launch=lambda argv, cwd, out_f, err_f, t: launch_session(argv, cwd, out_f, err_f, t, cfg.extra_env_unset))
     test = (a.test_run_dir, json.loads(a.test_items)) if a.test_run_dir else None
     print(json.dumps(night_reviewer.run_once(cfg, fx, test_run=test)))
@@ -171,6 +182,10 @@ def cmd_frontier_merge_rows(a: argparse.Namespace) -> int:
 
 
 def cmd_hand_merge(a: argparse.Namespace) -> int:
+    off = common.switched_off(_ops(a), "NO_HAND_MERGE")
+    if off:
+        print(f"{off} present: nothing merged")
+        return EXIT_OK
     log_file = Path(a.log_file) if a.log_file else common.control_dir(a.control_dir) / "maintenance" / "hand_merges.jsonl"
     try:
         hand_merge.merge_all(a.repo, Path(a.run_dir), Gh(), _auth(a), now=now, sleep=time.sleep, log_file=log_file,

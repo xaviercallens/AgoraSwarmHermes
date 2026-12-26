@@ -12,11 +12,15 @@ effects (the supervisor's ``list`` and ``tick --dry-run``, the session itself, t
 * :func:`review_snapshot` / :func:`tampered` - the session may only *append* rows (through the append tool): the
   size and hash of every review file before, and the check after that the old bytes are unchanged (lesson of
   arXiv 2611.31480: an agent that runs as the evaluator's user can change what the evaluator set up).
-* :func:`kill3_line` - the first ``KILL CRITERION 3`` line the session added to its journal.
+* :func:`false_description_ids` / :func:`kill3_status` - the session writes one ``FALSE DESCRIPTION: <task id>``
+  line per PR whose text it finds false at the merge review; the wrapper keeps these findings per run and adds them
+  to the false descriptions of the run's attempt reviews.  Kill criterion 3 is crossed only when the rate is above
+  ``FALSE_DESCRIPTION_KILL_RATE`` with at least ``FALSE_DESCRIPTION_MIN_REVIEWED`` reviewed candidates, read the
+  way the supervisor reads it.
 * :func:`run_once` - one timer call: off switches, end of the authorisation, a run lock, the claim, the launch,
-  the checks after it.  Kill criterion 3 (false descriptions above 20 %) **stops merging by default**
-  (``STOP_MERGING`` in the run directory); ``kill3_mode="record"`` only records it, which is what the owner chose
-  for loop 1 on 26 December 2026 ("Oui fusionne les PRs").
+  the checks after it.  A crossed kill criterion 3 **stops merging by default** (``STOP_MERGING`` in the run
+  directory); ``kill3_mode="record"`` only records it, which is what the owner chose for loop 1 on 26 December 2026
+  ("Oui fusionne les PRs").
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from agora_control import junior_loop as jl
+from agora_control import junior_loop_supervisor as sup
 from agora_control.control_center import reviews
 
 KINDS = ("review", "merge_review", "fix_review_file", "fix_review_row")
@@ -40,6 +45,8 @@ PROMPT_TEMPLATE = TEMPLATES / "night_reviewer_prompt.md"
 SETTINGS_TEMPLATE = TEMPLATES / "night_reviewer_settings.json"
 _PLACEHOLDER_RE = re.compile(r"\{[A-Z][A-Z0-9_]*\}")
 KILL3_PREFIX = "KILL CRITERION 3"
+FINDING_PREFIXES = ("FALSE DESCRIPTION:", "KILL CRITERION 3:")  # the second: the form of the loop-1 prompt
+FINDINGS_FILE = "false_descriptions.json"
 HOLDER = "night-reviewer"
 
 
@@ -157,9 +164,9 @@ def render(template: str, values: Mapping[str, str]) -> str:
 
 def kill3_rule(cfg: Config) -> str:
     if cfg.kill3_mode == "record":
-        return ("The wrapper records it for the owner, who decided to keep merging the PRs whose merge review is ok "
-                "(it writes no STOP_MERGING).")
-    return "The wrapper then writes STOP_MERGING in the run directory: nothing more is merged until the owner decides."
+        return ("the wrapper records the crossing for the owner, who chose to keep merging the PRs whose merge review "
+                "is ok (no STOP_MERGING).")
+    return "the wrapper writes STOP_MERGING in the run directory: nothing more is merged until the owner decides."
 
 
 def prompt_values(cfg: Config, run_dir: str, work: Path, items: Sequence[Mapping[str, Any]], home: str) -> dict[str, str]:
@@ -190,11 +197,33 @@ def tampered(run_dir: Path, before: Mapping[str, Sequence[Any]]) -> list[str]:
     return bad
 
 
-def kill3_line(journal_tail: str) -> str | None:
+def false_description_ids(journal_tail: str) -> list[str]:
+    """The task ids of every ``FALSE DESCRIPTION: <task id>`` line (or the loop-1 form ``KILL CRITERION 3: <id>``)."""
+    out: list[str] = []
     for line in journal_tail.splitlines():
-        if line.startswith(KILL3_PREFIX):
-            return line.strip()
-    return None
+        for prefix in FINDING_PREFIXES:
+            if line.startswith(prefix):
+                words = line[len(prefix):].split()
+                if words and words[0] not in out:
+                    out.append(words[0].strip(".,;"))
+    return out
+
+
+def kill3_status(run_dir: Path, merge_findings: Sequence[str]) -> dict[str, Any]:
+    """False descriptions of a run: those of its attempt reviews (the scored tasks, as the supervisor reads them)
+    plus the merge-review findings on tasks whose reviews judged the description true.  ``crossed``: above
+    ``FALSE_DESCRIPTION_KILL_RATE`` with at least ``FALSE_DESCRIPTION_MIN_REVIEWED`` reviewed candidates."""
+    view = sup.RunView(Path(run_dir))
+    facts, counted = view.facts(), view.counted()
+    scored = [*counted["counted"], *counted["dryrun"]]
+    reviews_ = [r for tid in scored for r in (facts[tid].review1, facts[tid].review2) if r is not None]
+    block = jl.description_block(reviews_)
+    already = {r.task_id for r in reviews_ if r.description_true is False}
+    extra = sorted({t for t in merge_findings if t in set(scored) and t not in already})
+    n, k = block["reviewed_candidates"], block["false_descriptions"] + len(extra)
+    rate = k / n if n else None
+    crossed = rate is not None and n >= jl.FALSE_DESCRIPTION_MIN_REVIEWED and rate > jl.FALSE_DESCRIPTION_KILL_RATE
+    return {"reviewed": n, "false": k, "from_merge_review": extra, "rate": rate, "crossed": crossed}
 
 
 def session_summary(output: str) -> str:
@@ -276,6 +305,45 @@ def run_once(cfg: Config, fx: Effects, *, test_run: tuple[str, list[dict[str, An
             reviews.claim_release(cfg.claim_file, HOLDER)
 
 
+def _kill3(cfg: Config, fx: Effects, run_dir: Path, found: list[str], ts: str, journal: Path,
+           log: Callable[[str], None], result: dict[str, Any], *, test: bool) -> None:
+    """Record the merge-review findings of a session and read kill criterion 3 with them."""
+    store = cfg.nr_dir / FINDINGS_FILE
+    try:
+        known = json.loads(store.read_text())
+    except (OSError, ValueError):
+        known = {}
+    ids = sorted(set(known.get(str(run_dir), [])) | set(found))
+    if not test:
+        known[str(run_dir)] = ids
+        store.write_text(json.dumps(known, indent=1, sort_keys=True) + "\n")
+    try:
+        status = kill3_status(run_dir, ids)
+    except (OSError, ValueError, KeyError, TypeError) as exc:  # an unreadable run: say so, never a silent pass
+        status = {"crossed": None, "error": f"{type(exc).__name__}: {exc}"}
+    result["false_descriptions"], result["kill3_status"] = found, status
+    log(f"false descriptions found at the merge review in {ts}: {found}; kill criterion 3: {status}")
+    if not status.get("crossed"):
+        return
+    line = (f"{KILL3_PREFIX}: {status['false']} false descriptions of {status['reviewed']} reviewed candidates "
+            f"({100 * status['rate']:.1f} %, line above {100 * jl.FALSE_DESCRIPTION_KILL_RATE:.0f} %), with the merge-review "
+            f"findings {status['from_merge_review']}")
+    with (cfg.nr_dir / "kill_criterion_3.log").open("a") as fh:
+        fh.write(f"{jl.iso_utc(fx.now())} {ts} {line}\n")
+    if cfg.kill3_mode == "stop" and not test:
+        stop = run_dir / "STOP_MERGING"
+        if not stop.exists():
+            stop.write_text(f"{jl.iso_utc(fx.now())}: {line}; read by the night-reviewer wrapper after session {ts}.\n"
+                            "Stop merging, report to the owner. Remove this file only on the owner's word.\n")
+        note = "STOP_MERGING written in the run directory"
+    else:
+        note = f"recorded for the report (kill3_mode {cfg.kill3_mode}; authorised by {cfg.authorised_by})"
+    with journal.open("a") as fh:
+        fh.write(f"\n## {jl.iso_utc(fx.now())} {KILL3_PREFIX} crossed (wrapper)\n{line}. {note}.\n")
+    log(f"{line}: {note}")
+    result["kill3"] = line
+
+
 def _launch(cfg: Config, fx: Effects, dec: Mapping[str, Any], run_dir: Path, state_f: Path,
             log: Callable[[str], None], *, test: bool) -> dict[str, Any]:
     nr = cfg.nr_dir
@@ -305,23 +373,9 @@ def _launch(cfg: Config, fx: Effects, dec: Mapping[str, Any], run_dir: Path, sta
     log(f"end {ts} rc={rc} {summary}")
     result: dict[str, Any] = {"launched": True, "rc": rc, "summary": summary, "work": str(work)}
     tail = journal.read_bytes()[jsize:].decode("utf-8", "replace") if journal.exists() else ""
-    kill = kill3_line(tail)
-    if kill:
-        with (nr / "kill_criterion_3.log").open("a") as fh:
-            fh.write(f"{jl.iso_utc(fx.now())} {ts} {kill}\n")
-        if cfg.kill3_mode == "stop" and not test:
-            stop = run_dir / "STOP_MERGING"
-            if not stop.exists():
-                stop.write_text(f"{jl.iso_utc(fx.now())}: {kill} (false descriptions above 20 %), found by the night "
-                                f"reviewer in session {ts}.\nStop merging, report to the owner. Remove this file only on "
-                                "the owner's word.\n")
-            note = "STOP_MERGING written in the run directory"
-        else:
-            note = f"recorded for the report (kill3_mode {cfg.kill3_mode}; authorised by {cfg.authorised_by})"
-        with journal.open("a") as fh:
-            fh.write(f"\n## {jl.iso_utc(fx.now())} {KILL3_PREFIX} crossed (wrapper)\n{kill}. {note}.\n")
-        log(f"{KILL3_PREFIX} reported ({kill}): {note}")
-        result["kill3"] = kill
+    found = false_description_ids(tail)
+    if found:
+        _kill3(cfg, fx, run_dir, found, ts, journal, log, result, test=test)
     bad = tampered(run_dir, before)
     if bad:
         log(f"ALERT: rows written before this session were changed in: {' '.join(bad)}")

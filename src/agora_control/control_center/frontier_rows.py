@@ -7,7 +7,8 @@ only when, for the PR's **current** head:
 * every check finished and none failed (a check that GitHub stopped, such as ``cancelled``, is logged and waits
   for a re-run); a PR with no check at all is accepted, as the live tool did;
 * the PR's change equals the validated reference patch (``<reference dir>/<task id>.patch``, the patch that passed
-  every gate), compared file by file and hunk-aware (:mod:`.diffs`); a file without a patch is not comparable.
+  every gate), compared file by file, changed lines in order (:mod:`.diffs`); a file without a patch is not
+  comparable.
 
 The supervisor then merges it with ``include_frontier_patches``.
 """

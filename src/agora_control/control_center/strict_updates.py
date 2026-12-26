@@ -86,7 +86,7 @@ def carry_row(pr: PrInfo, now_iso: str, reviewer: str) -> dict[str, Any]:
     return {"task_id": pr.task_id, "verdict": "ok", "head_sha": pr.head, "reviewed_at": now_iso, "reviewer": reviewer,
             "notes": f"carried over from the ok merge review of {pr.review.head_sha[:12]} ({pr.review.reviewer}): "
                      "branch updated with the default branch, the change equals the PR's change at the reviewed head "
-                     "(file by file, hunk-aware), required checks green"}
+                     "(file by file, changed lines in order), required checks green"}
 
 
 def step_repo(prs: Sequence[PrInfo], state: Mapping[str, Any] | None, *,

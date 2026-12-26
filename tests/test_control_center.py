@@ -88,10 +88,14 @@ def test_unified_diff_files_reads_status_names_and_patches():
     assert files[3]["previous_filename"] == "a.txt" and "patch" not in files[4]
 
 
-def test_same_change_is_hunk_aware_and_never_equal_when_not_comparable():
+def test_same_change_compares_changed_lines_per_file_and_is_never_equal_when_not_comparable():
     a = [{"filename": "x.lean", "status": "modified", "patch": "@@ -1,2 +1,1 @@\n-- old comment\n theorem t"}]
     moved = [{"filename": "x.lean", "status": "modified", "patch": "@@ -9,2 +9,1 @@\n-- old comment\n theorem t"}]
     assert diffs.same_change(a, moved) is True  # only the hunk line numbers differ
+    context = [{"filename": "x.lean", "status": "modified", "patch": "@@ -4,2 +4,1 @@\n-- old comment\n theorem u"}]
+    assert diffs.same_change(a, context) is True  # the base changed a context line: the change is the same
+    reordered = [{"filename": "x.lean", "status": "modified", "patch": "@@ -1,3 +1,3 @@\n+b\n-a"}]
+    assert diffs.same_change([{**reordered[0], "patch": "@@ -1,3 +1,3 @@\n-a\n+b"}], reordered) is False  # order kept
     # the line "--- old comment" (a removed Lean comment) is a change: the live tools dropped it
     without = [{"filename": "x.lean", "status": "modified", "patch": "@@ -1,1 +1,1 @@\n theorem t"}]
     assert diffs.same_change(a, without) is False
@@ -282,8 +286,9 @@ def test_tamper_check_and_journal_lines(tmp_path):
     assert night_reviewer.tampered(run, before) == ["reviews_merge.jsonl"]
     (run / "reviews_merge.jsonl").unlink()
     assert night_reviewer.tampered(run, before) == ["reviews_merge.jsonl"]
-    assert night_reviewer.kill3_line("## x\nKILL CRITERION 3: RS-M03\nmore") == "KILL CRITERION 3: RS-M03"
-    assert night_reviewer.kill3_line("nothing") is None
+    text = "## x\nFALSE DESCRIPTION: RS-M03\nKILL CRITERION 3: LM-T04.\n  FALSE DESCRIPTION: indented\nFALSE DESCRIPTION: RS-M03\n"
+    assert night_reviewer.false_description_ids(text) == ["RS-M03", "LM-T04"]
+    assert night_reviewer.false_description_ids("nothing\nFALSE DESCRIPTION:\n") == []
     assert "cost_usd=1.50" in night_reviewer.session_summary('{"is_error": false, "total_cost_usd": 1.5}')
     assert night_reviewer.session_summary("") == "no JSON result (IndexError)"
 
@@ -336,26 +341,64 @@ def test_night_reviewer_launches_once_due_and_checks_after(tmp_path):
     assert "tamper check: earlier rows unchanged" in (nr / "night_reviewer.log").read_text()
 
 
-def test_night_reviewer_kill3_stops_by_default_and_records_on_request(tmp_path):
+def kill3_rig(tmp_path):
+    """A run with 10 reviewed candidates, one of them with a false description (10 %)."""
+    rig = fk.Rig(tmp_path, [fk.task(f"t{i}") for i in range(10)])
+    rig.configure(prs="skip")
+    rig.tick(), rig.tick()
+    false = {"verdict": "defect", "description_true": False, "candidate": 0, "feedback": "The description is false."}
+    fk.add_reviews(rig.run, 1, [{"task_id": "t0", **false}] + [fk.ok(f"t{i}") for i in range(1, 10)])
+    return rig
+
+
+def test_kill3_status_counts_merge_findings_with_the_attempt_reviews(tmp_path):
+    rig = kill3_rig(tmp_path)
+    base = night_reviewer.kill3_status(rig.run, [])
+    assert (base["reviewed"], base["false"], base["crossed"]) == (10, 1, False)
+    one = night_reviewer.kill3_status(rig.run, ["t1", "t0", "nope"])  # t0 already counted; an unknown id is not
+    assert (one["false"], one["from_merge_review"], one["crossed"]) == (2, ["t1"], False)  # 20 %: not above
+    two = night_reviewer.kill3_status(rig.run, ["t1", "t2"])
+    assert (two["false"], two["crossed"]) == (3, True)
+
+
+def test_night_reviewer_kill3_stops_only_above_the_line(tmp_path):
+    rig = kill3_rig(tmp_path / "r")
+    run = rig.run
+    ticks = {str(run): {"state": "WAITING_FRONTIER", "waiting_for": ITEMS}}
+    nr = tmp_path / "ctl" / "maintenance" / "night_reviewer"
+
+    def due():
+        nr.mkdir(parents=True, exist_ok=True)
+        (nr / "state.json").write_text(json.dumps({"runs": {str(run): {"since": jl.iso_utc(T0)}}}))
+
+    due()
+    res = night_reviewer.run_once(nr_config(tmp_path), nr_effects(tmp_path, ticks, "FALSE DESCRIPTION: t1"))
+    assert res["false_descriptions"] == ["t1"] and not res["kill3_status"]["crossed"] and "kill3" not in res
+    assert not (run / "STOP_MERGING").exists()  # the first finding of a loop is no stop: 2 of 10 is not above 20 %
+    res = night_reviewer.run_once(nr_config(tmp_path), nr_effects(tmp_path, ticks, "FALSE DESCRIPTION: t2"),
+                                  test_run=(str(run), ITEMS))
+    assert res["kill3_status"]["crossed"] and not (run / "STOP_MERGING").exists()  # a test run: no stop, not stored
+    due()
+    res = night_reviewer.run_once(nr_config(tmp_path, kill3_mode="record"),
+                                  nr_effects(tmp_path, ticks, "FALSE DESCRIPTION: t2"))
+    assert "3 false descriptions of 10" in res["kill3"] and not (run / "STOP_MERGING").exists()
+    assert "recorded for the report" in (nr / "JOURNAL.md").read_text()
+    due()
+    res = night_reviewer.run_once(nr_config(tmp_path), nr_effects(tmp_path, ticks, "FALSE DESCRIPTION: t3"))
+    assert "4 false descriptions of 10" in res["kill3"] and "KILL CRITERION 3" in (run / "STOP_MERGING").read_text()
+    assert json.loads((nr / night_reviewer.FINDINGS_FILE).read_text())[str(run)] == ["t1", "t2", "t3"]
+    (run / "tasks.lock.json").write_text("{broken")
+    due()
+    res = night_reviewer.run_once(nr_config(tmp_path), nr_effects(tmp_path, ticks, "FALSE DESCRIPTION: t4"))
+    assert res["kill3_status"]["crossed"] is None or "error" in res["kill3_status"] or res["kill3_status"]["reviewed"] == 0
+
+
+def test_night_reviewer_tamper_alert(tmp_path):
     run = nr_run(tmp_path)
     ticks = {str(run): {"state": "WAITING_FRONTIER", "waiting_for": ITEMS}}
-    test_items = (str(run), ITEMS)
-    res = night_reviewer.run_once(nr_config(tmp_path), nr_effects(tmp_path, ticks, "KILL CRITERION 3: RS-M03"),
-                                  test_run=test_items)
-    assert res["kill3"] == "KILL CRITERION 3: RS-M03" and not (run / "STOP_MERGING").exists()  # a test run: no stop
-    (tmp_path / "ctl" / "maintenance" / "night_reviewer" / "state.json").write_text(
-        json.dumps({"runs": {str(run): {"since": jl.iso_utc(T0)}}}))
-    res = night_reviewer.run_once(nr_config(tmp_path), nr_effects(tmp_path, ticks, "KILL CRITERION 3: RS-M03"))
-    assert "KILL CRITERION 3: RS-M03" in (run / "STOP_MERGING").read_text()
-    (run / "STOP_MERGING").unlink()
-    (tmp_path / "ctl" / "maintenance" / "night_reviewer" / "state.json").write_text(
-        json.dumps({"runs": {str(run): {"since": jl.iso_utc(T0)}}}))
-    res = night_reviewer.run_once(nr_config(tmp_path, kill3_mode="record"),
-                                  nr_effects(tmp_path, ticks, "KILL CRITERION 3: LM-T04", tamper=True))
-    assert res["kill3"] == "KILL CRITERION 3: LM-T04" and not (run / "STOP_MERGING").exists()
+    res = night_reviewer.run_once(nr_config(tmp_path), nr_effects(tmp_path, ticks, tamper=True), test_run=(str(run), ITEMS))
     assert res["tampered"] == ["reviews_merge.jsonl"]
-    journal = (tmp_path / "ctl" / "maintenance" / "night_reviewer" / "JOURNAL.md").read_text()
-    assert "recorded for the report" in journal and "ALERT (wrapper)" in journal
+    assert "ALERT (wrapper)" in (tmp_path / "ctl" / "maintenance" / "night_reviewer" / "JOURNAL.md").read_text()
 
 
 def test_night_reviewer_does_nothing_when_off_ended_not_due_or_claimed(tmp_path):
@@ -752,7 +795,8 @@ def test_cli_frontier_hand_and_known(tmp_path, monkeypatch, capsys):
     assert cli.main(["known-failure-stop", "--run-dir", str(srun), "--owner-policy", str(tmp_path / "no.json"),
                      "--supervisor", str(fake_sup), *ops, *AUTH_ARGS]) == 2
     (tmp_path / "ops").mkdir()
-    for name, cmd in (("NO_FRONTIER_ROWS", ["frontier-merge-rows", "--run-dir", "r", "--reference-dir", "f"]),
+    for name, cmd in (("NO_HAND_MERGE", ["hand-merge-no-ci", "own/proj", "--run-dir", str(hrun)]),
+                      ("NO_FRONTIER_ROWS", ["frontier-merge-rows", "--run-dir", "r", "--reference-dir", "f"]),
                       ("NO_KNOWN_FALSE_STOP", ["known-failure-stop", "--run-dir", "r", "--owner-policy", "p",
                                                "--supervisor", "s"])):
         (tmp_path / "ops" / name).write_text("")
@@ -764,13 +808,15 @@ def test_cli_night_reviewer_and_session_launch(tmp_path, monkeypatch, capsys):
     sup = tmp_path / "sup" / "scripts" / "junior_loop_supervisor.sh"
     sup.parent.mkdir(parents=True)
     sup.write_text('#!/bin/sh\nif [ "$1" = list ]; then echo \'{"active": true, "run_dir": "/r1"}\'; echo junk; '
-                   'else echo \'{"state": "READY", "waiting_for": []}\'; fi\n')
+                   'else printf \'{\\n "state": "READY",\\n "waiting_for": []\\n}\\n\'; fi\n')  # tick: indented JSON
     sup.chmod(0o755)
     args = ["night-reviewer", "--supervisor", str(sup), "--claude", "true", "--workdir", str(tmp_path),
             "--ops-dir", str(tmp_path / "ops"), *AUTH_ARGS]
     assert cli.main(args) == 0
     assert json.loads(capsys.readouterr().out) == {"launched": False, "why": "no frontier review work pending"}
     assert cli.supervisor_json_lines(str(sup), "list")[0]["run_dir"] == "/r1"
+    assert cli.supervisor_json(str(sup), "tick", "--run-dir", "/r1", "--dry-run") == {"state": "READY", "waiting_for": []}
+    assert cli.supervisor_json(str(sup), "list") is None  # two documents: not one JSON
     out_f, err_f = tmp_path / "o", tmp_path / "e"
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
     assert cli.launch_session(["sh", "-c", "echo ${ANTHROPIC_API_KEY:-unset}"], tmp_path, out_f, err_f, 30,
