@@ -131,10 +131,12 @@ class Config:
     # launcher of an older checkout never gets a flag it does not know (the flags are passed only when on).
     kill4_preexisting: bool = False       # collect / merge-reviewed --kill4-preexisting
     kill4_rerun: bool = False             # collect --kill4-rerun (owner decision (e) of PREREG_LOOP2)
+    owner_policy_file: str | None = None  # merge-reviewed --owner-policy (repositories whose loop PRs get no CI)
 
 
 _RUNNER_ARG_KEYS = ("common", "sandbox", "attempt", "prs")
-_NULLABLE = ("deadline", "gpu_window_utc", "private_names_file", "dryrun_receipt", "draft", "accept_remote_after_hours")
+_NULLABLE = ("deadline", "gpu_window_utc", "private_names_file", "dryrun_receipt", "draft", "accept_remote_after_hours",
+             "owner_policy_file")
 
 
 def parse_config(obj: Any) -> Config:  # noqa: C901 - one flat list of rules
@@ -1125,6 +1127,8 @@ def step_argv(run_dir: Path, cfg: Config, step: Step, hard_stop: dt.datetime | N
         argv += ["--kill4-preexisting"]
     if step.command == "collect" and cfg.kill4_rerun:
         argv += ["--kill4-rerun"]
+    if step.command == "merge-reviewed" and cfg.owner_policy_file:
+        argv += ["--owner-policy", cfg.owner_policy_file]
     return argv
 
 

@@ -352,3 +352,116 @@ def test_b_supervisor_passes_the_options_only_when_set():
     assert sup.step_argv(Path("/r"), on, collect, None)[-2:] == ["--kill4-preexisting", "--kill4-rerun"]
     assert sup.step_argv(Path("/r"), on, merge, None)[-1] == "--kill4-preexisting"
     assert "--kill4-rerun" not in sup.step_argv(Path("/r"), on, merge, None)
+
+
+# ------------------------------------------------------------------ (c) repositories whose loop PRs get no CI
+
+from agora_control.control_center import policy as owner_policy  # noqa: E402
+from test_junior_loop import HEAD, merge_inputs  # noqa: E402
+
+POLICY = {"schema": owner_policy.SCHEMA,
+          "no_ci_repos": [{"repo": "own/proj", "approved_by": "owner", "approved_at": "2026-12-25T18:00:00+00:00",
+                           "note": "the loop's paths run no CI"}],
+          "known_failures": [{"repo": "own/qc", "check": "Nightly roadmap PR", "approved_by": "owner",
+                              "approved_at": "2026-12-26T17:40:00+00:00"}]}
+
+
+def no_ci_inputs(**over):
+    base = merge_inputs()
+    base["pr"] = {**base["pr"], "statusCheckRollup": []}
+    base["record"] = {**base["record"], "opened_at": "2026-12-24T10:00:00+00:00"}
+    base.update(over)
+    return base
+
+
+def test_c_policy_file_rules(tmp_path):
+    p = owner_policy.parse_policy(POLICY)
+    assert p.allows_no_ci("own/proj") and not p.allows_no_ci("own/other")
+    assert p.is_known_failure("own/qc", "Nightly roadmap PR") and not p.is_known_failure("own/qc", "tests")
+    assert owner_policy.load_policy(None) == owner_policy.EMPTY and not owner_policy.EMPTY.allows_no_ci("own/proj")
+    f = tmp_path / "policy.json"
+    f.write_text(json.dumps(POLICY))
+    assert owner_policy.load_policy(f) == p and len(owner_policy.load_policy(str(f)).entries) == 2
+    for bad, match in (([], "JSON object"), ({"extra": 1}, "unknown keys"), ({"schema": "x"}, "schema"),
+                       ({"no_ci_repos": {}}, "must be a list"), ({"no_ci_repos": ["own/proj"]}, "not an object"),
+                       ({"no_ci_repos": [{"repo": "own/proj", "approved_by": "o", "approved_at": "2026-12-25T18:00:00+00:00",
+                                          "why": "x"}]}, "unknown keys"),
+                       ({"no_ci_repos": [{"repo": "proj", "approved_by": "o", "approved_at": "x"}]}, "owner/name"),
+                       ({"no_ci_repos": [{"repo": "own/proj", "approved_at": "2026-12-25T18:00:00+00:00"}]}, "approved_by"),
+                       ({"no_ci_repos": [{"repo": "own/proj", "approved_by": "o", "approved_at": "2026-12-25T18:00:00Z"}]},
+                        "approved_at"),
+                       ({"known_failures": [{"repo": "own/qc", "check": " ", "approved_by": "o",
+                                             "approved_at": "2026-12-25T18:00:00+00:00"}]}, "check must be")):
+        with pytest.raises(owner_policy.PolicyError, match=match):
+            owner_policy.parse_policy(bad)
+    with pytest.raises(owner_policy.PolicyError, match="No such file|nope"):
+        owner_policy.load_policy(tmp_path / "nope.json")
+    f.write_text("{oops")
+    with pytest.raises(owner_policy.PolicyError, match="policy.json"):
+        owner_policy.load_policy(f)
+
+
+def test_c_without_the_policy_a_pr_without_checks_waits_as_before():
+    d = jl.merge_decision(**no_ci_inputs())
+    assert d["merge"] is False and d["reasons"] == ["ci_has_reported_no_check_yet"] and d["ci_basis"] == "ci"
+
+
+def test_c_with_the_policy_it_merges_on_the_ok_row_after_the_grace():
+    d = jl.merge_decision(**no_ci_inputs(no_ci_approved=True))
+    assert d["merge"] is True and d["ci_basis"] == "owner_no_ci" and d["head_sha"] == HEAD
+    young = no_ci_inputs(no_ci_approved=True)
+    young["record"] = {**young["record"], "opened_at": "2026-12-24T11:45:00+00:00"}  # 15 minutes before NOW
+    assert jl.merge_decision(**young)["reasons"] == ["no_ci_grace_not_over"]
+    unknown = no_ci_inputs(no_ci_approved=True)
+    unknown["record"] = {k: v for k, v in unknown["record"].items() if k != "opened_at"}
+    assert jl.merge_decision(**unknown)["reasons"] == ["no_ci_grace_not_over"]
+    assert jl.merge_decision(**no_ci_inputs(no_ci_approved=True, gates_passed=False))["reasons"] == [
+        "no_ci_and_no_passing_sandbox_record"]
+    defect = no_ci_inputs(no_ci_approved=True)
+    defect["review"] = jl.MergeReview("t1", "defect", HEAD, "2026-12-24T11:00:00+00:00", "claude-code")
+    assert jl.merge_decision(**defect)["reasons"] == ["merge_review_not_ok"]
+    # a PR with checks keeps every CI rule, listed or not
+    pending = no_ci_inputs(no_ci_approved=True)
+    pending["pr"] = {**pending["pr"], "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "QUEUED"}]}
+    assert "ci_pending" in jl.merge_decision(**pending)["reasons"]
+
+
+def test_c_supervisor_passes_the_policy_only_when_set():
+    from pathlib import Path
+    from agora_control import junior_loop_supervisor as sup
+    merge = sup.Step("merge-reviewed", "merge-reviewed", ("--loop", "1"))
+    assert sup.Config().owner_policy_file is None
+    assert sup.parse_config({"owner_policy_file": None}).owner_policy_file is None
+    cfg = sup.parse_config({"owner_policy_file": "/p/policy.json"})
+    assert sup.step_argv(Path("/r"), cfg, merge, None)[-2:] == ["--owner-policy", "/p/policy.json"]
+    assert "--owner-policy" not in sup.step_argv(Path("/r"), cfg, sup.Step("collect", "collect"), None)
+
+
+def test_c_runner_refuses_a_policy_file_it_cannot_read(runner, tmp_path):  # noqa: F811
+    run = fk.make_run(tmp_path, [fk.task("m1")])
+    rc = runner.main(["merge-reviewed", "--run-dir", str(run), "--cache", str(tmp_path / "cache"), "--loop", "1",
+                      "--owner-policy", str(tmp_path / "missing.json")])
+    assert rc == jl.EXIT_REFUSED
+
+
+from test_junior_pr_loop_runner import merge_log, merge_reviews, open_all, toy4  # noqa: E402,F401 - fixture
+
+
+def test_c_runner_merges_a_listed_repository_without_checks(toy4, tmp_path, capsys):  # noqa: F811
+    toy = toy4
+    open_all(toy)
+    merge_reviews(toy, ["readme"])
+    toy.gh.rollup = []  # the repository has workflows, but none ran on this PR
+    assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme") == 0
+    assert merge_log(toy)[-1]["reasons"] == ["ci_has_reported_no_check_yet"]  # without the policy: as before
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps(POLICY))
+    assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme", "--owner-policy", str(policy)) == 0
+    assert merge_log(toy)[-1]["reasons"] == ["no_ci_grace_not_over"]  # just opened: CI may still register
+    rec_f = toy.run_dir / "prs" / "readme.json"
+    rec_f.write_text(json.dumps({**json.loads(rec_f.read_text()), "opened_at": "2026-12-01T00:00:00+00:00"}))
+    capsys.readouterr()
+    assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme", "--owner-policy", str(policy)) == 0
+    row = merge_log(toy)[-1]
+    assert row["decision"] == "merged" and row["ci_basis"] == "owner_no_ci"
+    assert "the owner policy lists own/proj" in capsys.readouterr().out

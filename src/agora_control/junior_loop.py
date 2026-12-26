@@ -2935,6 +2935,7 @@ def parse_merge_reviews_text(text: str) -> dict[str, MergeReview]:
 
 
 MAX_BASE_UPDATE_MERGES = 10   # merges of the base branch accepted after the loop's own commit
+NO_CI_GRACE_MINUTES = 30      # an owner-listed no-CI repository: no merge sooner after the PR was opened
 
 
 def is_commit_id(text: Any) -> bool:
@@ -3013,9 +3014,14 @@ def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[
                    review: MergeReview | None, repo_info: Mapping[str, Any], repo_has_ci: bool,
                    gates_passed: bool, now: dt.datetime, include_frontier: bool = False,
                    include_dryrun: bool = False, prefer_method: str = "squash",
-                   base_update: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                   base_update: Mapping[str, Any] | None = None, no_ci_approved: bool = False) -> dict[str, Any]:
     """May the frontier session merge this loop PR?  Every condition must hold; each failed one
     is named in ``reasons``.  The runner's other commands never merge: only ``merge-reviewed`` asks.
+
+    ``no_ci_approved`` (v1.0.0; the repository is in the owner policy's ``no_ci_repos``): a PR on which CI
+    reported no check at all is merged on its ``ok`` merge row and its passing sandbox gates (basis
+    ``owner_no_ci``), once ``NO_CI_GRACE_MINUTES`` have passed since it was opened, instead of being refused
+    ``ci_has_reported_no_check_yet``.  A PR with any check keeps every CI rule.
 
     A PR head that is not the recorded one is accepted only with a ``base_update_check`` that is ok for this
     very head (an "Update branch" merge that leaves the diff unchanged).  The merge review, the CI and
@@ -3077,7 +3083,19 @@ def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[
     ci = ci_summary(pr.get("statusCheckRollup"))
     basis = "ci"
     if ci["total"] == 0:
-        if repo_has_ci:
+        if repo_has_ci and no_ci_approved:
+            opened = record.get("opened_at")
+            try:
+                age = (now - parse_utc(str(opened))).total_seconds() / 60
+            except ValueError:
+                age = -1.0
+            if not gates_passed:
+                reasons.append("no_ci_and_no_passing_sandbox_record")
+            elif age < NO_CI_GRACE_MINUTES:
+                reasons.append("no_ci_grace_not_over")  # CI may still register its checks
+            else:
+                basis = "owner_no_ci"  # the owner listed this repository: its loop PRs get no CI
+        elif repo_has_ci:
             reasons.append("ci_has_reported_no_check_yet")
         elif gates_passed:
             basis = "sandbox_only"  # repository without CI: the recorded sandbox checks and acceptance stand in

@@ -79,6 +79,7 @@ sys.path.insert(0, str(_HERE))
 import run_ow_autonomy_wave as wave  # noqa: E402  (sandbox, repo cache, GPU guards of the night waves)
 from agora_control import junior_loop as jl  # noqa: E402
 from agora_control import ow_autonomy as ow  # noqa: E402
+from agora_control.control_center import policy as owner_policy  # noqa: E402
 
 DISK2 = wave.DISK2
 DEFAULT_CACHE = DISK2 / "agora_control" / "cache" / "junior_loop"
@@ -2085,6 +2086,10 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
         return jl.EXIT_NEVER_STARTED
     if (loop.run_dir / "STOP_MERGING").exists():
         raise Refused("STOP_MERGING is present in the run directory: a merged PR broke a default branch")
+    try:  # v1.0.0: the repositories the owner listed as getting no CI (none without --owner-policy)
+        policy = owner_policy.load_policy(args.owner_policy)
+    except owner_policy.PolicyError as exc:
+        raise Refused(f"--owner-policy: {exc}") from exc
     f = loop.run_dir / "reviews_merge.jsonl"
     try:
         reviews = jl.parse_merge_reviews_text(f.read_text()) if f.exists() else {}
@@ -2128,7 +2133,8 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
                 task=t, record=rec, pr=pr, review=reviews.get(t.id), repo_info=cache["info"],
                 repo_has_ci=cache["has_ci"], gates_passed=bool(draw and draw.get("passed")), now=now(),
                 include_frontier=args.include_frontier_patches, include_dryrun=args.include_dryrun,
-                prefer_method=args.prefer_method, base_update=base_update_evidence(t, rec, pr) if moved else None)
+                prefer_method=args.prefer_method, base_update=base_update_evidence(t, rec, pr) if moved else None,
+                no_ci_approved=policy.allows_no_ci(t.repo))
         if st["outcome"] != rec.get("producer"):
             decision["reasons"].append("loop_outcome_differs_from_the_pr_record")
         base_ci = cache["base"][t.base_branch]
@@ -2167,6 +2173,9 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
                                if decision.get("updated_from_base") else {})})
         if decision["ci_basis"] == "sandbox_only" and decision["merge"]:
             log(f"{t.id}: {t.repo} has no CI at all; the merge rests on the recorded sandbox checks and acceptance")
+        if decision["ci_basis"] == "owner_no_ci" and decision["merge"]:
+            log(f"{t.id}: no check ran on this PR and the owner policy lists {t.repo} as a repository whose loop PRs "
+                "get no CI; the merge rests on the ok merge row and the recorded sandbox checks and acceptance")
         log(f"{t.id}: {row['decision']} {row['reasons'] or ''}")
         if not args.dry_run:
             append_merge_row(loop, row)
@@ -2552,6 +2561,10 @@ def build_parser() -> argparse.ArgumentParser:
                             help="also merge PRs of a dry run (by default none is merged)")
             sp.add_argument("--delete-merged-branch", action="store_true",
                             help="delete the loop's own branch after its PR is merged")
+            sp.add_argument("--owner-policy", default=None,
+                            help="v1.0.0: owner policy file (JSON, agora_control.control_center.policy); a PR of a "
+                                 "repository in its no_ci_repos with no check at all is merged on its ok merge row and "
+                                 "passing sandbox gates after a 30-minute grace. Default: no such repository")
     g = sub.add_parser("gain")
     g.add_argument("--previous", required=True, help="sealed receipt of the earlier loop")
     g.add_argument("--current", required=True, help="sealed receipt of the later loop")
