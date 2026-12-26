@@ -186,3 +186,20 @@ draws only, if it is used at all.
 | digest of `qwen3.5:9b` (the same as loop 1, or an amendment) | to fill |
 | GPU budget and hours (owner) | to fill |
 | supervisor: `prs` (`ask`, `open` or `skip`) and remote reviews (owner) | to fill |
+
+## 13. Owner decisions of 26 December 2026 (before the freeze)
+
+The owner, on 26 December 2026 at about 15:45 UTC, after the results of loop 1 (44 direct successes, 17 after
+correction, 39 frontier patches out of 100; false descriptions 19 of 99, which the owner judged good):
+"optimise pour réduire le temps avec un peu moins de PRs comme on a des bons résultats. L'objectif est de 20 % en
+mode open weights autonome". These decisions change the draft above; the text above is kept as it was written.
+
+| # | Decision | Replaces |
+|---|---|---|
+| a | **50 counted tasks**, not 100: in each repository the 2 pilot tasks and the 8 other main tasks with the smallest sha256 of `"20261226-loop2-cut"`, a NUL byte and the task id. 25 maintenance, 16 tests, 9 improvements. The 50 other written tasks are not run (a pool for a later loop). The 10 reserve tasks are not run. The 20 anchor tasks of loop 1 run as in section 7. | the 100 tasks of sections 1 and 3 |
+| b | **Primary target (owner): at least 20 % of the 50 tasks solved in autonomous open-weight mode**: a task counts when a candidate written by the junior, with no feedback from the frontier (attempt 1, or a mechanical repair round of section 2), passes every gate and the frontier's review. Wilson 95 % interval. The targets of section 5 and the anchor measure of section 7 are still reported. | none (new) |
+| c | **No 10-task check** (section 6 is not run): loop 2 runs with every switch of `loop2_switches.json`. The pilot (10 tasks) checks the harness: a defect there is fixed and written as an amendment before the other tasks run. | section 6 |
+| d | **No escalation patches**: a task that fails twice is reported as failed; `ack escalation-closed` is given as soon as the main set is finished. Fewer PRs to merge. | the optional frontier patches |
+| e | **A failed check of the default branch after a loop merge is re-run once on the same commit before kill criterion 4 is read**. If the re-run passes, the failure is recorded as flaky and merging goes on; if it fails again, criterion 4 applies unchanged (stop, revert PR, report). Lesson of 26 December: a concurrency soak test of HiveMind failed once on a merge commit and passed on the re-run. | the reading of criterion 4 in section 9 |
+
+Expected cost: about half the GPU time and half the PRs of loop 1.
