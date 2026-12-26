@@ -421,9 +421,10 @@ class Loop:
             if skeleton:
                 extras = replace(extras, skeleton=jl.skeleton_block(target, source, skeleton), skeleton_from=source)
         if self.switches.fewshot:
-            row = jl.choose_fewshot(task, self.fewshot_rows, jl.held_out(self.tasks))
+            cut = self.switches.fewshot_guide_cut  # v1.0.0; off in every run frozen before it
+            row = jl.choose_fewshot(task, self.fewshot_rows, jl.held_out(self.tasks), cut_guide=cut)
             if row is not None:
-                extras = replace(extras, fewshot=jl.fewshot_block(row), fewshot_task=str(row["task_id"]))
+                extras = replace(extras, fewshot=jl.fewshot_block(row, cut_guide=cut), fewshot_task=str(row["task_id"]))
         return extras
 
     def build_prompt(self, task: jl.Task, correction: jl.Correction | None = None,

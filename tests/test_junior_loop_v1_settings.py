@@ -88,3 +88,79 @@ def test_a_runner_validates_and_freezes_a_loop_of_50(runner, tmp_path, capsys): 
     assert runner.main(["draw-sets", "--inventory", str(inventory), "--out", str(out), "--loop-size", "50"]) == 0
     assert json.loads(capsys.readouterr().out)["loop_size"] == 50
     assert jl.check_task_set(jl.parse_tasks_text(out.read_text()), loop_size=50)["main"] == 50
+
+
+# ------------------------------------------------------------------ (d) few-shot guide cut
+
+LOOP2_SWITCHES_SHA = "660f6cbed6fa15f24215a34942e3bf3b28ca268198fde0c91ae91733f7cf4940"  # tasks.lock.json of loop 2
+LONG_GUIDE = "Add a test for sub(). " * 100  # 2200 characters: every tests row of loop 2 was longer than 1500
+
+
+def fewshot_success(tid, **over):
+    row = {"task_id": tid, "repo": "own/proj", "category": "tests", "role": "main", "guide": f"Guide of {tid}.",
+           "answer": ("TITLE: T\nRATIONALE: R\nFILE: tests/test_calc.py\n<<<<<<< SEARCH\n=======\n"
+                      "def test_x():\n    assert True\n>>>>>>> REPLACE\n")}
+    row.update(over)
+    return jl.fewshot_row(row)
+
+
+def make_tests_task():
+    return jl.parse_task(fk.task("t1", category="tests", allowed_files=["tests/test_sub.py"],
+                                 mutation={"path": "calc.py", "search": "    return a - b", "replace": "    return a + b"}))
+
+
+def test_d_the_switch_file_of_loop_2_still_gives_the_lock_of_loop_2(runner):  # noqa: F811
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "docs" / "junior_pr_loops" / "loop2_switches.json"
+    switches = runner.load_switches(str(path))
+    assert "fewshot_guide_cut" not in switches and jl.switches_sha256(switches) == LOOP2_SWITCHES_SHA
+    on = jl.switches_dict(jl.parse_switches({**json.loads(path.read_text()), "fewshot_guide_cut": True}))
+    assert on["fewshot_guide_cut"] is True and jl.parse_switches(on).fewshot_guide_cut
+    assert jl.switches_sha256(on) != LOOP2_SWITCHES_SHA
+    assert jl.LOOP1_SWITCHES.fewshot_guide_cut is False and jl.parse_switches({}).fewshot_guide_cut is False
+    with pytest.raises(jl.SwitchError, match="true or false"):
+        jl.parse_switches({"fewshot_guide_cut": "yes"})
+
+
+def test_d_off_a_long_guide_is_left_out_as_before():
+    task, excluded = make_tests_task(), {"ids": set(), "hashes": set(), "clusters": set()}
+    long_row = fewshot_success("a1", guide=LONG_GUIDE)
+    assert jl.choose_fewshot(task, [long_row], excluded) is None
+    short = fewshot_success("b2")
+    assert jl.fewshot_block(short) == jl.fewshot_block(short, cut_guide=True)  # a short guide: the same text
+    assert jl.shown_guide(LONG_GUIDE) == LONG_GUIDE.strip()
+
+
+def test_d_on_a_long_guide_is_shown_cut_with_a_mark():
+    task, excluded = make_tests_task(), {"ids": set(), "hashes": set(), "clusters": set()}
+    long_row = fewshot_success("a1", guide=LONG_GUIDE)
+    assert jl.choose_fewshot(task, [long_row], excluded, cut_guide=True)["task_id"] == "a1"
+    block = jl.fewshot_block(long_row, cut_guide=True)
+    guide = block.split("Its guide:\n-----\n", 1)[1].split("\n-----\n", 1)[0]
+    assert guide.endswith("\n" + jl.FEWSHOT_GUIDE_CUT_MARK)
+    assert len(guide) <= jl.FEWSHOT_MAX_GUIDE_CHARS + 1 + len(jl.FEWSHOT_GUIDE_CUT_MARK)
+    assert LONG_GUIDE.strip().startswith(guide[: -len(jl.FEWSHOT_GUIDE_CUT_MARK) - 1])
+    # the answer cap and the other rules stay
+    too_long = fewshot_success("c3", guide=LONG_GUIDE, answer="TITLE: T\nRATIONALE: R\nFILE: tests/test_calc.py\n"
+                               "<<<<<<< SEARCH\n=======\n" + "x = 1\n" * 500 + ">>>>>>> REPLACE\n")
+    assert jl.choose_fewshot(task, [too_long], excluded, cut_guide=True) is None
+
+
+def test_d_a_hidden_line_in_the_cut_part_still_excludes_the_row():
+    task, excluded = make_tests_task(), {"ids": set(), "hashes": set(), "clusters": set()}
+    hidden = "HIDDEN_ACCEPTANCE_LINE = 'only the runner and the frontier see this'"
+    row = fewshot_success("a1", guide=LONG_GUIDE + "\n" + hidden)
+    assert hidden not in jl.shown_guide(row["guide"], cut_guide=True)
+    assert jl.choose_fewshot(task, [row], excluded, cut_guide=True) is None
+
+
+def test_d_the_runner_passes_the_switch_to_the_example(runner):  # noqa: F811
+    from types import SimpleNamespace
+    task = make_tests_task()
+    long_row = fewshot_success("a1", guide=LONG_GUIDE)
+    for cut, expected in ((False, ""), (True, "a1")):
+        switches = jl.parse_switches({"fewshot": True, **({"fewshot_guide_cut": True} if cut else {})})
+        fake = SimpleNamespace(extras=jl.prompt_extras(switches), switches=switches, fewshot_rows=[long_row], tasks=[task])
+        extras = runner.Loop.task_extras(fake, task, {"tests/test_sub.py": None})
+        assert extras.fewshot_task == expected
+        assert (jl.FEWSHOT_GUIDE_CUT_MARK in extras.fewshot) is cut

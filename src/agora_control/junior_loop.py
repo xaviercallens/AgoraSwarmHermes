@@ -740,10 +740,16 @@ class Switches:
     doc_check: str = "off"           # A3: selfcheck on a guide that asks for a doc comment the acceptance does not test
     post_edit_tools: tuple[str, ...] = ()  # D: deterministic tools after the edit, before the gates (owner, 25 Dec)
     self_repair: SelfRepair | None = None  # B: mechanical attempts 2 to 4 on the visible gates' output, then the review
+    # v1.0.0 (lesson of loop 2): a few-shot row whose guide is longer than FEWSHOT_MAX_GUIDE_CHARS is shown with its
+    # guide cut at the cap, instead of being left out (every tests and improvement row of loop 2 was left out)
+    fewshot_guide_cut: bool = False
 
 
 LOOP1_SWITCHES = Switches()
-_BOOL_SWITCHES = ("prompt_heuristics", "test_skeleton", "fewshot", "strict_blocks", "lint_new_files")
+_BOOL_SWITCHES = ("prompt_heuristics", "test_skeleton", "fewshot", "strict_blocks", "lint_new_files", "fewshot_guide_cut")
+# Switches added after loop 2 was frozen: written into a lock only when they are on, so a switch file of loop 2
+# still gives the very lock of loop 2 (same keys, same switches_sha256).
+LATE_SWITCHES = ("fewshot_guide_cut",)
 DOC_CHECK_MODES = ("off", "warn", "refuse")
 POST_EDIT_TOOLS = ("ruff_fix", "ruff_format", "cargo_fmt")
 MAX_DRAWS = 10
@@ -796,8 +802,10 @@ def parse_switches(obj: Any) -> Switches:
 
 
 def switches_dict(switches: Switches) -> dict[str, Any]:
-    """Every switch with its value, as written into the lock and into ``run_config.json``."""
-    out: dict[str, Any] = {name: getattr(switches, name) for name in sorted(Switches.__dataclass_fields__)}
+    """Every switch with its value, as written into the lock and into ``run_config.json``; a switch of
+    ``LATE_SWITCHES`` only when it is on."""
+    out: dict[str, Any] = {name: getattr(switches, name) for name in sorted(Switches.__dataclass_fields__)
+                           if name not in LATE_SWITCHES or getattr(switches, name) != getattr(LOOP1_SWITCHES, name)}
     out["draws_by_category"] = dict(switches.draws_by_category) or None
     out["think_for"] = list(switches.think_for)
     out["post_edit_tools"] = list(switches.post_edit_tools)
@@ -1254,19 +1262,23 @@ def _shared_folders(a: str, b: str) -> int:
     return n
 
 
-def choose_fewshot(task: Task, rows: Sequence[Mapping[str, Any]], excluded: Mapping[str, set[str]]) -> Mapping[str, Any] | None:
+def choose_fewshot(task: Task, rows: Sequence[Mapping[str, Any]], excluded: Mapping[str, set[str]], *,
+                   cut_guide: bool = False) -> Mapping[str, Any] | None:
     """The example of a task, by a fixed rule.  Eligible: same repository and category; not a row of the anchor or
     reserve set (by its role, or by the id, content hash or cluster of a held-out task of the run); not the task
     itself or its cluster (id, content hash, cluster); guide and answer short enough; no line of a hidden file of the
     task.  Chosen: the
-    most leading folders shared by the two first files, then the same file name, then the smallest task id."""
+    most leading folders shared by the two first files, then the same file name, then the smallest task id.
+
+    ``cut_guide`` (switch ``fewshot_guide_cut``): a guide longer than ``FEWSHOT_MAX_GUIDE_CHARS`` does not make a row
+    ineligible (``fewshot_block`` then shows it cut).  The hidden-line rule still reads the whole guide."""
     first = task.allowed_files[0]
     ok = [r for r in rows
           if r["repo"] == task.repo and r["category"] == task.category and r["role"] not in ("anchor", "reserve")
           and r["task_id"] != task.id and r["task_id"] not in excluded.get("ids", ())
           and r.get("content_sha256") not in ({task.content_sha256} | set(excluded.get("hashes", ())))
           and r.get("cluster") not in ({task.cluster} | set(excluded.get("clusters", ())))
-          and len(r["guide"]) <= FEWSHOT_MAX_GUIDE_CHARS and len(r["answer"]) <= FEWSHOT_MAX_ANSWER_CHARS
+          and (cut_guide or len(r["guide"]) <= FEWSHOT_MAX_GUIDE_CHARS) and len(r["answer"]) <= FEWSHOT_MAX_ANSWER_CHARS
           and hidden_line_quoted(task, r["guide"] + "\n" + r["answer"]) is None]
     if not ok:
         return None
@@ -1274,10 +1286,22 @@ def choose_fewshot(task: Task, rows: Sequence[Mapping[str, Any]], excluded: Mapp
                                   Path(str(r.get("first_file") or "")).name != Path(first).name, r["task_id"]))
 
 
-def fewshot_block(row: Mapping[str, Any]) -> str:
+FEWSHOT_GUIDE_CUT_MARK = "[... the rest of this guide is cut]"
+
+
+def shown_guide(guide: str, *, cut_guide: bool = False) -> str:
+    """The guide of a few-shot row as the prompt shows it: whole, or (``cut_guide``) cut at
+    ``FEWSHOT_MAX_GUIDE_CHARS`` characters with a visible mark."""
+    text = str(guide).strip()
+    if not cut_guide or len(text) <= FEWSHOT_MAX_GUIDE_CHARS:
+        return text
+    return text[:FEWSHOT_MAX_GUIDE_CHARS].rstrip() + "\n" + FEWSHOT_GUIDE_CUT_MARK
+
+
+def fewshot_block(row: Mapping[str, Any], *, cut_guide: bool = False) -> str:
     return (f"An example: an answer that was accepted for another task of this repository ({row['category']}). It shows "
             "the format and the size of a good change; your task is different.\n"
-            f"Its guide:\n-----\n{str(row['guide']).strip()}\n-----\n"
+            f"Its guide:\n-----\n{shown_guide(str(row['guide']), cut_guide=cut_guide)}\n-----\n"
             f"Its answer:\n-----\n{str(row['answer']).strip()}\n-----\n")
 
 
