@@ -127,6 +127,10 @@ class Config:
     frontier_senders: Sequence[str] = ("agy-*", "claude-code-*")
     accept_remote_after_hours: float | None = None  # None: remote verdicts are advisory (the default)
     max_requests_per_tick: int = 25
+    # v1.0.0 (lessons of loops 1 and 2).  Off by default: a run registered before keeps the steps it had, and a
+    # launcher of an older checkout never gets a flag it does not know (the flags are passed only when on).
+    kill4_preexisting: bool = False       # collect / merge-reviewed --kill4-preexisting
+    kill4_rerun: bool = False             # collect --kill4-rerun (owner decision (e) of PREREG_LOOP2)
 
 
 _RUNNER_ARG_KEYS = ("common", "sandbox", "attempt", "prs")
@@ -1117,6 +1121,10 @@ def step_argv(run_dir: Path, cfg: Config, step: Step, hard_stop: dt.datetime | N
         argv += ["--private-names-file", cfg.private_names_file] if cfg.private_names_file else []
     if step.command == "prs":
         argv += list(extra.get("prs", ()))
+    if step.command in ("collect", "merge-reviewed") and cfg.kill4_preexisting:
+        argv += ["--kill4-preexisting"]
+    if step.command == "collect" and cfg.kill4_rerun:
+        argv += ["--kill4-rerun"]
     return argv
 
 

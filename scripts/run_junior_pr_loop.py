@@ -1897,19 +1897,101 @@ def with_check_evidence(repo: str, rollup: Any) -> list[dict[str, Any]]:
     return out
 
 
-def commit_checks(repo: str, ref: str) -> dict[str, Any]:
-    """CI summary of one commit of a repository (read-only)."""
+def commit_check_items(repo: str, ref: str) -> list[dict[str, Any]] | dict[str, Any]:
+    """The check runs of one commit with their evidence (read-only), or ``{"error": ...}``."""
     data = gh_json(["api", f"repos/{repo}/commits/{ref}/check-runs?per_page=100"])
     if not isinstance(data, dict) or "check_runs" not in data:
         return {"error": str(data)[:200]}
     runs = [{"__typename": "CheckRun", "name": c.get("name"), "status": str(c.get("status", "")).upper(),
              "conclusion": str(c.get("conclusion") or "").upper(), "id": c.get("id"), "detailsUrl": c.get("details_url"),
              "annotations_count": (c.get("output") or {}).get("annotations_count", 1)} for c in data["check_runs"]]
-    checks = with_check_evidence(repo, runs)
+    return with_check_evidence(repo, runs)
+
+
+def checks_summary(repo: str, checks: list[dict[str, Any]] | dict[str, Any]) -> dict[str, Any]:
+    if isinstance(checks, dict):
+        return dict(checks)
     out = jl.ci_summary(checks)
     if out["infra"]:  # suggested only: nothing runs it
         out["infra_rerun"] = jl.ci_infra_reruns(checks, repo)
     return out
+
+
+def commit_checks(repo: str, ref: str) -> dict[str, Any]:
+    """CI summary of one commit of a repository (read-only)."""
+    return checks_summary(repo, commit_check_items(repo, ref))
+
+
+def without_preexisting(repo: str, ref: str, summary: dict[str, Any]) -> dict[str, Any]:
+    """``--kill4-preexisting``: the failed checks of ``ref`` that also failed on its first parent are moved to
+    ``preexisting`` (``jl.kill4_split_preexisting``).  Read-only; nothing is read when nothing failed."""
+    if not summary.get("failed"):
+        return summary
+    commit = gh_json(["api", f"repos/{repo}/commits/{ref}"])
+    parents = [str((p or {}).get("sha") or "") for p in (commit.get("parents") or [])] if isinstance(commit, dict) else []
+    if not parents or not parents[0] or "error" in (commit if isinstance(commit, dict) else {}):
+        return jl.kill4_split_preexisting(summary, None, "")
+    return jl.kill4_split_preexisting(summary, commit_checks(repo, parents[0]), parents[0])
+
+
+def kill4_record(loop: Loop, row: dict[str, Any]) -> None:
+    """Append one kill-criterion-4 decision to ``kill4.jsonl`` of the run (append only, never in a dry run)."""
+    if loop.args.dry_run:
+        return
+    with (loop.run_dir / "kill4.jsonl").open("a") as fh:
+        fh.write(json.dumps({"at": jl.iso_utc(now()), **row}, sort_keys=True) + "\n")
+
+
+def kill4_after_merge(loop: Loop, t: jl.Task, rec: dict[str, Any], merge_sha: str) -> dict[str, Any]:
+    """The CI of the default branch after a loop merge, read for kill criterion 4 with the options of v1.0.0.
+    Without ``--kill4-preexisting`` and ``--kill4-rerun`` it is ``commit_checks`` of the merge commit, as before."""
+    a = loop.args
+    items = commit_check_items(t.repo, merge_sha)
+    after = checks_summary(t.repo, items)
+    if getattr(a, "kill4_preexisting", False):
+        after = without_preexisting(t.repo, merge_sha, after)
+        if after.get("preexisting"):
+            kill4_record(loop, {"task_id": t.id, "repo": t.repo, "merge_commit": merge_sha, "action": "preexisting",
+                                "checks": after["preexisting"], "first_parent": after.get("first_parent")})
+    if not getattr(a, "kill4_rerun", False) or isinstance(items, dict):
+        return after
+    state = rec.get("kill4") if isinstance(rec.get("kill4"), dict) else None
+    plan = jl.kill4_rerun_plan(items, after, state, merge_sha=merge_sha, now=now())
+    entry = {"task_id": t.id, "repo": t.repo, "merge_commit": merge_sha, "action": plan["action"], "why": plan["why"],
+             "checks": sorted(plan["failed_ids"]), "failed_ids": plan["failed_ids"]}
+    if plan["action"] == "rerun":
+        if a.dry_run:
+            log(f"{t.id}: would re-run {plan['runs']} of {merge_sha[:8]} once (dry run: not asked)")
+            return plan["after"]
+        refused = []
+        for run_id in plan["runs"]:
+            cp = run(["gh", "run", "rerun", str(run_id), "--failed", "-R", t.repo], timeout=120)
+            if cp.returncode != 0:
+                refused.append(f"{run_id}: {jl.redact_public(cp.stderr.strip()[-200:], loop.roots())}")
+        if refused:
+            rec["kill4"] = {"merge_commit": merge_sha, "result": "stopped", "failed_ids": plan["failed_ids"],
+                            "runs": plan["runs"], "why": f"the re-run could not be asked for: {refused}"}
+            kill4_record(loop, {**entry, "action": "stop", "why": rec["kill4"]["why"]})
+            return after
+        rec["kill4"] = {"merge_commit": merge_sha, "result": "rerun_requested", "requested_at": jl.iso_utc(now()),
+                        "failed_ids": plan["failed_ids"], "runs": plan["runs"]}
+        kill4_record(loop, {**entry, "runs": plan["runs"]})
+        log(f"{t.id}: kill criterion 4 not read yet: failed checks {sorted(plan['failed_ids'])} of {merge_sha[:8]} "
+            f"re-run once ({plan['runs']})")
+        return plan["after"]
+    if plan["action"] == "stop":
+        if state is not None and state.get("merge_commit") == merge_sha and state.get("result") == "rerun_requested":
+            rec["kill4"] = {**state, "result": "failed_again", "why": plan["why"]}
+        elif state is None or state.get("merge_commit") != merge_sha:
+            rec["kill4"] = {"merge_commit": merge_sha, "result": "stopped", "failed_ids": plan["failed_ids"],
+                            "why": plan["why"]}
+        kill4_record(loop, entry)
+        return after
+    if plan.get("result") == "flaky":
+        rec["kill4"] = {**(state or {}), "result": "flaky", "passed_at": jl.iso_utc(now())}
+        kill4_record(loop, {**entry, "action": "flaky", "checks": sorted((state or {}).get("failed_ids", {}))})
+        log(f"{t.id}: the re-run of {merge_sha[:8]} passed: recorded as flaky, merging goes on")
+    return plan["after"]
 
 
 def base_update_evidence(task: jl.Task, rec: dict[str, Any], pr: dict[str, Any]) -> dict[str, Any]:
@@ -1965,7 +2047,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             merge_sha = (pr.get("mergeCommit") or {}).get("oid")
             if rec["merged"] and merge_sha:
                 rec["merge_commit"] = merge_sha
-                rec["base_ci_after_merge"] = commit_checks(t.repo, merge_sha)
+                rec["base_ci_after_merge"] = kill4_after_merge(loop, t, rec, merge_sha)
                 if rec["base_ci_after_merge"].get("failed"):  # an infra check is no failure: it is waited for
                     broke.append(t.id)
         if not args.dry_run:
@@ -2030,6 +2112,8 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
         cache = repo_cache[t.repo]
         if t.base_branch not in cache["base"]:
             cache["base"][t.base_branch] = commit_checks(t.repo, t.base_branch)
+            if args.kill4_preexisting:  # v1.0.0: a check that already failed before the last merge does not block
+                cache["base"][t.base_branch] = without_preexisting(t.repo, t.base_branch, cache["base"][t.base_branch])
         pr = gh_json(["pr", "view", str(rec["pr_number"]), "-R", t.repo, "--json", PR_VIEW_FIELDS])
         st = loop.state(t)
         draw = loop.winning_draw(t, st)
@@ -2442,6 +2526,14 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("collect", "report", "seal", "export-training", "merge-reviewed"):
         sp = sub.add_parser(name)
         common(sp)
+        if name in ("collect", "merge-reviewed"):
+            sp.add_argument("--kill4-preexisting", action="store_true",
+                            help="v1.0.0, off by default: a failed check of the default branch that also failed on the "
+                                 "commit's first parent is recorded as pre-existing, not as a break")
+        if name == "collect":
+            sp.add_argument("--kill4-rerun", action="store_true",
+                            help="v1.0.0, off by default (owner decision (e) of PREREG_LOOP2): re-run the failed jobs of "
+                                 "a loop's merge commit once before STOP_MERGING; STOP only if the re-run fails too")
         if name in ("seal", "report"):
             sp.add_argument("--dryrun-receipt", default=None,
                             help="sealed receipt of the dry run: the receipt then says what changed in the harness "

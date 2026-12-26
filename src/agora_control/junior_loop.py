@@ -2807,6 +2807,95 @@ def ci_infra_reruns(rollup: Sequence[Mapping[str, Any]] | None, repo: str) -> li
     return [f"gh run rerun {run} --failed -R {repo}" for run in runs]
 
 
+# --- kill criterion 4 after a loop merge: pre-existing failures and one re-run (v1.0.0, off by default) ------
+#
+# Lessons of loops 1 and 2: a check of the default branch that failed on a loop's merge commit was read as "the
+# merged PR breaks the default branch" (STOP_MERGING) although (i) it also failed on the commit before the merge,
+# or (ii) it passed when re-run (a HiveMind concurrency soak test).  Owner decision (e) of PREREG_LOOP2 section 13:
+# one automatic re-run of the failed jobs before STOP_MERGING; STOP only if the re-run fails too.  Both rules are
+# options of ``collect`` (``--kill4-preexisting``, ``--kill4-rerun``); without them nothing below is called.
+
+KILL4_RERUN_WAIT_MINUTES = 180  # a re-run that has not reported after this long is read as failed (fail closed)
+KILL4_FINAL = ("flaky", "failed_again", "stopped")
+
+
+def kill4_split_preexisting(after: Mapping[str, Any], parent: Mapping[str, Any] | None,
+                            parent_sha: str) -> dict[str, Any]:
+    """Move out of ``after["failed"]`` (the checks of a merge commit) the checks that also **failed** on the merge
+    commit's first parent: the default branch was already failing them before the merge.  Only a failed reading
+    of the parent counts; a check missing, pending, stopped by GitHub or unreadable on the parent stays failed.
+    The moved names go to ``preexisting``; ``first_parent`` records what was read."""
+    out = dict(after)
+    readable = isinstance(parent, Mapping) and "error" not in parent
+    parent_failed = {str(n) for n in (parent or {}).get("failed") or []} if readable else set()
+    failed = [str(n) for n in after.get("failed") or []]
+    out["failed"] = [n for n in failed if n not in parent_failed]
+    out["preexisting"] = [n for n in failed if n in parent_failed]
+    out["first_parent"] = {"sha": parent_sha, "failed": sorted(parent_failed)} if readable else {
+        "sha": parent_sha, "error": str((parent or {}).get("error") or "no first parent")[:200]}
+    return out
+
+
+def kill4_rerun_plan(checks: Sequence[Mapping[str, Any]], after: Mapping[str, Any], state: Mapping[str, Any] | None,
+                     *, merge_sha: str, now: dt.datetime) -> dict[str, Any]:
+    """What ``collect --kill4-rerun`` does with the failed checks of one merge commit.
+
+    ``checks``: the check runs of the merge commit (with ids and links); ``after``: their ``ci_summary`` (after
+    ``kill4_split_preexisting`` when that option is on); ``state``: the ``kill4`` record of the PR, if any.  Returns
+    ``{"action", "why", "after", "failed_ids", "runs"}`` with ``action`` one of:
+
+    * ``none``: nothing failed (``after`` unchanged), or the re-run passed: ``flaky`` (recorded, no stop);
+    * ``wait``: failed checks are reported as ``pending`` (other checks still run, or the re-run has not reported);
+    * ``rerun``: re-run ``runs`` (``gh run rerun RUN --failed``) once; the failed checks are reported as ``pending``;
+    * ``stop``: kill criterion 4 as before (the re-run failed too, cannot be asked for, or did not report in time).
+    """
+    failed = [str(n) for n in after.get("failed") or []]
+    ids = {str(c.get("name") or c.get("context") or "?"): str(c.get("id") or "") for c in checks
+           if str(c.get("name") or c.get("context") or "?") in failed}
+    st = dict(state) if isinstance(state, Mapping) and state.get("merge_commit") == merge_sha else None
+    result = (st or {}).get("result")
+
+    def held(why: str, key: str) -> dict[str, Any]:
+        out = dict(after)
+        out["pending"] = [*(after.get("pending") or []), *failed]
+        out["failed"] = []
+        out[key] = failed
+        return {"action": "wait", "why": why, "after": out, "failed_ids": ids, "runs": []}
+
+    if not failed:
+        if result == "rerun_requested" and not after.get("pending"):
+            return {"action": "none", "why": "the re-run passed: the failure was flaky", "after": dict(after),
+                    "failed_ids": {}, "runs": [], "result": "flaky"}
+        return {"action": "none", "why": "", "after": dict(after), "failed_ids": {}, "runs": []}
+    if result in KILL4_FINAL:
+        return {"action": "stop", "why": f"failed after the one re-run already used (result {result})",
+                "after": dict(after), "failed_ids": ids, "runs": []}
+    if result == "rerun_requested":
+        recorded = {str(v) for v in (st or {}).get("failed_ids", {}).values()}
+        fresh = sorted(n for n in failed if ids.get(n) not in recorded or not ids.get(n))
+        if fresh:
+            return {"action": "stop", "why": f"the re-run failed too: {fresh}", "after": dict(after),
+                    "failed_ids": ids, "runs": []}
+        try:
+            waited = (now - parse_utc(str((st or {}).get("requested_at")))).total_seconds() / 60
+        except ValueError:
+            waited = float("inf")
+        if waited >= KILL4_RERUN_WAIT_MINUTES:
+            return {"action": "stop", "why": f"the re-run did not report within {KILL4_RERUN_WAIT_MINUTES} minutes",
+                    "after": dict(after), "failed_ids": ids, "runs": []}
+        return held("re-run requested, its result not read yet", "rerun_pending")
+    if after.get("pending"):
+        return held("other checks of the merge commit still run: the re-run waits for them", "rerun_wait")
+    jobs = {n: actions_job(c) for c in checks for n in [str(c.get("name") or c.get("context") or "?")] if n in failed}
+    no_job = sorted(n for n, j in jobs.items() if j is None)
+    if no_job or len(jobs) != len(set(failed)):
+        return {"action": "stop", "why": f"not a GitHub Actions job, cannot be re-run: {no_job or failed}",
+                "after": dict(after), "failed_ids": ids, "runs": []}
+    plan = held("one automatic re-run of the failed jobs (owner decision (e) of PREREG_LOOP2)", "rerun_pending")
+    plan.update(action="rerun", runs=sorted({j[0] for j in jobs.values() if j}, key=int))
+    return plan
+
+
 def allowed_merge_methods(repo_info: Mapping[str, Any]) -> list[str]:
     return [m for m in MERGE_METHODS if repo_info.get(_REPO_METHOD_KEYS[m]) is True]
 
