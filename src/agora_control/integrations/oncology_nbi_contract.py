@@ -23,9 +23,11 @@ from agora_control.scrubber import scrub_text
 NBI_SCHEMA_VERSION = "socrate.nbi.architecture.v1"
 BIOLM_B2_TASKS_SHA256 = "c3d6ea49770c994c1d6215a44e1ccf27958436c5dce22a94b5c420d0b6fcc3eb"
 LEANLM_ONCOLOGY_168_SHA256 = "a6331eff9e1cf535cda9cb5cb60fc908346b6128dee71a6653d880614de6c0c2"
+JEPA_GENE_SCAFFOLD_SHA256 = "d8f31957adf358ed90f991e50c5a8cb6985131e03359767eba8dab55535e38a9"
 LEANLM_EXPECTED_SPLITS: dict[str, int] = {"test_ext": 41, "train": 85, "validation": 42}
-NBI_FIREWALL_RULES: tuple[str, ...] = ("F1", "F2", "F3", "F4", "F5", "F6", "F7")
+NBI_FIREWALL_RULES: tuple[str, ...] = ("F1", "F2", "F3", "F3b", "F4", "F5", "F6", "F7")
 NBI_COMPONENT_PLANES: dict[str, str] = {
+    "jepa_gene": "A",
     "cellgemma": "A",
     "orgacell": "A",
     "orgagemma": "A",
@@ -34,7 +36,7 @@ NBI_COMPONENT_PLANES: dict[str, str] = {
     "jepa_leanlm": "C",
 }
 
-_BIOLOGICAL_NODES = frozenset({"cellgemma", "orgacell", "orgagemma", "mechanistic_core"})
+_BIOLOGICAL_NODES = frozenset({"jepa_gene", "cellgemma", "orgacell", "orgagemma", "mechanistic_core"})
 _TRAINING_NODES = frozenset({"jepa_biolm", "jepa_leanlm", "hivemind_t4", "agoraswarm_dream"})
 _HELD_OUT_SPLITS = frozenset({"validation", "val", "test", "test_ext", "heldout", "holdout"})
 _CLINICAL_ARTIFACTS = frozenset({"diagnosis", "prognosis", "treatment", "clinical_advice"})
@@ -42,7 +44,7 @@ _CLINICAL_ARTIFACTS = frozenset({"diagnosis", "prognosis", "treatment", "clinica
 
 @dataclass(frozen=True)
 class EdgeDecision:
-    """Fail-closed NBI firewall decision matching Oncology rules F1–F7."""
+    """Fail-closed NBI firewall decision matching Oncology rules F1–F7 (incl. F3b)."""
 
     allowed: bool
     rule_id: str
@@ -60,7 +62,7 @@ def evaluate_nbi_edge(
     is_contaminated: bool = False,
     is_cpu_fallback: bool = False,
 ) -> EdgeDecision:
-    """Enforce NBI epistemic firewall rules F1–F7 fail-closed."""
+    """Enforce NBI epistemic firewall rules F1–F7 (incl. F3b) fail-closed."""
     s, d, a, sp = src.lower(), dst.lower(), artifact.lower(), split.lower()
     if d == "clinical_output" or a in _CLINICAL_ARTIFACTS:
         return EdgeDecision(False, "F5", "clinical outputs are strictly forbidden")
@@ -80,11 +82,21 @@ def evaluate_nbi_edge(
         if guard_verified:
             return EdgeDecision(True, "F3_OK", "validation-guarded CellGemma output allowed")
         return EdgeDecision(False, "F3", "raw CellGemma output requires validation guard")
+    if s == "jepa_gene" and d in _BIOLOGICAL_NODES:
+        if guard_verified:
+            return EdgeDecision(True, "F3b_OK", "validation-guarded JEPA-Gene output allowed")
+        return EdgeDecision(False, "F3b", "raw JEPA-Gene output requires Guard F3b vs plain GC/CpG/k-mer baseline")
     if d == "oncograph":
         if oracle_verified and a != "silent_rollup":
             return EdgeDecision(True, "F4_OK", "R1/R2/R3-checked OncoGraph entry allowed")
         return EdgeDecision(False, "F4", "OncoGraph requires R1/R2/R3 check and no silent rollup")
-    if (s, d) in {("bench_c1", "agoraswarm_dream"), ("lean_kernel", "agoraswarm_dream"), ("hivemind_t4", "aureliadb")}:
+    if (s, d) in {
+        ("bench_c1", "jepa_gene"),
+        ("jepa_gene", "lean_kernel"),
+        ("bench_c1", "agoraswarm_dream"),
+        ("lean_kernel", "agoraswarm_dream"),
+        ("hivemind_t4", "aureliadb"),
+    }:
         if d == "aureliadb" and not oracle_verified:
             return EdgeDecision(False, "C6", "AureliaDB requires sealed oracle-verified receipt")
         return EdgeDecision(True, "EDGE_OK", "declared NBI edge allowed")
@@ -200,6 +212,42 @@ def audit_nbi_receipt(receipt_path: Path) -> dict[str, Any]:
     return {"status": "pass" if ok else "fail", "ok": ok, "verdict": data.get("verdict"), "errors": errors}
 
 
+def audit_jepa_gene_receipt(receipt_path: Path) -> dict[str, Any]:
+    """Audit a sealed JEPA-Gene (Plan A · C2-DNA) NBI-DNA-1 receipt against F3b/F5/F7."""
+    if not receipt_path.is_file():
+        return {"status": "not_run", "ok": False, "errors": ["receipt file missing"]}
+    data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    errors: list[str] = []
+    for key in (
+        "checkpoint_id",
+        "verdict",
+        "delta_auroc_vs_plain",
+        "guard_f3b_weight",
+        "rankme",
+        "clinical_variant_scoring_excluded",
+    ):
+        if key not in data:
+            errors.append(f"missing key: {key}")
+    if data.get("is_cpu_fallback") is True:
+        errors.append("F7: is_cpu_fallback receipt rejected")
+    if data.get("clinical_variant_scoring_excluded") is not True:
+        errors.append("F5: clinical_variant_scoring_excluded must be True")
+    if (
+        "delta_auroc_vs_plain" in data
+        and "guard_f3b_weight" in data
+        and float(data["delta_auroc_vs_plain"]) <= 0.0
+        and float(data["guard_f3b_weight"]) > 0.0
+    ):
+        errors.append("F3b: positive guard weight forbidden when delta_auroc_vs_plain <= 0")
+    if "receipt_sha256" in data:
+        body = {k: v for k, v in data.items() if k != "receipt_sha256"}
+        expected = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        if data["receipt_sha256"] != expected:
+            errors.append("receipt_sha256 integrity mismatch")
+    ok = not errors
+    return {"status": "pass" if ok else "fail", "ok": ok, "verdict": data.get("verdict"), "errors": errors}
+
+
 def build_nbi_status_summary() -> dict[str, Any]:
     """Return pinned cross-repo NBI architecture constants for AgoraSwarmHermes orchestration."""
     return {
@@ -209,5 +257,7 @@ def build_nbi_status_summary() -> dict[str, Any]:
         "firewall_rules": list(NBI_FIREWALL_RULES),
         "biolm_b2_tasks_sha256": BIOLM_B2_TASKS_SHA256,
         "leanlm_oncology_168_sha256": LEANLM_ONCOLOGY_168_SHA256,
+        "jepa_gene_scaffold_sha256": JEPA_GENE_SCAFFOLD_SHA256,
+        "jepa_gene_phase_g1_vram_mib": 500,
         "leanlm_gpu_vram_mib": 0,
     }
