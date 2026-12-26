@@ -68,6 +68,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,7 @@ HARNESS_FILES = [_HERE.parent / "src" / "agora_control" / n for n in ("junior_lo
     + [_HERE / "run_junior_pr_loop.py", _HERE / "run_ow_autonomy_wave.py"]
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 PROC_CGROUP = Path("/proc/self/cgroup")
+FEWSHOT_FILE = "fewshot.frozen.jsonl"  # the past successes of a run with the switch ``fewshot``
 PR_VIEW_FIELDS = ("number,state,isDraft,mergeable,headRefName,headRefOid,baseRefName,labels,"
                   "isCrossRepository,mergeCommit,statusCheckRollup,commits,url")
 
@@ -197,6 +199,17 @@ class Loop:
         except jl.TaskError as exc:
             raise Refused(str(exc)) from exc
         self.lock = lock
+        try:  # the switches of loop 2 (none: every switch off, the harness of loop 1)
+            self.switches = jl.switches_from_lock(lock)
+        except jl.SwitchError as exc:
+            raise Refused(f"tasks.lock.json: {exc}") from exc
+        self.extras = jl.prompt_extras(self.switches)
+        self.fewshot_rows: list[dict[str, Any]] = []
+        if lock.get("fewshot") is not None:  # the past successes frozen with the run (switch ``fewshot``)
+            raw = (self.run_dir / FEWSHOT_FILE).read_bytes()
+            if jl.sha256_bytes(raw) != lock["fewshot"].get("sha256"):
+                raise Refused(f"{FEWSHOT_FILE} changed after the freeze")
+            self.fewshot_rows = jl.parse_fewshot_text(raw.decode("utf-8"))
         self.shape = str(lock["summary"].get("shape", "loop"))
         if self.shape == "dryrun":
             self.tasks = jl.as_dryrun(self.tasks)
@@ -218,6 +231,7 @@ class Loop:
         self.caps = caps()
         self.code_fp = jl.harness_fingerprint(HARNESS_FILES)
         self._review_cache: dict[int, dict[str, jl.Review]] = {}
+        self._tool_memo: dict[tuple[Any, ...], bool] = {}  # tool probes and the cleanliness of base files (loop 2)
         self._ensured: set[tuple[str, str]] = set()
         self._cache_lock: Any = None
 
@@ -239,8 +253,37 @@ class Loop:
         return rows
 
     # ---- files of the run
-    def draw_path(self, tid: str, attempt: int, i: int) -> Path:
-        return self.run_dir / "draws" / tid / f"a{attempt}-c{i}.json"
+    def draw_path(self, tid: str, attempt: int, i: int, rnd: int = 0) -> Path:
+        """``a<attempt>-c<i>.json``; a mechanical repair round r of attempt 1 (loop 2): ``a1r<r>-c<i>.json``."""
+        return self.run_dir / "draws" / tid / (f"a{attempt}r{rnd}-c{i}.json" if rnd else f"a{attempt}-c{i}.json")
+
+    def round_draws(self, tid: str, rnd: int) -> list[dict[str, Any]]:
+        """The draws of one round of attempt 1: round 0 is attempt 1 itself, round r the mechanical attempt r + 1."""
+        if not rnd:
+            return self.draws(tid, 1)
+        d = self.run_dir / "draws" / tid
+        return [json.loads(p.read_text()) for p in sorted(d.glob(f"a1r{rnd}-c*.json"),
+                                                          key=lambda p: int(p.stem.split("-c")[1]))]
+
+    def rounds(self, tid: str) -> list[list[dict[str, Any]]]:
+        """The rounds of attempt 1 that have draws, in order (only round 0 in a run without self-repair)."""
+        out = [self.draws(tid, 1)]
+        while self.switches.self_repair is not None and (more := self.round_draws(tid, len(out))):
+            out.append(more)
+        return out
+
+    def reviewed_draws(self, tid: str, attempt: int) -> list[dict[str, Any]]:
+        """The draws a review of this attempt is about: attempt 2, or the round of attempt 1 that was selected."""
+        if attempt != 1:
+            return self.draws(tid, attempt)
+        return self.round_draws(tid, int((self.selection(tid, 1) or {}).get("repair_round") or 0))
+
+    def all_draws(self, tid: str) -> list[dict[str, Any]]:
+        """Every junior draw of a task, repair rounds included (tokens, model seconds, fingerprints)."""
+        return [d for rnd in self.rounds(tid) for d in rnd] + self.draws(tid, 2)
+
+    def repairs_path(self, tid: str) -> Path:
+        return self.run_dir / "repairs" / f"{tid}.json"
 
     def draws(self, tid: str, attempt: int) -> list[dict[str, Any]]:
         d = self.run_dir / "draws" / tid
@@ -279,6 +322,10 @@ class Loop:
         cfg = read_json(self.run_dir / "run_config.json") or {}
         return int(cfg.get("k", getattr(self.args, "k", jl.DEFAULT_K)))
 
+    def k_for(self, task: jl.Task) -> int:
+        """K of one task: the run's K, or the switch ``draws_by_category`` (loop 2)."""
+        return jl.draws_for(task, self.switches, self.k())
+
     # ---- state of one task
     def checked_review(self, task: jl.Task, attempt: int) -> jl.Review | None:
         review = self.reviews(attempt).get(task.id)
@@ -295,18 +342,19 @@ class Loop:
         sel1, sel2 = self.selection(task.id, 1), self.selection(task.id, 2)
         r1, r2 = self.checked_review(task, 1), self.checked_review(task, 2)
         frontier = self.frontier_draw(task.id)
+        repair = int((sel1 or {}).get("repair_round") or 0) if self.switches.self_repair is not None else None
         out = jl.task_outcome(selected1=sel1["selected"] if sel1 else None, review1=r1,
                               attempt2_done=sel2 is not None, selected2=sel2["selected"] if sel2 else None,
                               review2=r2, frontier_passed=bool(frontier and frontier.get("passed")),
-                              anchor=task.role == "anchor")
+                              anchor=task.role == "anchor", repair_round1=repair)
         if sel1 is None:
             out["owed"] = "attempt 1"
         return {**out, "selection1": sel1, "selection2": sel2, "review1": r1, "review2": r2, "frontier": frontier}
 
     def winning_draw(self, task: jl.Task, st: dict[str, Any]) -> dict[str, Any] | None:
         """The draw a PR is built from: the reviewed junior candidate or the frontier patch."""
-        if st["outcome"] == "direct":
-            return next(d for d in self.draws(task.id, 1) if d["candidate"] == st["selection1"]["selected"])
+        if st["outcome"] == "direct" or st.get("corrected_by") == "mechanical":
+            return next(d for d in self.reviewed_draws(task.id, 1) if d["candidate"] == st["selection1"]["selected"])
         if st["outcome"] == "corrected":
             return next(d for d in self.draws(task.id, 2) if d["candidate"] == st["selection2"]["selected"])
         return st["frontier"] if st["outcome"] == "frontier" else None
@@ -354,6 +402,49 @@ class Loop:
     def prompt_files(self, task: jl.Task) -> dict[str, str | None]:
         return {c.path: self.file_at_base(task, c.path) for c in jl.prompt_paths(task)}
 
+    def folder_files(self, task: jl.Task, folder: str) -> list[str]:
+        """The files of one folder of the base tree (not recursive)."""
+        prefix = "" if folder in ("", ".") else folder.rstrip("/") + "/"
+        cp = run(["git", "ls-tree", "--name-only", task.base_sha, "--", prefix or "."], cwd=self.ensure_repo(task))
+        return [line for line in cp.stdout.splitlines() if line] if cp.returncode == 0 else []
+
+    def task_extras(self, task: jl.Task, files: dict[str, str | None]) -> jl.PromptExtras | None:
+        """The prompt additions of this run for one task: the switches' texts, the skeleton, the few-shot example."""
+        extras = self.extras
+        if extras is None:
+            return None
+        if self.switches.test_skeleton:
+            target = jl.skeleton_target(task, files)
+            source = jl.skeleton_source(target, self.folder_files(task, str(Path(target).parent))) if target else None
+            text = self.file_at_base(task, source) if source else None
+            skeleton = jl.make_test_skeleton(target, source, text) if target and source and text is not None else None
+            if skeleton:
+                extras = replace(extras, skeleton=jl.skeleton_block(target, source, skeleton), skeleton_from=source)
+        if self.switches.fewshot:
+            row = jl.choose_fewshot(task, self.fewshot_rows, jl.held_out(self.tasks))
+            if row is not None:
+                extras = replace(extras, fewshot=jl.fewshot_block(row), fewshot_task=str(row["task_id"]))
+        return extras
+
+    def build_prompt(self, task: jl.Task, correction: jl.Correction | None = None,
+                     repair: jl.Repair | None = None) -> dict[str, Any]:
+        files = self.prompt_files(task)
+        extras = self.task_extras(task, files)
+        if repair is not None and extras is not None:
+            extras = replace(extras, repair=repair)
+        return jl.build_prompt(task, files, correction, num_ctx=self.args.num_ctx, num_predict=self.args.num_predict,
+                               extras=extras)
+
+    def repair_decisions(self, tid: str) -> dict[int, dict[str, Any]]:
+        """The recorded repair decisions of a task (round -> decision), from ``repairs/<task>.json``."""
+        rows = (read_json(self.repairs_path(tid)) or {}).get("decisions", [])
+        return {int(r["round"]): r for r in rows}
+
+    def record_repair_decision(self, tid: str, decision: dict[str, Any]) -> None:
+        rows = [r for r in (read_json(self.repairs_path(tid)) or {}).get("decisions", [])
+                if int(r["round"]) != int(decision["round"])]
+        write_json(self.repairs_path(tid), {"task_id": tid, "decisions": sorted([*rows, decision], key=lambda r: r["round"])})
+
     def worktree(self, task: jl.Task) -> Path:
         """A detached worktree at the task's base commit, reset to a clean state."""
         self.ensure_repo(task)
@@ -389,8 +480,9 @@ class Loop:
         return jl.repo_public_names(repos)
 
     # ---- gates
-    def materialise(self, task: jl.Task, text: str, *, kind: str = "proposal") -> dict[str, Any]:
-        """Gates parse, apply, policy, public, scope.  Leaves the validated diff staged in the worktree."""
+    def materialise(self, task: jl.Task, text: str, *, kind: str = "proposal", tools: tuple[str, ...] = ()) -> dict[str, Any]:
+        """Gates parse, apply, policy, public, scope.  Leaves the validated diff staged in the worktree.
+        ``tools`` (loop 2): the deterministic tools run on the applied edit before the diff is taken."""
         wt = self.worktree(task)
         out: dict[str, Any] = {"gates": [], "diff": "", "files": [], "title": "", "rationale": "", "wt": wt}
         gates = out["gates"]
@@ -406,12 +498,14 @@ class Loop:
                 gates.append(jl.gate("apply", "failed", jl.redact_public(cp.stderr[-400:], self.roots())))
                 return out
         else:
+            strict = self.switches.strict_blocks and kind == "proposal"
             try:
-                proposal = ow.parse_proposal(text)
+                proposal = ow.parse_proposal(text, strict=strict)
             except ow.PolicyViolation as exc:
                 gates.append(jl.gate("parse", "failed", str(exc)))
                 return out
-            gates.append(jl.gate("parse", "passed"))
+            # A1 (loop 2): how many blocks were attached to the FILE: line before them; loop 1 records nothing
+            gates.append(jl.gate("parse", "passed", attached_blocks=proposal.attached) if strict else jl.gate("parse", "passed"))
             out["title"], out["rationale"] = proposal.title, proposal.rationale
             try:
                 for e in proposal.edits:
@@ -430,6 +524,8 @@ class Loop:
             except (ow.PolicyViolation, UnicodeDecodeError, RuntimeError, OSError) as exc:
                 gates.append(jl.gate("apply", "failed", jl.redact_public(str(exc), self.roots())))
                 return out
+        if tools:
+            out["post_edit_tools"] = self.run_post_edit_tools(task, wt, tools)
         diff = run(["git", "diff", "--cached", "--no-color", "--no-ext-diff"], cwd=wt).stdout
         if not diff.strip():
             gates.append(jl.gate("apply", "failed", "the edit changes nothing"))
@@ -466,8 +562,12 @@ class Loop:
         return jl.result_classes(files)
 
     def candidate_tree(self, task: jl.Task, draw: dict[str, Any], dst: Path) -> None:
-        """A copy of the base tree with one stored candidate applied.  The rebuilt diff must be the stored one."""
-        m = self.materialise(task, draw["text"], kind=draw.get("kind", "proposal"))
+        """A copy of the base tree with one stored candidate applied.  The rebuilt diff must be the stored one.
+        A draw whose diff the tools changed (loop 2) is rebuilt from that diff, not from the model's text."""
+        if jl.tools_changed(draw):
+            m = self.materialise(task, draw["diff"], kind="patch")
+        else:
+            m = self.materialise(task, draw["text"], kind=draw.get("kind", "proposal"))
         if m["diff"] != draw.get("diff"):
             raise Refused(f"task {task.id}: candidate {draw.get('candidate')} does not rebuild to its stored diff")
         self.copy_tree(m["wt"], dst, task)
@@ -527,6 +627,11 @@ class Loop:
         r = {"rc": rc, "seconds": seconds, "tail": jl.redact_public(tail, roots)[-1500:]}
         return {**r, "output": out} if keep_output else r
 
+    @staticmethod
+    def repair_text(output: str, roots: list[str]) -> str:
+        """The failing lines of a whole tool output, scrubbed and with machine paths removed (loop 2, self-repair)."""
+        return jl.failing_lines(jl.redact_public(wave.scrub_text(output).scrubbed_text, roots))
+
     def copy_tree(self, src: Path, dst: Path, task: jl.Task) -> None:
         run(["rsync", "-a", "--exclude", ".git", f"{src}/", f"{dst}/"], check=True, timeout=1800)
         for d in task.prepared_dirs:
@@ -542,7 +647,7 @@ class Loop:
             if (dst / rel).is_file():
                 os.utime(dst / rel, None)
 
-    def sandbox_gates(self, task: jl.Task, tree_src: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def sandbox_gates(self, task: jl.Task, tree_src: Path, diff: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Gates checks, acceptance, mutation on throw-away copies.  Returns (gates, command records)."""
         (self.cache / "sandbox").mkdir(parents=True, exist_ok=True)
         sb = Path(tempfile.mkdtemp(prefix=f"jl-{task.id}-", dir=str(self.cache / "sandbox")))
@@ -555,29 +660,58 @@ class Loop:
             self.copy_tree(tree_src, tree, task)
             if not task.checks:
                 gates.append(jl.gate("checks", "not_applicable", "the task declares no repository check"))
-            failed = None
+            failed = why = None
+            keep = self.switches.self_repair is not None  # loop 2: the failing lines of the whole output, for a repair
+            repair_text = ""
             for c in task.checks:
-                r = self.sandboxed(task, c.cmd, tree, home, c.timeout_s, roots)
+                r = self.sandboxed(task, c.cmd, tree, home, c.timeout_s, roots, keep_output=keep)
+                output = r.pop("output", "")
                 status = "passed" if r["rc"] == 0 else "failed"
                 commands.append({"name": c.name, "kind": "check", "status": status, **r})
                 if status == "failed":
                     failed = c.name
+                    repair_text = self.repair_text(output, roots) if keep else ""
+                    break
+            new_files = jl.created_files(diff) if self.switches.lint_new_files and not failed else []
+            for c in task.checks if new_files else ():  # A2 (loop 2): no allow-list on the files the edit creates
+                second = jl.lint_new_files_cmd(c.cmd)
+                if second is None:
+                    continue
+                r = self.sandboxed(task, tuple(second), tree, home, c.timeout_s, roots, keep_output=True)
+                # decided on the parsed diagnostics: a finding in a new file fails; a non-zero exit caused only by
+                # lints of base files does not; a pass that checked nothing (timeout, no diagnostic) fails
+                bad, hits, reason = jl.second_pass_verdict(r["rc"], r.pop("output"), new_files)
+                if hits:
+                    r["tail"] = jl.redact_public("\n\n".join(hits), roots)[-1500:]
+                commands.append({"name": f"{c.name} (new files, without the allow-list)", "kind": "check",
+                                 "status": "failed" if bad else "passed", **r})
+                if bad:
+                    failed = c.name
+                    why = (f"check '{c.name}' failed on the new file(s) {', '.join(new_files)}: {len(hits)} finding(s) "
+                           "of a lint that its allow-list allows on the files of the base tree only") if hits else (
+                        f"check '{c.name}': its second pass on the new file(s), without the allow-list, did not end "
+                        f"normally ({reason})")
+                    repair_text = r["tail"] if keep else ""
                     break
             if task.checks:
-                gates.append(jl.gate("checks", "failed" if failed else "passed",
-                                     f"check '{failed}' failed" if failed else f"{len(task.checks)} check(s) passed",
-                                     tail=commands[-1]["tail"][-600:] if failed else ""))
+                why = why or (f"check '{failed}' failed" if failed else f"{len(task.checks)} check(s) passed")
+                gates.append(jl.gate("checks", "failed" if failed else "passed", why,
+                                     tail=commands[-1]["tail"][-600:] if failed else "",
+                                     **({"repair_output": repair_text} if repair_text else {})))
             if failed:
                 return gates, commands
             for rel, content in task.acceptance.files:
                 (tree / rel).parent.mkdir(parents=True, exist_ok=True)
                 (tree / rel).write_text(content)
-            r = self.sandboxed(task, task.acceptance.cmd, tree, home, task.acceptance.timeout_s, roots)
+            seen = keep and task.acceptance.visible  # a hidden acceptance output is never kept for a repair
+            r = self.sandboxed(task, task.acceptance.cmd, tree, home, task.acceptance.timeout_s, roots, keep_output=seen)
+            output = r.pop("output", "")
             ok = r["rc"] == 0
             commands.append({"name": "acceptance check", "kind": "acceptance", "status": "passed" if ok else "failed", **r})
+            extra = {"repair_output": self.repair_text(output, roots)} if seen and not ok else {}
             gates.append(jl.gate("acceptance", "passed" if ok else "failed",
                                  "acceptance check passed" if ok else f"acceptance check failed (rc={r['rc']})",
-                                 tail="" if ok else r["tail"][-600:]))
+                                 tail="" if ok else r["tail"][-600:], **extra))
             if not ok or task.mutation is None:
                 return gates, commands
             mutant = sb / "mutant"
@@ -599,12 +733,159 @@ class Loop:
         finally:
             shutil.rmtree(sb, ignore_errors=True)
 
+    # ---- deterministic tools after the edit (loop 2, switch ``post_edit_tools``)
+    def tool_available(self, task: jl.Task, tool: str, tree: Path, home: Path, roots: list[str]) -> bool:
+        argv = jl.tool_probe_argv(tool, task, str(self.args.test_python))
+        if argv is None:
+            return False
+        key = ("probe", tuple(argv))
+        if key in self._tool_memo:
+            return True  # only a success is remembered: a probe that failed is run again for the next draw
+        ok = self.sandboxed(task, tuple(argv), tree, home, jl.TOOL_TIMEOUT_S, roots)["rc"] == 0
+        if ok:
+            self._tool_memo[key] = True
+        return ok
+
+    def tool_commands(self, task: jl.Task, tool: str, files: list[str], tree: Path,
+                      ) -> tuple[list[tuple[list[str], list[str]]], dict[str, str]]:
+        """((command, the files it is for) for each command, files skipped with the reason).  ``cargo_fmt`` runs once
+        per crate of the files."""
+        py = str(self.args.test_python)
+        if tool != "cargo_fmt":
+            return [(jl.tool_argv(tool, task, files, py), list(files))], {}
+        crates: dict[str, list[str]] = {}
+        skipped = {}
+        for f in files:
+            manifest = jl.nearest_manifest(f, lambda c: (tree / c).is_file())
+            if manifest is None:
+                skipped[f] = "no Cargo.toml above the file"
+            else:
+                crates.setdefault(manifest, []).append(f)
+        return [(jl.tool_argv(tool, task, fs, py, manifest=m), fs) for m, fs in sorted(crates.items())], skipped
+
+    def base_clean(self, task: jl.Task, tool: str, rel: str, tree: Path, home: Path, roots: list[str],
+                   changed: list[str], created: set[str]) -> bool | int | None:
+        """Is the base version of an existing file clean for a tool (the tool ends normally and leaves it as it is)?
+        Run on the base tree itself: a copy of ``tree`` with every file of the edit put back as it is at the base.
+        Returns True (clean) or False (the tool changes it), or the exit code (None: a timeout) of a tool that did not
+        end normally: an error, never kept for later draws."""
+        key = (task.repo, task.base_sha, tool, rel, task.tools)
+        if key in self._tool_memo:
+            return bool(self._tool_memo[key])
+        base = self.file_at_base(task, rel)
+        check = tree.parent / f"base-{len(self._tool_memo)}-{tool}"
+        self.copy_tree(tree, check, task)
+        for f in changed:  # the pristine base: the junior's other edits out, its new files away
+            if f in created:
+                (check / f).unlink(missing_ok=True)
+            else:
+                (check / f).write_text(self.file_at_base(task, f) or "")
+        error: list[int | None] = []
+        for argv, _ in self.tool_commands(task, tool, [rel], check)[0]:
+            r = self.sandboxed(task, tuple(argv), check, home, jl.TOOL_TIMEOUT_S, roots)
+            if jl.tool_failed(tool, r["rc"]):
+                error.append(r["rc"])
+        clean = not error and (check / rel).read_text() == (base or "")
+        shutil.rmtree(check, ignore_errors=True)
+        if error:
+            return error[0]
+        self._tool_memo[key] = clean
+        return clean
+
+    def run_post_edit_tools(self, task: jl.Task, wt: Path, tools: tuple[str, ...]) -> list[dict[str, Any]]:
+        """Run the tools on the files the staged edit changed, in a throw-away copy with no network; copy back the
+        changed files only.  Returns one record per tool."""
+        changed = run(["git", "diff", "--cached", "--name-only", "--no-renames"], cwd=wt).stdout.split()
+        created = set(run(["git", "diff", "--cached", "--name-only", "--diff-filter=A"], cwd=wt).stdout.split())
+        (self.cache / "sandbox").mkdir(parents=True, exist_ok=True)
+        sb = Path(tempfile.mkdtemp(prefix=f"jl-tools-{task.id}-", dir=str(self.cache / "sandbox")))
+        roots = [str(sb), *self.roots()]
+        records: list[dict[str, Any]] = []
+        try:
+            tree, home = sb / "tree", sb / "home"
+            home.mkdir()
+            self.copy_tree(wt, tree, task)
+            for tool in tools:
+                files = jl.tool_files(tool, changed)
+                rec: dict[str, Any] = {"tool": tool, "files": files, "skipped": {}, "status": "ran", "changed": False,
+                                       "changed_files": [], "rc": None, "seconds": 0.0, "runs": []}
+                records.append(rec)
+                if not files:
+                    rec["status"] = "no_file"
+                    continue
+                if not self.tool_available(task, tool, tree, home, roots):
+                    rec["status"] = "not_available"
+                    continue
+                todo = []
+                for f in files:
+                    clean = True if f in created else self.base_clean(task, tool, f, tree, home, roots, changed, created)
+                    if clean is True:
+                        todo.append(f)
+                    elif clean is False:
+                        rec["skipped"][f] = "the base version of the file is not clean for this tool"
+                    else:  # the tool itself failed on the base version: an error, not "not clean"
+                        rec["skipped"][f] = f"the tool did not end normally on the base version of the file (rc={clean})"
+                        rec["runs"].append({"files": [f], "rc": clean, "seconds": 0.0, "base": True})
+                        rec["status"], rec["rc"] = "error", clean
+                commands, skipped = self.tool_commands(task, tool, todo, tree) if todo else ([], {})
+                rec["skipped"].update(skipped)
+                if not commands:
+                    rec["status"] = "error" if rec["status"] == "error" else "skipped"
+                    continue
+                before = {f: (tree / f).read_bytes() for f in todo}
+                for argv, its_files in commands:
+                    r = self.sandboxed(task, tuple(argv), tree, home, jl.TOOL_TIMEOUT_S, roots)
+                    failed = jl.tool_failed(tool, r["rc"])
+                    rec["runs"].append({"files": its_files, "rc": r["rc"], "seconds": r["seconds"],
+                                        **({"tail": r["tail"][-400:]} if failed else {})})
+                    rec["seconds"] = round(rec["seconds"] + r["seconds"], 1)
+                    if failed:  # an error is never "no change": recorded, and what the command did is dropped
+                        rec["status"] = "timeout" if r["rc"] is None else "error"
+                        for f in its_files:
+                            (tree / f).write_bytes(before[f])
+                bad = [x["rc"] for x in rec["runs"] if jl.tool_failed(tool, x["rc"])]
+                rec["rc"] = bad[0] if bad else rec["runs"][-1]["rc"]
+                if bad and rec["status"] == "ran":
+                    rec["status"] = "error"
+                rec["changed_files"] = [f for f in todo if (tree / f).is_file() and (tree / f).read_bytes() != before[f]]
+                rec["changed"] = bool(rec["changed_files"])
+            # only the files a tool was allowed to change and did change: cargo fmt formats a whole crate, so a
+            # file skipped as not clean at the base may be formatted in the copy; it is never copied back
+            allowed = {f for rec in records for f in rec["changed_files"]}
+            copied = [f for f in changed if f in allowed and (tree / f).is_file() and (wt / f).is_file()
+                      and (tree / f).read_bytes() != (wt / f).read_bytes()]
+            for f in copied:
+                (wt / f).write_bytes((tree / f).read_bytes())
+            if copied:
+                run(["git", "add", "--", *copied], cwd=wt, check=True)
+        finally:
+            shutil.rmtree(sb, ignore_errors=True)
+        return records
+
     def gate_text(self, task: jl.Task, text: str, *, kind: str = "proposal") -> dict[str, Any]:
-        """Every gate for one candidate text.  Returns the fields to merge into its draw record."""
-        m = self.materialise(task, text, kind=kind)
+        """Every gate for one candidate text.  Returns the fields to merge into its draw record.
+
+        With the switch ``post_edit_tools`` (loop 2) the draw is gated twice when the tools change its diff: the
+        model's own edit (kept under ``raw``) and the tool-fixed edit (the draw's own fields; success counts on it)."""
+        tools = self.switches.post_edit_tools if kind == "proposal" else ()
+        raw = self.gate_materialised(task, self.materialise(task, text, kind=kind))
+        if not tools:
+            return raw
+        if not raw["diff"]:
+            return {**raw, "post_edit_tools": [], "raw": {"same_as_fixed": True}}
+        fixed_m = self.materialise(task, text, kind=kind, tools=tools)
+        records = fixed_m.pop("post_edit_tools", [])
+        if fixed_m["diff"] == raw["diff"]:
+            return {**raw, "post_edit_tools": records, "raw": {"same_as_fixed": True}}
+        fixed = self.gate_materialised(task, fixed_m)
+        keep = ("passed", "failed_gate", "gates", "commands", "diff", "files", "added", "removed")
+        return {**fixed, "post_edit_tools": records, "raw": {"same_as_fixed": False, **{k: raw[k] for k in keep}}}
+
+    def gate_materialised(self, task: jl.Task, m: dict[str, Any]) -> dict[str, Any]:
+        """The sandbox gates after ``materialise``, and the fields of a draw record."""
         gates, commands = m["gates"], []
         if gates[-1]["gate"] == "scope" and gates[-1]["status"] == "passed":
-            more, commands = self.sandbox_gates(task, m["wt"])
+            more, commands = self.sandbox_gates(task, m["wt"], m["diff"])
             gates += more
         passed, failed = jl.draw_verdict(task, gates)
         return {"gates": gates, "commands": commands, "passed": passed, "failed_gate": failed, "gated": True,
@@ -625,6 +906,31 @@ def strict_report(args: argparse.Namespace, tasks: list[jl.Task]) -> list[str]:
     return found
 
 
+def load_switches(path: str | None) -> dict[str, Any] | None:
+    """The switches of ``--switches FILE``, validated and with every switch written out; None without the option."""
+    if not path:
+        return None
+    try:
+        return jl.switches_dict(jl.parse_switches(json.loads(Path(path).read_text())))
+    except (OSError, ValueError) as exc:  # SwitchError and a JSON error alike
+        raise Refused(f"--switches {path}: {exc}") from exc
+
+
+def load_fewshot(path: str | None, switches: dict[str, Any] | None) -> str | None:
+    """The past successes of ``--fewshot-file``, normalised (one JSON object per line); None without the option.
+    The option and the switch ``fewshot`` go together."""
+    wanted = bool((switches or {}).get("fewshot"))
+    if bool(path) != wanted:
+        raise Refused("the switch fewshot and --fewshot-file go together")
+    if not path:
+        return None
+    try:
+        rows = jl.parse_fewshot_text(Path(path).read_text())
+    except (OSError, UnicodeDecodeError, jl.TaskError) as exc:
+        raise Refused(f"--fewshot-file {path}: {exc}") from exc
+    return "".join(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n" for r in rows)
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
         tasks, sha = jl.load_tasks(Path(args.tasks))
@@ -634,7 +940,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
     if args.shape != "dryrun":
         check_dryrun_receipt(args.dryrun_receipt, [t.id for t in tasks])
     found = strict_report(args, tasks)
-    print(json.dumps({"tasks_sha256": sha, **summary, **({"strict_warnings": found} if args.strict else {})}, indent=1))
+    switches = load_switches(args.switches)
+    print(json.dumps({"tasks_sha256": sha, **summary, **({"strict_warnings": found} if args.strict else {}),
+                      **({"switches": switches} if switches is not None else {})}, indent=1))
     return jl.EXIT_OK
 
 
@@ -664,13 +972,19 @@ def cmd_freeze(args: argparse.Namespace) -> int:
         raise Refused(f"{args.tasks}: {exc}") from exc
     dry = check_dryrun_receipt(args.dryrun_receipt, [t.id for t in tasks]) if args.shape != "dryrun" else None
     found = strict_report(args, tasks)
+    switches = load_switches(args.switches)
+    fewshot_text = load_fewshot(args.fewshot_file, switches)
+    fewshot = None if fewshot_text is None else {"sha256": jl.sha256_bytes(fewshot_text.encode()),
+                                                 "rows": len(fewshot_text.splitlines())}
     run_dir = run_dir_for(args, summary["loop"], dryrun=args.shape == "dryrun")
     lock_path = run_dir / "tasks.lock.json"
     old = read_json(lock_path)
     code_fp = jl.harness_fingerprint(HARNESS_FILES)
     if old is not None:
         called = (run_dir / "draws").exists() and any((run_dir / "draws").iterdir())
-        if old.get("tasks_sha256") == sha:
+        # both None for a run of loop 1
+        same_switches = old.get("switches") == switches and old.get("fewshot") == fewshot
+        if old.get("tasks_sha256") == sha and same_switches:
             if called or old.get("harness_code_sha256") == code_fp:
                 log(f"already frozen with this task file ({sha[:12]}) in {run_dir}")
                 return jl.EXIT_OK
@@ -678,15 +992,21 @@ def cmd_freeze(args: argparse.Namespace) -> int:
             log(f"same task file ({sha[:12]}), but the harness code changed since the freeze and the junior was not "
                 "called yet: frozen again. Run 'selfcheck' again.")
         elif called:
-            raise Refused("the junior was already called for this run: the task file cannot change any more")
+            raise Refused("the junior was already called for this run: the task file and the switches cannot change "
+                          "any more")
         elif not args.refreeze:
-            raise Refused(f"{run_dir} is frozen with another task file; pass --refreeze (allowed before any junior call)")
+            what = "another task file" if old.get("tasks_sha256") != sha else "other switches"
+            raise Refused(f"{run_dir} is frozen with {what}; pass --refreeze (allowed before any junior call)")
     if args.dry_run:
         log(f"dry run: would freeze {len(tasks)} tasks ({sha[:12]}) into {run_dir}")
         return jl.EXIT_OK
     run_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(args.tasks, run_dir / "tasks.frozen.jsonl")
-    record = jl.freeze_record(sha, summary, code_fp, now())
+    record = jl.freeze_record(sha, summary, code_fp, now(), switches=switches)
+    (run_dir / FEWSHOT_FILE).unlink(missing_ok=True)
+    if fewshot_text is not None:
+        (run_dir / FEWSHOT_FILE).write_text(fewshot_text)
+        record["fewshot"] = fewshot
     record["resource_caps"] = caps()
     if args.strict:
         record["strict_warnings"] = found
@@ -762,10 +1082,29 @@ def tool_problems(loop: Loop, task: jl.Task, tree: Path, path_env: str) -> tuple
     return problems, tools
 
 
+def post_edit_tool_problems(loop: Loop, task: jl.Task, tree: Path, home: Path, roots: list[str]) -> list[str]:
+    """Loop 2, switch ``post_edit_tools``: every switched-on tool that would run on a file of the task must be in
+    the task's own environment (``{python} -m ruff`` or ``tools.ruff``; ``tools.cargo``, or ``cargo`` on the
+    sandbox's PATH when the task's environment names a ``CARGO_`` variable).  Otherwise the tool would do nothing,
+    draw after draw, and "junior + tools" would measure the junior alone."""
+    problems = []
+    for tool in jl.tools_needed(task, loop.switches):
+        argv = jl.tool_probe_argv(tool, task, str(loop.args.test_python))
+        if argv is None:
+            problems.append(f"post-edit tool {tool}: the task names no cargo (tools.cargo, or a CARGO_ variable in env)")
+            continue
+        r = loop.sandboxed(task, tuple(argv), tree, home, jl.PROBE_TIMEOUT_S, roots)
+        if r["rc"] != 0:
+            problems.append(f"post-edit tool {tool}: '{' '.join(argv[-3:])}' does not run in the task's environment "
+                            f"(rc={r['rc']})")
+    return problems
+
+
 def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:  # noqa: C901 - one flat list of rules
     problems: list[str] = []
     files = loop.prompt_files(task)
-    built = jl.build_prompt(task, files, num_ctx=loop.args.num_ctx, num_predict=loop.args.num_predict)
+    built = loop.build_prompt(task)
+    extra: dict[str, Any] = {"prompt_extras": built["extras"]} if "extras" in built else {}
     if not built["leaves_room_for_correction"]:
         problems.append(f"prompt of about {built['estimated_tokens']} tokens does not fit the budget of "
                         f"{built['budget_tokens']} minus {jl.CORRECTION_RESERVE_TOKENS} kept for the correction round "
@@ -773,6 +1112,12 @@ def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:  # noqa: C901 -
     for c in task.context_files:
         if files.get(c.path) is None:
             problems.append(f"context file {c.path} does not exist at the base commit")
+    gap = jl.doc_check_gap(task) if loop.switches.doc_check != "off" else None
+    if gap:  # A3 (loop 2): refused only on the word 'refuse', and never for a frozen anchor or reserve task
+        if loop.switches.doc_check == "refuse" and task.role not in ("anchor", "reserve"):
+            problems.append(gap)
+        else:
+            extra["warnings"] = [gap]
     problems += jl.range_problems(task, files)
     if task.mutation is not None:
         source = loop.file_at_base(task, task.mutation.path)
@@ -783,12 +1128,13 @@ def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:  # noqa: C901 -
     sb = Path(tempfile.mkdtemp(prefix=f"jl-self-{task.id}-", dir=str(loop.cache / "sandbox")))
     roots = [str(sb), *loop.roots()]
     commands: list[dict[str, Any]] = []
-    extra: dict[str, Any] = {}
     try:
         tree, home = sb / "tree", sb / "home"
         home.mkdir()
         loop.copy_tree(wt, tree, task)
         missing_tools, extra["tools"] = tool_problems(loop, task, tree, loop.sandbox_env(task, tree, home)["PATH"])
+        if loop.switches.post_edit_tools:
+            missing_tools += post_edit_tool_problems(loop, task, tree, home, roots)
         if missing_tools:  # nothing is run: every command would fail for the wrong reason
             return {"ok": False, "problems": problems + missing_tools, "commands": commands,
                     "estimated_prompt_tokens": built["estimated_tokens"], **extra}
@@ -893,10 +1239,14 @@ def require_selfcheck(loop: Loop, tasks: list[jl.Task]) -> None:
 def run_config(loop: Loop, digest: str, k: int) -> dict[str, Any]:
     """The generation settings.  The first run of a loop freezes them; a later difference is recorded."""
     a = loop.args
-    return {"model": a.model, "model_digest": digest, "k": k, "num_ctx": a.num_ctx, "num_predict": a.num_predict,
-            "temperatures": [float(x) for x in a.temperatures.split(",")], "seed_base": a.seed_base,
-            "think": a.think, "num_gpu": a.num_gpu, "system_prompt_sha256": jl.sha256_bytes(jl.JUNIOR_SYSTEM_PROMPT.encode()),
-            "selection_rule": jl.AGREEMENT_RULE}
+    cfg = {"model": a.model, "model_digest": digest, "k": k, "num_ctx": a.num_ctx, "num_predict": a.num_predict,
+           "temperatures": [float(x) for x in a.temperatures.split(",")], "seed_base": a.seed_base,
+           "think": a.think, "num_gpu": a.num_gpu, "system_prompt_sha256": jl.sha256_bytes(jl.JUNIOR_SYSTEM_PROMPT.encode()),
+           "selection_rule": jl.AGREEMENT_RULE}
+    switches = (getattr(loop, "lock", None) or {}).get("switches")
+    if switches is not None:  # loop 2 on; a run frozen without switches keeps the dictionary of loop 1
+        cfg["switches"] = dict(switches)
+    return cfg
 
 
 def selection_rule(loop: Loop) -> str:
@@ -922,7 +1272,7 @@ def corrections_for(loop: Loop, tasks: list[jl.Task]) -> dict[str, jl.Correction
             continue
         if sel["selected"] is not None and review.verdict == "ok":
             continue
-        draws = loop.draws(t.id, 1)
+        draws = loop.reviewed_draws(t.id, 1)
         previous = next((d for d in draws if d["candidate"] == sel["selected"]), None) or jl.furthest_draw(draws)
         out[t.id] = jl.Correction(previous_answer=(previous or {}).get("text", ""),
                                   mechanical=jl.mechanical_summary(t, previous), feedback=review.feedback)
@@ -931,8 +1281,41 @@ def corrections_for(loop: Loop, tasks: list[jl.Task]) -> dict[str, jl.Correction
     return out
 
 
-def planned_draws(loop: Loop, tasks: list[jl.Task], attempt: int, k: int) -> list[tuple[jl.Task, int]]:
-    return [(t, i) for t in tasks for i in range(k) if not loop.draw_path(t.id, attempt, i).exists()]
+def planned_draws(loop: Loop, tasks: list[jl.Task], attempt: int) -> list[tuple[jl.Task, int]]:
+    return [(t, i) for t in tasks for i in range(loop.k_for(t)) if not loop.draw_path(t.id, attempt, i).exists()]
+
+
+def planned_rounds(loop: Loop, tasks: list[jl.Task]) -> tuple[list[tuple[jl.Task, int]], dict[str, int], dict[str, jl.Repair]]:
+    """Attempt 1 of a run with self-repair (loop 2): the draws still to make, each task in its current round, and what
+    a mechanical attempt is told.  A round is decided (repair due or not) by ``select_and_prepare_reviews``."""
+    sr = loop.switches.self_repair
+    assert sr is not None
+    plan: list[tuple[jl.Task, int]] = []
+    rounds: dict[str, int] = {}
+    repairs: dict[str, jl.Repair] = {}
+    for t in tasks:
+        if loop.selection(t.id, 1) is not None:
+            continue
+        have = loop.rounds(t.id)
+        decided = loop.repair_decisions(t.id)
+        cur = len(have) - 1
+        if cur == 0 and len(have[0]) < loop.k_for(t):
+            target, k = 0, loop.k_for(t)
+        elif cur >= 1 and len(have[cur]) < sr.draws:
+            target, k = cur, sr.draws  # a repair round that was cut short
+        elif decided.get(cur, {}).get("due"):
+            target, k = cur + 1, sr.draws
+        else:
+            continue  # the round is complete and not decided yet: the gates and the selection come first
+        if target:
+            how = decided[target - 1]
+            before = loop.round_draws(t.id, target - 1)
+            previous = next((d for d in before if d["candidate"] == how.get("from_candidate")), None) or {}
+            repairs[t.id] = jl.Repair(previous_answer=str(previous.get("text", "")), output=str(how.get("output", "")),
+                                      attempt=target + 1, max_total=sr.max_total)
+        rounds[t.id] = target
+        plan += [(t, i) for i in range(k) if not loop.draw_path(t.id, 1, i, target).exists()]
+    return plan, rounds, repairs
 
 
 def stop_reason(hard_stop: dt.datetime, margin_s: float) -> str | None:
@@ -944,8 +1327,12 @@ def stop_reason(hard_stop: dt.datetime, margin_s: float) -> str | None:
 
 
 def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], corrections: dict[str, jl.Correction],
-             hard_stop: dt.datetime, k: int) -> tuple[int, dict[str, Any]]:
-    """Model calls only.  The GPU lease is held from the first call to the unload and for nothing else."""
+             hard_stop: dt.datetime, k: int, *, rounds: dict[str, int] | None = None,
+             repairs: dict[str, jl.Repair] | None = None) -> tuple[int, dict[str, Any]]:
+    """Model calls only.  The GPU lease is held from the first call to the unload and for nothing else.
+    ``rounds`` and ``repairs`` (loop 2, self-repair): the round of attempt 1 each task is in, and what a mechanical
+    attempt is told."""
+    rounds, repairs = rounds or {}, repairs or {}
     a = loop.args
     summary: dict[str, Any] = {"attempt": attempt, "planned_draws": len(plan), "draws_made": 0,
                                "started": jl.iso_utc(now()), "hard_stop": jl.iso_utc(hard_stop),
@@ -960,9 +1347,9 @@ def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], correcti
     try:
         # prompts first (CPU and network), so the GPU is held for model work only
         for t in {t.id: t for t, _ in plan}.values():
-            prompts[t.id] = jl.build_prompt(t, loop.prompt_files(t), corrections.get(t.id),
-                                            num_ctx=a.num_ctx, num_predict=a.num_predict)
-            pf = loop.run_dir / "prompts" / t.id / f"a{attempt}.txt"
+            prompts[t.id] = loop.build_prompt(t, corrections.get(t.id), repairs.get(t.id))
+            rnd = rounds.get(t.id, 0)
+            pf = loop.run_dir / "prompts" / t.id / (f"a{attempt}r{rnd}.txt" if rnd else f"a{attempt}.txt")
             pf.parent.mkdir(parents=True, exist_ok=True)
             pf.write_text(prompts[t.id]["prompt"])
         if a.fake_responses:
@@ -1024,7 +1411,11 @@ def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], correcti
                 summary["stopped"] = why
                 return jl.EXIT_PARTIAL, summary
             built = prompts[task.id]
-            params = jl.draw_params(attempt, i, seed_base=a.seed_base, temperatures=config["temperatures"])
+            rnd = rounds.get(task.id, 0)
+            physical = attempt  # loop 1: attempts 1 and 2
+            if loop.switches.self_repair is not None:  # loop 2: attempts 1 to 5; the number also sets the seed
+                physical = rnd + 1 if attempt == 1 else jl.feedback_attempt_number(loop.selection(task.id, 1))
+            params = jl.draw_params(physical, i, seed_base=a.seed_base, temperatures=config["temperatures"])
             draw: dict[str, Any] = {
                 "task_id": task.id, "attempt": attempt, "candidate": i, "source": "junior", **params,
                 "model": a.model, "model_digest": digest, "harness": fingerprint,
@@ -1033,6 +1424,15 @@ def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], correcti
                 "dropped_previous_answer": built["dropped_previous_answer"], "judge_score": None,
                 "gates": [], "gated": False, "passed": False, "failed_gate": None, "text": "",
                 "tokens": {"prompt": 0, "completion": 0}, "model_seconds": 0.0}
+            if "extras" in built:  # what the switches of loop 2 added to the prompt (absent in loop 1)
+                draw["prompt_extras"] = built["extras"]
+            if loop.switches.self_repair is not None:
+                draw.update(repair_round=rnd, physical_attempt=physical,
+                            attempt_kind="first" if physical == 1 else "mechanical" if attempt == 1 else "feedback")
+            think = think_flag(a)
+            if loop.switches.think_for:  # loop 2: thinking for some categories only, recorded per draw
+                think = jl.think_for(task, loop.switches, think)
+                draw["think"] = think
             if not built["fits"]:
                 draw.update(gates=[jl.gate("prompt", "failed", f"about {built['estimated_tokens']} tokens for a budget "
                                                                  f"of {built['budget_tokens']}: the model was not called")],
@@ -1041,14 +1441,15 @@ def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], correcti
                 r = client.chat(jl.JUNIOR_SYSTEM_PROMPT, built["prompt"],
                                 timeout_s=max(30.0, min(a.draw_timeout, (hard_stop - now()).total_seconds())),
                                 temperature=params["temperature"], seed=params["seed"], num_predict=a.num_predict,
-                                think=think_flag(a), extra_options=extra, tag=f"{task.id}:a{attempt}:c{i}")
+                                think=think, extra_options=extra,
+                                tag=f"{task.id}:a{attempt}" + (f"r{rnd}" if rnd else "") + f":c{i}")
                 text, thinking = jl.strip_thinking(r.text)
                 draw.update(text=text, thinking_chars=thinking, done_reason=r.done_reason,
                             truncated=r.done_reason == "length" or r.completion_tokens >= a.num_predict,
                             tokens={"prompt": r.prompt_tokens, "completion": r.completion_tokens},
                             model_seconds=r.seconds)
             draw["generated_at"] = jl.iso_utc(now())
-            write_json(loop.draw_path(task.id, attempt, i), draw)
+            write_json(loop.draw_path(task.id, attempt, i, rnd), draw)
             summary["draws_made"] += 1
         return jl.EXIT_OK, summary
     except ow.PolicyViolation as exc:  # for example Ollama answered with another model: a hard refusal
@@ -1083,39 +1484,70 @@ def think_flag(args: argparse.Namespace) -> bool | None:
 def gate_draws(loop: Loop, tasks: list[jl.Task], attempt: int, hard_stop: dt.datetime) -> str | None:
     """CPU only: run the gates on every draw that has none yet.  Returns a stop reason or None."""
     for t in tasks:
-        for d in loop.draws(t.id, attempt):
+        draws = [d for rnd in loop.rounds(t.id) for d in rnd] if attempt == 1 else loop.draws(t.id, attempt)
+        for d in draws:
             if d.get("gated"):
                 continue
             why = stop_reason(hard_stop, 0.0)
             if why:
                 return why
             d.update(loop.gate_text(t, d["text"]))
-            write_json(loop.draw_path(t.id, attempt, int(d["candidate"])), d)
-            log(f"gate {t.id} a{attempt} c{d['candidate']}: "
+            rnd = int(d.get("repair_round") or 0)
+            write_json(loop.draw_path(t.id, attempt, int(d["candidate"]), rnd), d)
+            log(f"gate {t.id} a{attempt}{f'r{rnd}' if rnd else ''} c{d['candidate']}: "
                 f"{'passed' if d['passed'] else 'stopped at ' + str(d['failed_gate'])}")
     return None
+
+
+def round_to_review(loop: Loop, t: jl.Task, attempt: int) -> tuple[list[dict[str, Any]], int, dict[str, Any] | None] | None:
+    """(the draws to select from, their repair round, the repair decision) once they are all gated; None before.
+    Without self-repair, or at attempt 2: the draws of the attempt, round 0, no decision.  With self-repair at
+    attempt 1 (loop 2): the last round; when a mechanical attempt is due, the draws are not selected yet (None)."""
+    if attempt != 1 or loop.switches.self_repair is None:
+        draws = loop.draws(t.id, attempt)
+        ready = len(draws) >= loop.k_for(t) and all(d.get("gated") for d in draws)
+        return (draws, 0, None) if ready else None
+    have = loop.rounds(t.id)
+    cur = len(have) - 1
+    draws = have[cur]
+    if len(draws) < (loop.k_for(t) if cur == 0 else loop.switches.self_repair.draws) \
+            or not all(d.get("gated") for d in draws):
+        return None
+    decision = loop.repair_decisions(t.id).get(cur)
+    if decision is None:
+        decision = jl.repair_decision(t, have, loop.switches)
+        best = jl.furthest_draw(draws)
+        decision.update(from_candidate=None if best is None else int(best["candidate"]), decided_at=jl.iso_utc(now()))
+        loop.record_repair_decision(t.id, decision)
+        log(f"repair {t.id} after attempt {cur + 1}: {'due' if decision['due'] else 'no'} ({decision['why']})")
+    return None if decision["due"] else (draws, cur, decision)
 
 
 def select_and_prepare_reviews(loop: Loop, tasks: list[jl.Task], attempt: int, k: int) -> list[str]:
     """Pick the junior candidate of every finished task and write its review file.  The agreement control
     groups the passing draws and gives each its status; it is CPU work and calls no model.  A judge score,
-    when given, is recorded and only orders candidates that already passed the gates."""
+    when given, is recorded and only orders candidates that already passed the gates.  With self-repair (loop 2)
+    a task of attempt 1 is finished when its mechanical attempts are over; the review is about its last round."""
     scores = jl.parse_judge_scores(read_jsonl(Path(loop.args.judge_scores))) if loop.args.judge_scores else {}
     reviewed = loop.reviews(attempt)
     rule = selection_rule(loop)
     ready: list[str] = []
     for t in tasks:
-        draws = loop.draws(t.id, attempt)
-        if len(draws) < k or not all(d.get("gated") for d in draws):
+        found = round_to_review(loop, t, attempt)
+        if found is None:
             continue
+        draws, rnd, decision = found
         if t.id not in reviewed:  # a reviewed selection is never changed
-            task_scores = {int(d["candidate"]): scores[(t.id, attempt, int(d["candidate"]))] for d in draws
-                           if (t.id, attempt, int(d["candidate"])) in scores}
+            # a judge row names the attempt; with self-repair (loop 2) the physical attempt (1 to 5), so that the
+            # draws of two rounds of attempt 1 never share a key
+            task_scores = {int(d["candidate"]): scores[key] for d in draws
+                           for key in [(t.id, int(d.get("physical_attempt") or attempt), int(d["candidate"]))]
+                           if key in scores}
             for d in draws:
                 score = task_scores.get(int(d["candidate"]))
                 if score is not None and d.get("judge_score") != score:
                     d["judge_score"] = score
-                    write_json(loop.draw_path(t.id, attempt, int(d["candidate"])), d)
+                    write_json(loop.draw_path(t.id, attempt, int(d["candidate"]), rnd), d)
             pairs = loop.agreement_pairs(t, draws, loop.selection(t.id, attempt)) if rule == jl.AGREEMENT_RULE else []
             sel = jl.select_candidate(draws, task_scores or None, rule=rule, pairs=pairs)
             if rule == jl.AGREEMENT_RULE:
@@ -1124,11 +1556,14 @@ def select_and_prepare_reviews(loop: Loop, tasks: list[jl.Task], attempt: int, k
                     record = jl.agreement_status(sel["groups"], int(d["candidate"]))
                     if d.get("agreement", "unset") != record:
                         d["agreement"] = record
-                        write_json(loop.draw_path(t.id, attempt, int(d["candidate"])), d)
+                        write_json(loop.draw_path(t.id, attempt, int(d["candidate"]), rnd), d)
+            if decision is not None:  # loop 2: which round is reviewed, and why the repairs stopped
+                sel.update(repair_round=rnd, physical_attempt=rnd + 1, repair_stop=decision["why"])
             write_json(loop.selection_path(t.id, attempt), {"task_id": t.id, "attempt": attempt, **sel})
+            history = [d for r in loop.rounds(t.id)[:rnd] for d in r] if rnd else []
             md = loop.run_dir / "reviews" / f"attempt{attempt}" / f"{t.id}.md"
             md.parent.mkdir(parents=True, exist_ok=True)
-            md.write_text(jl.review_markdown(t, attempt, draws, sel))
+            md.write_text(jl.review_markdown(t, attempt, draws, sel, history))
         ready.append(t.id)
     rows = [jl.review_template_row(loop.by_id[tid], attempt, loop.selection(tid, attempt)["selected"]) for tid in ready]
     (loop.run_dir / f"reviews_attempt{attempt}.template.jsonl").write_text(
@@ -1154,33 +1589,57 @@ def cmd_attempt(args: argparse.Namespace) -> int:
     if attempt == 2:
         corrections = corrections_for(loop, tasks)
         tasks = [t for t in tasks if t.id in corrections]
-    plan = planned_draws(loop, tasks, attempt, k)
+    repairing = attempt == 1 and loop.switches.self_repair is not None  # loop 2: mechanical attempts after attempt 1
+    plan, dry_rounds, _ = planned_rounds(loop, tasks) if repairing else (planned_draws(loop, tasks, attempt), {}, {})
     if args.dry_run:
         temps = [float(x) for x in args.temperatures.split(",")]
+        per = "".join(f", {c}: {n}" for c, n in loop.switches.draws_by_category)
+        per = f"{k} per task{' except by category' + per if per else ''}"
         print(f"dry run: attempt {attempt} on {len(tasks)} task(s), {len(plan)} model call(s) to make "
-              f"({k} per task, {args.num_predict} answer tokens, context {args.num_ctx}), model {args.model}")
+              f"({per}, {args.num_predict} answer tokens, context {args.num_ctx}), model {args.model}")
         print(f"  before the first call: no PAUSE file, hard stop {args.hard_stop} not reached, GPU lease free or held "
               f"by '{HOLDER}', no other Ollama model resident, free VRAM >= {jl.VRAM_FLOOR_MIB} MiB (also after load)")
         for t in tasks:
             todo = [i for tt, i in plan if tt.id == t.id]
-            seeds = [jl.draw_params(attempt, i, seed_base=args.seed_base, temperatures=temps) for i in todo]
+            physical = attempt if loop.switches.self_repair is None else dry_rounds.get(t.id, 0) + 1 \
+                if attempt == 1 else jl.feedback_attempt_number(loop.selection(t.id, 1))
+            seeds = [jl.draw_params(physical, i, seed_base=args.seed_base, temperatures=temps) for i in todo]
             print(f"  {t.id} [{t.role}{', pilot' if t.pilot else ''}] {t.repo}@{t.base_sha[:12]} {t.category}/"
                   f"{t.specialisation}: draws {todo} {[(s['seed'], s['temperature']) for s in seeds]}; then gates: "
                   f"policy, scope, {len(t.checks)} repository check(s), acceptance "
                   f"({'visible' if t.acceptance.visible else 'hidden'})" + (", mutation" if t.mutation else ""))
+        if repairing:
+            sr = loop.switches.self_repair
+            print(f"  then, for a task with no passing draw that stopped at a gate whose output it may see: up to "
+                  f"{sr.max_mechanical} mechanical attempt(s) of {sr.draws} draw(s), with that output and no reviewer")
         print("  then: the agreement control (passing draws grouped by their normalised result, no model call), one "
               "review file per task; the runner stops. Nothing was called, leased, cloned or written.")
         return jl.EXIT_OK
     require_selfcheck(loop, tasks)
     loop.lock_cache()
     rc = jl.EXIT_OK
-    if plan:
-        rc, summary = generate(loop, attempt, plan, corrections, hard_stop, k)
-        log(f"generation: {json.dumps({k_: v for k_, v in summary.items() if k_ != 'started'})}")
-        if rc == jl.EXIT_NEVER_STARTED:
-            return rc
-    stopped = gate_draws(loop, tasks, attempt, hard_stop)
-    ready = select_and_prepare_reviews(loop, tasks, attempt, k)
+    made = 0  # draws made by the earlier passes of this command
+    for _ in range(jl.MAX_ATTEMPTS):  # one pass without self-repair; with it, one pass per mechanical attempt
+        rounds: dict[str, int] = {}
+        repairs: dict[str, jl.Repair] = {}
+        if repairing:
+            plan, rounds, repairs = planned_rounds(loop, tasks)
+        if plan:
+            rc, summary = generate(loop, attempt, plan, corrections, hard_stop, k, rounds=rounds, repairs=repairs)
+            log(f"generation: {json.dumps({k_: v for k_, v in summary.items() if k_ != 'started'})}")
+            if rc == jl.EXIT_NEVER_STARTED:
+                if not made:
+                    return rc
+                # a later pass (a mechanical attempt) could not start, after this command made draws: that is a
+                # start and an early stop (exit 3), never "never started" (exit 75)
+                log(f"a mechanical attempt could not start ({summary.get('never_started')}): stopped early after "
+                    f"{made} draw(s). Run the same command again to resume.")
+                return jl.EXIT_PARTIAL
+            made += int(summary.get("draws_made", 0))
+        stopped = gate_draws(loop, tasks, attempt, hard_stop)
+        ready = select_and_prepare_reviews(loop, tasks, attempt, k)
+        if not repairing or stopped or rc == jl.EXIT_PARTIAL or not planned_rounds(loop, tasks)[0]:
+            break
     if stopped or rc == jl.EXIT_PARTIAL or len(ready) < len(tasks):
         log(f"stopped early ({stopped or 'generation not finished'}): {len(ready)}/{len(tasks)} task(s) ready. "
             "Run the same command again to resume.")
@@ -1268,11 +1727,21 @@ def open_pr(loop: Loop, task: jl.Task, st: dict[str, Any], draw: dict[str, Any],
     rec["review_source"], rec["remote_reviewers"] = ("remote" if remote else "control-center"), remote
     agreement = None if producer == "frontier" else draw.get("agreement")  # control of the selected junior draw
     rec["agreement"] = (agreement or {}).get("status")
-    body = jl.pr_body(task, producer=producer, model=model, model_digest=digest, k=int(cfg.get("k", jl.DEFAULT_K)),
+    body = jl.pr_body(task, producer=producer, model=model, model_digest=digest,
+                      k=loop.switches.self_repair.draws if draw.get("repair_round") and loop.switches.self_repair
+                      else jl.draws_for(task, loop.switches, int(cfg.get("k", jl.DEFAULT_K))),
+                      self_repair=loop.switches.self_repair is not None,
                       candidate=draw.get("candidate"), junior_title=draw.get("title", ""),
                       junior_rationale=draw.get("rationale", ""), stats=stats, commands=draw.get("commands", []),
-                      roots=loop.roots(), remote_reviewers=remote, agreement=agreement)
-    message = jl.commit_message(task, producer=producer, model=model, model_digest=digest)
+                      roots=loop.roots(), remote_reviewers=remote, agreement=agreement,
+                      tools=draw.get("post_edit_tools"), raw_ok=jl.raw_passed(draw),
+                      tools_author="frontier" if producer == "frontier" else "model",
+                      corrected_by=st.get("corrected_by"),
+                      attempt_number=draw.get("physical_attempt") if producer == "corrected" else None)
+    message = jl.commit_message(task, producer=producer, model=model, model_digest=digest,
+                                corrected_by=st.get("corrected_by"), self_repair=loop.switches.self_repair is not None)
+    if st.get("corrected_by"):
+        rec["corrected_by"] = st["corrected_by"]
     unsafe = jl.public_text_violations("\n".join([task.pr_title, body, message]), forbidden, public=public)
     if unsafe:
         return {**rec, "outcome": "refused_unsafe_text", "reason": f"PR text is not safe to publish: {unsafe}"}
@@ -1624,9 +2093,17 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
 
 def task_row(loop: Loop, task: jl.Task) -> dict[str, Any]:
     st = loop.state(task)
-    draws = loop.draws(task.id, 1) + loop.draws(task.id, 2)
+    draws = loop.all_draws(task.id)  # with self-repair (loop 2), the mechanical attempts too
     rec = loop.pr_record(task.id) or {}
-    return {"task_id": task.id, "repo": task.repo, "category": task.category, "specialisation": task.specialisation,
+    extra: dict[str, Any] = {}
+    chosen = loop.winning_draw(task, st) if st["outcome"] == "direct" else None
+    if chosen is not None and "post_edit_tools" in chosen:  # loop 2: would the model's own edit have passed?
+        extra["direct_raw_passed"] = jl.raw_passed(chosen)
+    if loop.switches.self_repair is not None:  # loop 2: the mechanical attempts of this task
+        sel1 = st["selection1"] or {}
+        extra.update(repair_rounds=len(loop.rounds(task.id)) - 1, repair_stop=sel1.get("repair_stop"),
+                     corrected_by=st.get("corrected_by"))
+    return {**extra, "task_id": task.id, "repo": task.repo, "category": task.category, "specialisation": task.specialisation,
             "role": task.role, "pilot": task.pilot, "content_sha256": task.content_sha256,
             "outcome": st["outcome"], "complete": st["complete"], "owed": st["owed"],
             "review_sources": {str(n): st[f"review{n}"].source for n in (1, 2) if st[f"review{n}"] is not None},
@@ -1672,8 +2149,10 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
         p = loop.run_dir / name
         return jl.sha256_bytes(p.read_bytes()) if p.exists() else None
 
-    all_draws = [d for t in loop.tasks for n in (1, 2) for d in loop.draws(t.id, n)]
-    draw_rows = [{"task_id": d["task_id"], "attempt": d["attempt"], "candidate": d["candidate"],
+    all_draws = [d for t in loop.tasks for d in loop.all_draws(t.id)]
+    draw_rows = [{**({"physical_attempt": d["physical_attempt"], "repair_round": d.get("repair_round")}
+                     if "physical_attempt" in d else {}),
+                  "task_id": d["task_id"], "attempt": d["attempt"], "candidate": d["candidate"],
                   "num_ctx": d.get("num_ctx"), "num_predict": d.get("num_predict"),
                   "prompt_tokens_measured": d["tokens"]["prompt"], "prompt_tokens_estimated": d.get("estimated_prompt_tokens"),
                   "completion_tokens": d["tokens"]["completion"], "truncated": bool(d.get("truncated")),
@@ -1700,6 +2179,9 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
                    "gates_passed": jl.rate(sum(1 for r in anchors if r["gates_passed_attempt1"]), len(anchors)),
                    "frontier_reference": jl.rate(sum(1 for r in anchors if r["frontier_patch_passed"]), len(anchors)),
                    "direct_by_task": {r["content_sha256"]: r["outcome"] == "direct" for r in anchors},
+                   # loop 2, post_edit_tools: the anchors' direct successes whose candidate passed without the tools
+                   **({"direct_junior_alone": jl.rate(sum(1 for r in anchors if r.get("direct_raw_passed")), len(anchors))}
+                      if loop.switches.post_edit_tools else {}),
                    "incomplete": [r["task_id"] for r in anchors if not r["complete"]]},
         "descriptions": descriptions, "kill": kill,
         # agreement control: reported only, it enters no target and no success definition
@@ -1719,6 +2201,14 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
                                                num_predict=int(cfg.get("num_predict", jl.NUM_PREDICT))),
         # the create rule of Amendment 4 (a): reported, so that its effect can be read apart from the rest
         "create_rule": jl.create_rule_block(all_draws),
+        **({"switches": jl.switches_dict(loop.switches)} if loop.lock.get("switches") is not None else {}),
+        **({"fewshot": loop.lock["fewshot"]} if loop.lock.get("fewshot") is not None else {}),
+        # loop 2: "junior alone" and "junior + tools", side by side (success counts on the tool-fixed edit)
+        **({"post_edit_tools": jl.tools_block(all_draws, [*counted_rows, *dry_rows])}
+           if loop.switches.post_edit_tools else {}),
+        # loop 2: success after mechanical repair only, and after the frontier's feedback (both are 'corrected')
+        **({"self_repair": jl.self_repair_block([*counted_rows, *dry_rows], all_draws)}
+           if loop.switches.self_repair is not None else {}),
         "draws": draw_rows,
         "inputs": {name: file_sha(name) for name in ("tasks.frozen.jsonl", "selfcheck.json", "reviews_attempt1.jsonl",
                                                      "reviews_attempt2.jsonl", "reviews_merge.jsonl", "merges.jsonl",
@@ -1779,12 +2269,16 @@ def cmd_export_training(args: argparse.Namespace) -> int:
     for t in loop.tasks:
         prompts = {n: (loop.run_dir / "prompts" / t.id / f"a{n}.txt") for n in (1, 2)}
         st = loop.state(t)
+        repaired = range(1, len(loop.rounds(t.id)))  # loop 2: the prompts of the mechanical attempts
+        round_files = {r: loop.run_dir / "prompts" / t.id / f"a1r{r}.txt" for r in repaired}
         rows += jl.training_rows(
             t, prompts={n: p.read_text() for n, p in prompts.items() if p.exists()},
-            draws=loop.draws(t.id, 1) + loop.draws(t.id, 2),
+            draws=loop.all_draws(t.id),
             selected={n: (st[f"selection{n}"] or {}).get("selected") for n in (1, 2)},
             reviews={n: st[f"review{n}"] for n in (1, 2) if st[f"review{n}"] is not None},
-            frontier_draw=st["frontier"])
+            frontier_draw=st["frontier"],
+            review_rounds={1: int((st["selection1"] or {}).get("repair_round") or 0)},
+            round_prompts={r: f.read_text() for r, f in round_files.items() if f.exists()})
     anchor_ids = {t.id for t in loop.tasks if t.role == "anchor"}
     if any(r["task_id"] in anchor_ids for r in rows):
         raise Refused("an anchor task reached the training export")  # never expected: training_rows drops them
@@ -1878,7 +2372,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="warn about every task that has neither acceptance.expect_base nor acceptance.tool_probe")
         sp.add_argument("--dryrun-receipt", default=None,
                         help="sealed receipt of the dry run: refuse a loop file that holds one of its task ids")
+        sp.add_argument("--switches", default=None,
+                        help="JSON object of the loop-2 switches (docs/junior_pr_loops/IMPLEMENTATION_PLAN_LOOP2.md); "
+                             "frozen into tasks.lock.json. Without it every switch is off (the harness of loop 1)")
         if name == "freeze":
+            sp.add_argument("--fewshot-file", default=None,
+                            help="JSONL of past successes (or a training export) for the switch fewshot; copied into "
+                                 "the run directory with its sha256")
             common(sp, tasks_filter=False)
             sp.add_argument("--refreeze", action="store_true", help="replace the frozen file (only before any junior call)")
     ds = sub.add_parser("draw-sets")

@@ -40,6 +40,12 @@ finished step, writes no draw twice and opens no PR twice.
 The supervisor **never** writes a review, never opens a PR without the owner's word, never asks for a merge
 without a merge review, and never runs `prepare` or `frontier --patches`.
 
+**Loop 2, mechanical self-repair.** In a run frozen with the switch `self_repair`, the runner's `attempt --attempt 1`
+also makes the mechanical attempts (2 to 4) in the same command, round after round, with no frontier wait between
+them. When a command stops while only mechanical attempts are left, the next step is `repair-1-<set>` (the same
+command, a GPU step). The review item of a set appears only when its mechanical attempts are over. A run without the
+switch (loop 1) never has such a step.
+
 ## 2. What needs a frontier agent or the owner
 
 When nothing mechanical is due the state is `WAITING_FRONTIER`, and `STATUS.md` lists the work items:

@@ -45,7 +45,7 @@ import json
 import math
 import re
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -672,9 +672,141 @@ def config_fingerprint(code_fingerprint: str, config: Mapping[str, Any]) -> str:
     return hashlib.sha256((code_fingerprint + "\x00" + json.dumps(dict(config), sort_keys=True)).encode()).hexdigest()
 
 
-def freeze_record(tasks_sha256: str, summary: Mapping[str, Any], code_fingerprint: str, now: dt.datetime) -> dict[str, Any]:
-    return {"schema": SCHEMA, "kind": "task_freeze", "tasks_sha256": tasks_sha256, "summary": dict(summary),
-            "harness_code_sha256": code_fingerprint, "frozen_at": iso_utc(now)}
+def freeze_record(tasks_sha256: str, summary: Mapping[str, Any], code_fingerprint: str, now: dt.datetime,
+                  switches: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The lock of a run.  ``switches`` (loop 2 on) is written only when given: a run frozen without it has the
+    lock of loop 1, and every switch reads as off."""
+    record = {"schema": SCHEMA, "kind": "task_freeze", "tasks_sha256": tasks_sha256, "summary": dict(summary),
+              "harness_code_sha256": code_fingerprint, "frozen_at": iso_utc(now)}
+    if switches is not None:
+        record["switches"] = dict(switches)
+        record["switches_sha256"] = switches_sha256(switches)
+    return record
+
+
+# --- switches of a run (loop 2 on) -------------------------------------------------------
+#
+# Every behaviour added for loop 2 is off unless the run's switches say otherwise.  The switches are frozen with
+# the task file (``freeze --switches FILE``, key ``switches`` of ``tasks.lock.json``) and copied into
+# ``run_config.json`` at the first model call.  A run frozen without them (loop 1) has no such key and keeps the
+# harness of loop 1: same prompts, same ``run_config.json``, same gates.  Plan:
+# ``docs/junior_pr_loops/IMPLEMENTATION_PLAN_LOOP2.md``.
+
+class SwitchError(ValueError):
+    """A switch file names an unknown switch or a bad value."""
+
+
+MAX_ATTEMPTS = 5  # attempt 1, mechanical attempts 2 to 4, the frontier-feedback attempt (5 at most)
+
+
+@dataclass(frozen=True)
+class SelfRepair:
+    """Mechanical self-repair (B of LOOP2_PROPOSAL.md): after attempt 1, up to ``max_mechanical`` attempts with the
+    output of the gates that is not hidden, with no reviewer; then the frontier review and one feedback attempt, the
+    whole at most ``max_total`` attempts.  ``draws``: draws per mechanical attempt."""
+
+    max_mechanical: int = 3
+    max_total: int = 5
+    draws: int = 1
+
+
+@dataclass(frozen=True)
+class Switches:
+    prompt_heuristics: bool = False  # C1, C3, C4: a final checklist and the conventions of the task's languages
+    test_skeleton: bool = False      # C2: a skeleton of a new test file, from a test file of the same folder
+    fewshot: bool = False            # C5: one past success of the same repository and category (freeze --fewshot-file)
+    draws_by_category: tuple[tuple[str, int], ...] = ()  # C6: K per category; a category not named keeps the run's K
+    think_for: tuple[str, ...] = ()  # C7: Ollama's ``think`` for these categories only (measured apart)
+    strict_blocks: bool = False      # A1: a block without its own FILE: line is attached or refused, never dropped
+    lint_new_files: bool = False     # A2: a check's lint allow-list applies to the files of the base tree only
+    doc_check: str = "off"           # A3: selfcheck on a guide that asks for a doc comment the acceptance does not test
+    post_edit_tools: tuple[str, ...] = ()  # D: deterministic tools after the edit, before the gates (owner, 25 Dec)
+    self_repair: SelfRepair | None = None  # B: mechanical attempts 2 to 4 on the visible gates' output, then the review
+
+
+LOOP1_SWITCHES = Switches()
+_BOOL_SWITCHES = ("prompt_heuristics", "test_skeleton", "fewshot", "strict_blocks", "lint_new_files")
+DOC_CHECK_MODES = ("off", "warn", "refuse")
+POST_EDIT_TOOLS = ("ruff_fix", "ruff_format", "cargo_fmt")
+MAX_DRAWS = 10
+
+
+def parse_switches(obj: Any) -> Switches:
+    """Validate a switch object.  An unknown key is refused: a typo must not become a default."""
+    if not isinstance(obj, Mapping):
+        raise SwitchError("the switches must be a JSON object")
+    known = {f for f in Switches.__dataclass_fields__}
+    unknown = sorted(set(obj) - known)
+    if unknown:
+        raise SwitchError(f"unknown switches: {unknown}")
+    out: dict[str, Any] = {}
+    for name in _BOOL_SWITCHES:
+        if name in obj:
+            if not isinstance(obj[name], bool):
+                raise SwitchError(f"{name} must be true or false")
+            out[name] = obj[name]
+    draws = obj.get("draws_by_category")
+    if draws is not None:
+        if not isinstance(draws, Mapping) or not set(draws) <= set(CATEGORIES) or not all(
+                isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= MAX_DRAWS for v in draws.values()):
+            raise SwitchError(f"draws_by_category must map categories of {CATEGORIES} to 1..{MAX_DRAWS}")
+        out["draws_by_category"] = tuple(sorted(draws.items()))
+    think = obj.get("think_for", [])
+    if not isinstance(think, list) or not set(think) <= set(CATEGORIES) or len(set(think)) != len(think):
+        raise SwitchError(f"think_for must be a list of distinct categories of {CATEGORIES}")
+    out["think_for"] = tuple(sorted(think))
+    if "doc_check" in obj:
+        if obj["doc_check"] not in DOC_CHECK_MODES:
+            raise SwitchError(f"doc_check must be one of {DOC_CHECK_MODES}")
+        out["doc_check"] = obj["doc_check"]
+    tools = obj.get("post_edit_tools", [])
+    if not isinstance(tools, list) or not set(tools) <= set(POST_EDIT_TOOLS) or len(set(tools)) != len(tools):
+        raise SwitchError(f"post_edit_tools must be a list of distinct tools of {POST_EDIT_TOOLS}")
+    out["post_edit_tools"] = tuple(t for t in POST_EDIT_TOOLS if t in tools)  # always run in this order
+    repair = obj.get("self_repair")
+    if repair is not None:
+        if not isinstance(repair, Mapping) or set(repair) - {"max_mechanical", "max_total", "draws"} or not all(
+                isinstance(v, int) and not isinstance(v, bool) for v in repair.values()):
+            raise SwitchError("self_repair must be {max_mechanical, max_total, draws} with whole numbers")
+        sr = SelfRepair(**repair)
+        if not (2 <= sr.max_total <= MAX_ATTEMPTS and 0 <= sr.max_mechanical <= sr.max_total - 2
+                and 1 <= sr.draws <= MAX_DRAWS):
+            raise SwitchError(f"self_repair: max_total 2..{MAX_ATTEMPTS}, max_mechanical 0..max_total-2 (one attempt is "
+                              f"kept for the frontier's feedback), draws 1..{MAX_DRAWS}")
+        out["self_repair"] = sr
+    return Switches(**out)
+
+
+def switches_dict(switches: Switches) -> dict[str, Any]:
+    """Every switch with its value, as written into the lock and into ``run_config.json``."""
+    out: dict[str, Any] = {name: getattr(switches, name) for name in sorted(Switches.__dataclass_fields__)}
+    out["draws_by_category"] = dict(switches.draws_by_category) or None
+    out["think_for"] = list(switches.think_for)
+    out["post_edit_tools"] = list(switches.post_edit_tools)
+    out["self_repair"] = None if switches.self_repair is None else {
+        "max_mechanical": switches.self_repair.max_mechanical, "max_total": switches.self_repair.max_total,
+        "draws": switches.self_repair.draws}
+    return out
+
+
+def draws_for(task: Task, switches: Switches, k: int) -> int:
+    """K of a task: from ``draws_by_category`` when it names the task's category, else the run's K."""
+    return dict(switches.draws_by_category).get(task.category, k)
+
+
+def think_for(task: Task, switches: Switches, default: bool | None) -> bool | None:
+    """Ollama's ``think`` field for a task: on for the categories of ``think_for``, else the run's setting."""
+    return True if task.category in switches.think_for else default
+
+
+def switches_sha256(switches: Mapping[str, Any]) -> str:
+    return sha256_bytes(json.dumps(dict(switches), sort_keys=True).encode())
+
+
+def switches_from_lock(lock: Mapping[str, Any] | None) -> Switches:
+    """The switches of a frozen run: those of its lock, or every switch off (a run frozen without them)."""
+    raw = (lock or {}).get("switches")
+    return LOOP1_SWITCHES if raw is None else parse_switches(raw)
 
 
 def check_frozen(lock: Mapping[str, Any], tasks_bytes: bytes) -> None:
@@ -797,6 +929,17 @@ class Correction:
     feedback: str
 
 
+@dataclass(frozen=True)
+class Repair:
+    """What the junior gets for a mechanical attempt (loop 2, switch ``self_repair``): the output of a gate that is
+    not hidden, and its own previous answer.  No reviewer wrote anything."""
+
+    previous_answer: str
+    output: str
+    attempt: int    # the attempt being drawn (2 to 4)
+    max_total: int
+
+
 def prompt_paths(task: Task) -> list[ContextFile]:
     """Files shown to the junior: the context files, then the allowed files not already listed."""
     shown = list(task.context_files)
@@ -824,8 +967,304 @@ def show_file(path: str, content: str | None, ranges: Sequence[Any] | None = Non
     return "\n\n".join(blocks)
 
 
+# --- prompt heuristics (loop 2, switch ``prompt_heuristics``: C1, C3, C4 of LOOP2_PROPOSAL.md) -------------
+#
+# Loop 1 lost most draws to mechanical causes (an unused import, the size, the format, a lint, the edit format),
+# not to reasoning.  These texts name those causes.  They go at the end of the user prompt; the system prompt does
+# not change.
+
+CHECKLIST = (
+    "Before you answer, check each point:\n"
+    "- every name you use is defined in the file or imported;\n"
+    "- no unused import and no unused variable is left;\n"
+    "- the change has at most 100 changed lines;\n"
+    "- there is one FILE: line before EACH SEARCH/REPLACE block, also before a second block for the same file;\n"
+    "- SEARCH is copied character for character from the ORIGINAL file shown above;\n"
+    "- SEARCH is empty for a new file, and REPLACE then holds the whole file;\n"
+    "- no absolute path (a path that starts with /) in code, tests or text.\n")
+
+LANGUAGE_CONVENTIONS = {
+    "rust": (
+        "Rust conventions (rustfmt and clippy run on your change):\n"
+        "- rustfmt: lines of at most 100 characters; a method chain that does not fit on one line is broken before "
+        "each `.`, one call per line; a struct literal stays on one line when it fits;\n"
+        "- clippy, the lints seen most often: loop over the items, not over indexes (`needless_range_loop`); an "
+        "array or a slice instead of `vec![...]` when nothing is pushed (`useless_vec`); `else if` instead of "
+        "`else { if ... }` (`collapsible_else_if`); no `.clone()` of a value that is not used afterwards "
+        "(`redundant_clone`); `std::f64::consts::PI` and the other constants, never a literal close to them "
+        "(`approx_constant`).\n"),
+    "lean": (
+        "Lean conventions:\n"
+        "- every new `def`, `theorem` or `lemma` has a doc comment `/-- ... -/` right above it;\n"
+        "- a control or a sanity check is an `example`, not a named theorem;\n"
+        "- a new declaration goes next to the related ones, in the same `namespace` and `section`, after the "
+        "declarations it uses;\n"
+        "- never `sorry`, `admit` or `native_decide`.\n"),
+    "python": (
+        "Python conventions (ruff runs on your change):\n"
+        "- imports stay at the top of the file, after the module docstring (E402);\n"
+        "- never `l`, `O` or `I` as a name (E741);\n"
+        "- no trailing white space, no white space on a blank line, one newline at the end of the file (W291, W293);\n"
+        "- `import pytest` when the tests use `pytest`.\n"),
+}
+_LANGUAGE_SUFFIXES = {".rs": "rust", ".lean": "lean", ".py": "python", ".pyi": "python"}
+
+
+def task_languages(task: Task) -> list[str]:
+    """Languages whose conventions a prompt shows: those of the allowed files, and Rust or Lean when the task's
+    specialisation names it.  In a fixed order (Rust, Lean, Python)."""
+    found = {_LANGUAGE_SUFFIXES.get(Path(p).suffix) for p in task.allowed_files}
+    if task.specialisation in ("rust", "lean"):
+        found.add(task.specialisation)
+    return [lang for lang in ("rust", "lean", "python") if lang in found]
+
+
+def heuristics_text(task: Task) -> str:
+    """The conventions of the task's languages, then the final checklist."""
+    return "".join(LANGUAGE_CONVENTIONS[lang] + "\n" for lang in task_languages(task)) + CHECKLIST
+
+
+@dataclass(frozen=True)
+class PromptExtras:
+    """What the switches of a run add to a task prompt.  Empty for loop 1."""
+
+    heuristics: bool = False
+    skeleton: str = ""        # the text block of a test skeleton (switch ``test_skeleton``)
+    skeleton_from: str = ""   # the existing test file it was made from
+    fewshot: str = ""         # the text block of one past success (switch ``fewshot``)
+    fewshot_task: str = ""    # the task id of that success
+    self_repair: bool = False  # the run has mechanical attempts: the feedback attempt is the last of several
+    repair: Repair | None = None  # a mechanical attempt (switch ``self_repair``)
+
+
+def prompt_extras(switches: Switches) -> PromptExtras | None:
+    """The prompt additions of a run's switches that need no file, or None when the run has no switch at all
+    (loop 1: the prompt of loop 1).  The skeleton and the few-shot example are added per task by the runner."""
+    if switches == LOOP1_SWITCHES:
+        return None
+    return PromptExtras(heuristics=switches.prompt_heuristics, self_repair=switches.self_repair is not None)
+
+
+# --- test skeleton (switch ``test_skeleton``, C2) ----------------------------------------------------------
+#
+# A tests task whose test file does not exist yet gets a skeleton made mechanically from an existing test file of
+# the same folder at the base commit: its header line(s), its import block reduced to the names its tests use, and
+# one empty test function.  The junior then fills in tests instead of inventing the frame.
+
+SKELETON_HEADER_LINES = 3
+
+
+def is_test_file(path: str) -> bool:
+    """A Python test file (``test_*.py``, ``*_test.py``) or a Rust file of a ``tests`` folder."""
+    p = Path(path)
+    if p.suffix == ".py":
+        return p.name.startswith("test_") or p.name.endswith("_test.py")
+    return p.suffix == ".rs" and "tests" in p.parts[:-1]
+
+
+def skeleton_target(task: Task, files: Mapping[str, str | None]) -> str | None:
+    """The new test file of a tests task: its first allowed file that does not exist at the base commit and is a
+    Python or Rust test file.  None for any other task."""
+    if task.category != "tests":
+        return None
+    return next((p for p in task.allowed_files if files.get(p) is None and is_test_file(p)), None)
+
+
+def skeleton_source(target: str, folder_files: Iterable[str]) -> str | None:
+    """The existing test file of the target's folder, in the same language, first by name."""
+    folder, suffix = str(Path(target).parent), Path(target).suffix
+    same = sorted(p for p in folder_files
+                  if p != target and str(Path(p).parent) == folder and Path(p).suffix == suffix and is_test_file(p))
+    return same[0] if same else None
+
+
+def _test_name(target: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9_]", "_", Path(target).stem)
+    return stem if stem.startswith("test_") else f"test_{stem}"
+
+
+def python_skeleton(source: str, target: str) -> str | None:
+    """Header comment lines, the imports whose names the file uses, one empty test function."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    header = []
+    for line in source.splitlines():
+        if not line.startswith("#"):
+            break
+        header.append(line)
+    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    imports = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            keep = [a for a in node.names if (a.asname or a.name.split(".")[0]) in used]
+            if keep:
+                imports.append(ast.unparse(ast.Import(names=keep)))
+        elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+            keep = [a for a in node.names if a.name != "*" and (a.asname or a.name) in used]
+            if keep:
+                imports.append(ast.unparse(ast.ImportFrom(module=node.module, names=keep, level=node.level)))
+    body = f"def {_test_name(target)}():\n    ...  # call the code under test, then assert on the result\n"
+    parts = ["\n".join(header[:SKELETON_HEADER_LINES]), "\n".join(imports), body]
+    return "\n\n\n".join(p for p in parts if p).rstrip() + "\n"
+
+
+_RUST_USE_RE = re.compile(r"^use\s+([^;]+);\s*$")
+
+
+def rust_skeleton(source: str, target: str) -> str | None:
+    """Header comment lines, the top-level ``use`` lines whose names the file uses, one empty ``#[test]``."""
+    lines = source.splitlines()
+    header = []
+    for line in lines:
+        if not line.startswith("//"):
+            break
+        header.append(line)
+    rest = "\n".join(line for line in lines if not _RUST_USE_RE.match(line))
+    uses = []
+    for line in lines:
+        m = _RUST_USE_RE.match(line)
+        if m is None:
+            continue
+        spec = m.group(1)
+        inner = re.search(r"\{([^{}]*)\}", spec)
+        names = [x.strip() for x in (inner.group(1).split(",") if inner else [spec.rsplit("::", 1)[-1]]) if x.strip()]
+        idents = [n.split(" as ")[-1].strip() for n in names]
+        if "*" in idents or any(re.search(rf"\b{re.escape(i)}\b", rest) for i in idents if i != "self"):
+            uses.append(line)
+    name = _test_name(target).removeprefix("test_")
+    body = f"#[test]\nfn {name}() {{\n    // call the code under test, then assert on the result\n}}\n"
+    parts = ["\n".join(header[:SKELETON_HEADER_LINES]), "\n".join(uses), body]
+    return "\n\n".join(p for p in parts if p).rstrip() + "\n"
+
+
+def make_test_skeleton(target: str, source_path: str, source_text: str) -> str | None:
+    """The skeleton of a new test file, or None (another language, a source that does not parse)."""
+    maker = {".py": python_skeleton, ".rs": rust_skeleton}.get(Path(target).suffix)
+    return None if maker is None or Path(source_path).suffix != Path(target).suffix else maker(source_text, target)
+
+
+def skeleton_block(target: str, source_path: str, skeleton: str) -> str:
+    return (f"A skeleton for the new test file {target}, made from {source_path} of the same folder (its header, the "
+            "imports its tests use, one empty test function). Start from it, and drop an import you do not use:\n"
+            f"```\n{skeleton.rstrip()}\n```\n")
+
+
+# --- one few-shot example (switch ``fewshot``, C5) ----------------------------------------------------------
+#
+# At most one example per prompt: an accepted answer of another task of the same repository and category, from a
+# JSONL of past successes frozen with the run (``freeze --fewshot-file``).  A row is either a row of this form or a
+# row of a training export (``export-training``), of which only ``junior_success`` rows are kept.
+
+FEWSHOT_KEYS = frozenset({"task_id", "repo", "category", "role", "guide", "answer", "first_file", "content_sha256",
+                          "cluster", "loop"})
+FEWSHOT_MAX_GUIDE_CHARS = 1500
+FEWSHOT_MAX_ANSWER_CHARS = 2400
+_GUIDE_IN_PROMPT_RE = re.compile(r"What to do and why \(from the senior reviewer\):\n-----\n(.*?)\n-----\n", re.DOTALL)
+
+
+def guide_of_prompt(prompt: str) -> str | None:
+    """The guide of a task prompt (a training export keeps the prompt, not the guide)."""
+    m = _GUIDE_IN_PROMPT_RE.search(prompt)
+    return m.group(1).strip() if m else None
+
+
+def first_file_of(answer: str) -> str:
+    m = re.search(r"^\s*FILE:\s*`?([^`\n]+?)`?\s*$", answer, re.MULTILINE)
+    return m.group(1).strip() if m else ""
+
+
+def fewshot_row(obj: Any, n: int = 0) -> dict[str, Any] | None:
+    """One row of a few-shot file, normalised; None for a training-export row that is not a junior success.
+    A row without a role is refused: the anchor and reserve sets must be recognisable."""
+    what = f"few-shot line {n}"
+    _need(isinstance(obj, dict), f"{what}: not a JSON object")
+    if "label_kind" in obj:  # a row of a training export
+        if obj.get("label_kind") != "junior_success" or obj.get("source") != "junior":
+            return None
+        guide = guide_of_prompt(str(obj.get("prompt") or ""))
+        _need(guide is not None, f"{what}: the guide cannot be read from the prompt of the export row")
+        obj = {"task_id": obj.get("task_id"), "repo": obj.get("repo"), "category": obj.get("category"),
+               "role": obj.get("role"), "guide": guide, "answer": obj.get("candidate_text"),
+               "cluster": obj.get("cluster"), "loop": obj.get("loop")}
+        obj = {k: v for k, v in obj.items() if v is not None}
+    unknown = sorted(set(obj) - FEWSHOT_KEYS)
+    _need(not unknown, f"{what}: unknown keys {unknown}")
+    for key in ("task_id", "repo", "category", "role", "guide", "answer"):
+        _need(isinstance(obj.get(key), str) and bool(obj[key].strip()), f"{what}: {key} must be a non-empty string")
+    _need(obj["category"] in CATEGORIES, f"{what}: category must be one of {CATEGORIES}")
+    _need(obj["role"] in ROLES, f"{what}: role must be one of {ROLES}")
+    try:
+        ow.parse_proposal(obj["answer"])
+    except ow.PolicyViolation as exc:
+        raise TaskError(f"{what}: the answer is not a SEARCH/REPLACE answer ({exc})") from exc
+    row = {"first_file": first_file_of(obj["answer"]), **obj}
+    return {k: row[k] for k in sorted(row)}
+
+
+def parse_fewshot_text(text: str) -> list[dict[str, Any]]:
+    """The successes of a few-shot file (JSONL), normalised, in file order."""
+    rows = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise TaskError(f"few-shot line {n}: not JSON ({exc.msg})") from exc
+        row = fewshot_row(obj, n)
+        if row is not None:
+            rows.append(row)
+    return rows
+
+
+def held_out(tasks: Sequence[Task]) -> dict[str, set[str]]:
+    """Ids, content hashes and clusters of the anchor and reserve tasks of a run: never a few-shot example."""
+    rows = [t for t in tasks if t.role in ("anchor", "reserve")]
+    return {"ids": {t.id for t in rows}, "hashes": {t.content_sha256 for t in rows}, "clusters": {t.cluster for t in rows}}
+
+
+def _shared_folders(a: str, b: str) -> int:
+    n = 0
+    for x, y in zip(Path(a).parts[:-1], Path(b).parts[:-1]):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def choose_fewshot(task: Task, rows: Sequence[Mapping[str, Any]], excluded: Mapping[str, set[str]]) -> Mapping[str, Any] | None:
+    """The example of a task, by a fixed rule.  Eligible: same repository and category; not a row of the anchor or
+    reserve set (by its role, or by the id, content hash or cluster of a held-out task of the run); not the task
+    itself or its cluster (id, content hash, cluster); guide and answer short enough; no line of a hidden file of the
+    task.  Chosen: the
+    most leading folders shared by the two first files, then the same file name, then the smallest task id."""
+    first = task.allowed_files[0]
+    ok = [r for r in rows
+          if r["repo"] == task.repo and r["category"] == task.category and r["role"] not in ("anchor", "reserve")
+          and r["task_id"] != task.id and r["task_id"] not in excluded.get("ids", ())
+          and r.get("content_sha256") not in ({task.content_sha256} | set(excluded.get("hashes", ())))
+          and r.get("cluster") not in ({task.cluster} | set(excluded.get("clusters", ())))
+          and len(r["guide"]) <= FEWSHOT_MAX_GUIDE_CHARS and len(r["answer"]) <= FEWSHOT_MAX_ANSWER_CHARS
+          and hidden_line_quoted(task, r["guide"] + "\n" + r["answer"]) is None]
+    if not ok:
+        return None
+    return min(ok, key=lambda r: (-_shared_folders(str(r.get("first_file") or ""), first),
+                                  Path(str(r.get("first_file") or "")).name != Path(first).name, r["task_id"]))
+
+
+def fewshot_block(row: Mapping[str, Any]) -> str:
+    return (f"An example: an answer that was accepted for another task of this repository ({row['category']}). It shows "
+            "the format and the size of a good change; your task is different.\n"
+            f"Its guide:\n-----\n{str(row['guide']).strip()}\n-----\n"
+            f"Its answer:\n-----\n{str(row['answer']).strip()}\n-----\n")
+
+
 def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correction | None = None,
-                *, with_previous: bool = True) -> str:
+                *, with_previous: bool = True, extras: PromptExtras | None = None) -> str:
     """The user prompt.  The acceptance check appears only when the task marks it visible."""
     allowed = "\n".join(
         f"- {p}" + ("" if files.get(p) is not None else " (does not exist yet: create it with an empty SEARCH)")
@@ -847,15 +1286,37 @@ def task_prompt(task: Task, files: Mapping[str, str | None], correction: Correct
             cut = correction.previous_answer.strip()[:PREVIOUS_ANSWER_CHARS]
             prev = ("Here is your previous answer (NOT the current file content); it may be cut here:\n"
                     f"-----\n{cut}\n-----\n\n")
-        parts.append(
+        opening = ("This is your last try. Your earlier answers were not accepted and they were NOT applied: the files "
+                   "shown above are the original files.\n\n") if extras is not None and extras.self_repair else (
             "This is your second and last try. Your first answer was not accepted and it was NOT applied: "
-            "the files shown above are the original files.\n\n" + prev
+            "the files shown above are the original files.\n\n")
+        parts.append(
+            opening + prev
             + f"What the automatic checks said:\n{correction.mechanical.strip() or '(nothing)'}\n\n"
             + "Before the feedback, the edit rules again:\n" + EDIT_RULE_LINES + "\n"
             + f"Feedback from the senior reviewer:\n-----\n{correction.feedback.strip()}\n-----\n"
             + "Read the feedback, fix the problem and answer again in the same format, as a complete answer "
               "on the original files.\n")
+    repair = extras.repair if extras is not None else None
+    if repair is not None:
+        prev = ""
+        if with_previous and repair.previous_answer.strip():
+            cut = repair.previous_answer.strip()[:PREVIOUS_ANSWER_CHARS]
+            prev = ("Here is your previous answer (NOT the current file content); it may be cut here:\n"
+                    f"-----\n{cut}\n-----\n\n")
+        parts.append(
+            f"This is attempt {repair.attempt} of at most {repair.max_total}. Your previous answer was NOT applied: the "
+            "files shown above are the original files. It failed an automatic check; no reviewer has read it.\n\n"
+            + prev + f"What the automatic check said:\n-----\n{repair.output.strip()}\n-----\n\n"
+            + "Fix what the check says, keep the rest of your answer, and answer again in the same format, as a "
+              "complete answer on the original files. The edit rules again:\n" + EDIT_RULE_LINES)
+    if extras is not None and extras.skeleton:
+        parts.append(extras.skeleton)
+    if extras is not None and extras.fewshot:
+        parts.append(extras.fewshot)
     parts.append("Implement the task.\n" + EDIT_RULES + ow.EDIT_FORMAT)
+    if extras is not None and extras.heuristics:
+        parts.append("\n" + heuristics_text(task))
     return "\n".join(parts)
 
 
@@ -865,20 +1326,47 @@ def estimate_tokens(text: str) -> int:
 
 
 def build_prompt(task: Task, files: Mapping[str, str | None], correction: Correction | None = None, *,
-                 num_ctx: int = NUM_CTX, num_predict: int = NUM_PREDICT) -> dict[str, Any]:
+                 num_ctx: int = NUM_CTX, num_predict: int = NUM_PREDICT,
+                 extras: PromptExtras | None = None) -> dict[str, Any]:
     """Prompt plus its size check.  A prompt that leaves no room for the answer is not sent:
-    Ollama would cut it silently and the draw would measure nothing."""
+    Ollama would cut it silently and the draw would measure nothing.
+
+    ``extras`` (the switches of loop 2): the result then also says how many estimated tokens they added
+    (``extras.heuristics_tokens``).  Without extras the result is the one of loop 1."""
     budget = num_ctx - num_predict - PROMPT_MARGIN_TOKENS
     system_tokens = estimate_tokens(JUNIOR_SYSTEM_PROMPT)
-    prompt = task_prompt(task, files, correction)
+    repair = extras.repair if extras is not None else None
+    reserve = CORRECTION_RESERVE_TOKENS if correction is None and repair is None else 0
+    prompt = task_prompt(task, files, correction, extras=extras)
+    dropped_extras: list[str] = []
+    while extras is not None and system_tokens + estimate_tokens(prompt) > budget - reserve \
+            and (extras.fewshot or extras.skeleton):  # the example goes first, then the skeleton
+        drop = "fewshot" if extras.fewshot else "skeleton"
+        extras = replace(extras, **({"fewshot": "", "fewshot_task": ""} if drop == "fewshot"
+                                    else {"skeleton": "", "skeleton_from": ""}))
+        dropped_extras.append(drop)
+        prompt = task_prompt(task, files, correction, extras=extras)
     dropped = False
-    if correction is not None and system_tokens + estimate_tokens(prompt) > budget:
-        prompt, dropped = task_prompt(task, files, correction, with_previous=False), True
+    if (correction is not None or repair is not None) and system_tokens + estimate_tokens(prompt) > budget:
+        prompt, dropped = task_prompt(task, files, correction, with_previous=False, extras=extras), True
+    over = system_tokens + estimate_tokens(prompt) - budget
+    if repair is not None and over > 0:  # the gate's output is cut to the room left, never below 600 characters
+        keep = max(600, len(repair.output) - 3 * over - 3)
+        extras = replace(extras, repair=replace(repair, output=repair.output[:keep]))
+        prompt = task_prompt(task, files, correction, with_previous=False, extras=extras)
+        dropped_extras.append("repair_output_cut")
     tokens = system_tokens + estimate_tokens(prompt)
-    reserve = CORRECTION_RESERVE_TOKENS if correction is None else 0
-    return {"prompt": prompt, "estimated_tokens": tokens, "budget_tokens": budget, "fits": tokens <= budget,
-            "leaves_room_for_correction": tokens <= budget - reserve,
-            "dropped_previous_answer": dropped, "prompt_sha256": ow.prompt_hash(JUNIOR_SYSTEM_PROMPT, prompt)}
+    out = {"prompt": prompt, "estimated_tokens": tokens, "budget_tokens": budget, "fits": tokens <= budget,
+           "leaves_room_for_correction": tokens <= budget - reserve,
+           "dropped_previous_answer": dropped, "prompt_sha256": ow.prompt_hash(JUNIOR_SYSTEM_PROMPT, prompt)}
+    if extras is not None:
+        out["extras"] = {"heuristics": extras.heuristics,
+                         "heuristics_tokens": estimate_tokens("\n" + heuristics_text(task)) if extras.heuristics else 0,
+                         "skeleton_from": extras.skeleton_from or None, "fewshot_task": extras.fewshot_task or None,
+                         "dropped": dropped_extras}
+        if extras.repair is not None:
+            out["extras"]["repair_attempt"] = extras.repair.attempt
+    return out
 
 
 def prompt_token_block(draws: Sequence[Mapping[str, Any]], *, num_ctx: int, num_predict: int) -> dict[str, Any]:
@@ -915,6 +1403,272 @@ def strip_thinking(content: str) -> tuple[str, int]:
     if "<think>" in content:
         return "", len(content.split("<think>", 1)[1].strip())
     return content, 0
+
+
+# --- A2: the lint allow-list of a check applies to the files of the base tree only (switch ``lint_new_files``) ---
+#
+# In loop 1 a check such as ``cargo clippy ... -- -D warnings -A clippy::needless_range_loop`` allowed a lint in the
+# whole crate, so a new test file could carry it unseen.  When an edit creates a file, such a check runs a second
+# time with the allowed lints at the warning level, no ``-D warnings`` and JSON output; a diagnostic whose primary
+# place is in a created file fails the gate ``checks``.  Diagnostics in files of the base tree stay allowed.  Only
+# ``cargo clippy`` allow-lists are read (``-A lint``, ``--allow lint``, ``-Alint`` after ``--``).
+
+def created_files(diff_text: str) -> list[str]:
+    """Files a diff creates (``new file mode``)."""
+    out, current = [], None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            m = re.match(r"^diff --git a/(\S+) b/(\S+)$", line)
+            current = m.group(2) if m else None
+        elif line.startswith("new file mode") and current:
+            out.append(current)
+    return out
+
+
+def lint_new_files_cmd(cmd: Sequence[str]) -> list[str] | None:
+    """The second pass of a ``cargo clippy`` check with an allow-list, or None for any other command."""
+    if "clippy" not in cmd or "--" not in cmd:
+        return None
+    cut = list(cmd).index("--")
+    head, tail = list(cmd[:cut]), list(cmd[cut + 1:])
+    out: list[str] = []
+    allowed = False
+    i = 0
+    while i < len(tail):
+        arg = tail[i]
+        if arg in ("-A", "--allow") and i + 1 < len(tail):
+            out += ["-W", tail[i + 1]]
+            allowed, i = True, i + 2
+            continue
+        if arg.startswith("-A") and len(arg) > 2:
+            out.append("-W" + arg[2:])
+            allowed = True
+        elif arg in ("-D", "--deny") and i + 1 < len(tail) and tail[i + 1] == "warnings":
+            i += 2
+            continue
+        elif arg != "-Dwarnings":
+            out.append(arg)
+        i += 1
+    if not allowed:
+        return None
+    # --cap-lints warn: a crate that denies warnings (#![deny(warnings)]) would make the allowed lints of its base
+    # files errors and stop the build before the new files are linted; capped, they stay warnings
+    return [*head, "--message-format=json", "--", *out, "--cap-lints", "warn"]
+
+
+def _same_file(reported: str, created: str) -> bool:
+    a, b = Path(reported).as_posix().lstrip("./"), Path(created).as_posix()
+    return a == b or b.endswith("/" + a) or a.endswith("/" + b)
+
+
+def compiler_messages(output: str) -> list[dict[str, Any]]:
+    """The ``compiler-message`` diagnostics of a ``--message-format=json`` output."""
+    rows = []
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        message = row.get("message") if isinstance(row, dict) and row.get("reason") == "compiler-message" else None
+        if isinstance(message, dict):
+            rows.append(message)
+    return rows
+
+
+def second_pass_verdict(rc: int | None, output: str, created: Sequence[str]) -> tuple[bool, list[str], str]:
+    """(fails, findings, why) of the second clippy pass, decided on its parsed diagnostics: a warning or an error
+    whose primary place is in a created file fails (a lint or a compile error of the new file).  A non-zero exit
+    caused only by lints of base files does not.  A pass that timed out, or that ended non-zero with no diagnostic or
+    with a compile error that is not a lint, checked nothing and fails."""
+    hits = new_file_diagnostics(output, created)
+    if hits:
+        return True, hits, f"{len(hits)} finding(s)"
+    if rc is None:
+        return True, [], "it timed out"
+    if rc != 0:
+        errors = [m for m in compiler_messages(output) if m.get("level") == "error"]
+        lint_only = bool(errors) and all(_is_lint(m) for m in errors)
+        if not lint_only:
+            return True, [], f"it ended with rc={rc} and {'no diagnostic' if not errors else 'a compile error'}"
+    return False, [], ""
+
+
+def _is_lint(message: Mapping[str, Any]) -> bool:
+    """A diagnostic of a lint (``clippy::x``, ``unused_variables``), not a compile error (``E0425``, no code)."""
+    code = str((message.get("code") or {}).get("code") or "")
+    return bool(code) and re.fullmatch(r"E\d{4}", code) is None
+
+
+def new_file_diagnostics(output: str, created: Sequence[str]) -> list[str]:
+    """The rendered warnings and errors of a ``--message-format=json`` output whose primary span is in a created
+    file."""
+    hits = []
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        message = row.get("message") if isinstance(row, dict) and row.get("reason") == "compiler-message" else None
+        if not isinstance(message, dict) or message.get("level") not in ("warning", "error"):
+            continue
+        spans = [sp for sp in message.get("spans") or [] if isinstance(sp, dict) and sp.get("is_primary")]
+        if any(_same_file(str(sp.get("file_name", "")), f) for sp in spans for f in created):
+            hits.append(str(message.get("rendered") or message.get("message") or "").rstrip())
+    return hits
+
+
+# --- A3: a guide that asks for a doc comment the acceptance check does not test (switch ``doc_check``) ---------
+
+_DOC_ASKED_RE = re.compile(r"\bdoc[ -]?comments?\b|\bdocstrings?\b|\bdocumentation comments?\b|`///`|`/--", re.IGNORECASE)
+_DOC_TESTED_RE = re.compile(r"__doc__|docstring|get_doc|///|//!|/--|#\[doc|doc[ _-]?comment", re.IGNORECASE)
+
+
+def doc_check_gap(task: Task) -> str | None:
+    """A sentence when the guide asks for a doc comment or a docstring and the acceptance check (its command and its
+    files) tests none; else None.  A heuristic on the texts: it can miss a check written another way."""
+    if not _DOC_ASKED_RE.search(task.guide):
+        return None
+    tested = " ".join(task.acceptance.cmd) + "\n" + "\n".join(text for _, text in task.acceptance.files)
+    if _DOC_TESTED_RE.search(tested):
+        return None
+    return (f"task {task.id}: the guide asks for a doc comment or a docstring, and the acceptance check tests none "
+            "(the review then has to catch a missing one)")
+
+
+# --- D: deterministic tools after the junior's edit (switch ``post_edit_tools``; owner, 25 Dec 2026) ----------
+#
+# After the edit is applied and before the gates, the runner may run ruff and cargo fmt on the changed files, in a
+# throw-away copy of the tree with no network, and copy back the changed files only.  A tool runs on an existing file
+# only when the base version of that file is already clean for it (a new file always qualifies), so that it never
+# rewrites code the junior did not touch.  Ruff marks the fix of F841 unsafe: the owner's command is run as written,
+# without ``--unsafe-fixes``, so an unused variable is left to the gate ``checks``.  Every draw keeps both measures:
+# the gates on the raw edit (``raw``) and on the tool-fixed edit (the draw itself: success counts on it).
+
+TOOL_SUFFIXES = {"ruff_fix": (".py", ".pyi"), "ruff_format": (".py", ".pyi"), "cargo_fmt": (".rs",)}
+RUFF_FIX_SELECT = "F401,F841,I001"
+TOOL_TIMEOUT_S = 120.0
+
+
+def tool_files(tool: str, files: Iterable[str]) -> list[str]:
+    """The changed files a tool works on, by suffix."""
+    return [f for f in files if f.endswith(TOOL_SUFFIXES[tool])]
+
+
+def ruff_argv(task: Task, default_python: str) -> list[str]:
+    """How to call ruff for a task: the task's own ``ruff`` tool, else ``{python} -m ruff``."""
+    tools = dict(task.tools)
+    return [tools["ruff"]] if "ruff" in tools else [*resolve_argv(task, ("{python}",), default_python), "-m", "ruff"]
+
+
+def cargo_program(task: Task) -> str | None:
+    """The cargo of a task: its own ``cargo`` tool, else ``cargo`` on the sandbox's PATH when the task's environment
+    names a ``CARGO_`` variable (a Rust task that relies on the cargo of the machine); else none."""
+    tools = dict(task.tools)
+    if "cargo" in tools:
+        return tools["cargo"]
+    return "cargo" if any(name.startswith("CARGO_") for name, _ in task.env) else None
+
+
+def tools_needed(task: Task, switches: Switches) -> list[str]:
+    """The switched-on tools that would run on a file the task allows (by suffix)."""
+    return [tool for tool in switches.post_edit_tools if tool_files(tool, task.allowed_files)]
+
+
+TOOL_OK_RC = {"ruff_fix": (0, 1), "ruff_format": (0,), "cargo_fmt": (0,)}  # ruff check exits 1 on what it leaves
+
+
+def tool_failed(tool: str, rc: int | None) -> bool:
+    """A tool that did not end normally (a timeout, or an exit code it uses for an error)."""
+    return rc is None or rc not in TOOL_OK_RC[tool]
+
+
+def tool_argv(tool: str, task: Task, files: Sequence[str], default_python: str, *, manifest: str = "") -> list[str]:
+    """The command of one tool on some files (``cargo_fmt``: on the crate of ``manifest``)."""
+    if tool == "ruff_fix":
+        return [*ruff_argv(task, default_python), "check", "--no-cache", "--fix", "--select", RUFF_FIX_SELECT, *files]
+    if tool == "ruff_format":
+        return [*ruff_argv(task, default_python), "format", "--no-cache", *files]
+    if tool == "cargo_fmt":
+        return [cargo_program(task) or "cargo", "fmt", "--manifest-path", manifest]
+    raise ValueError(f"unknown tool {tool!r}")
+
+
+def tool_probe_argv(tool: str, task: Task, default_python: str) -> list[str] | None:
+    """A command that succeeds when the tool is in the task's environment; None when it cannot be (no cargo)."""
+    if tool == "cargo_fmt":
+        cargo = cargo_program(task)
+        return None if cargo is None else [cargo, "fmt", "--version"]
+    return [*ruff_argv(task, default_python), "--version"]
+
+
+def nearest_manifest(path: str, exists: Callable[[str], bool]) -> str | None:
+    """The ``Cargo.toml`` of the crate a Rust file belongs to: the nearest one in its folder or above."""
+    parts = Path(path).parts[:-1]
+    for n in range(len(parts), -1, -1):
+        candidate = "/".join([*parts[:n], "Cargo.toml"])
+        if exists(candidate):
+            return candidate
+    return None
+
+
+def raw_passed(draw: Mapping[str, Any]) -> bool:
+    """Did the junior's own edit, without the tools, pass every gate?"""
+    raw = draw.get("raw")
+    if raw is None or raw.get("same_as_fixed"):
+        return bool(draw.get("passed"))
+    return bool(raw.get("passed"))
+
+
+def tools_changed(draw: Mapping[str, Any]) -> bool:
+    raw = draw.get("raw")
+    return raw is not None and not raw.get("same_as_fixed")
+
+
+def tools_block(draws: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """"Junior alone" and "junior + tools", side by side: draws that passed every gate, and direct successes whose
+    reviewed candidate also passed without the tools.  Reported; the success definitions use the tool-fixed edit."""
+    gated = [d for d in draws if "post_edit_tools" in d]
+    by_tool: dict[str, dict[str, int]] = {}
+    for d in gated:
+        for rec in d.get("post_edit_tools") or []:
+            cell = by_tool.setdefault(str(rec.get("tool")), {"ran": 0, "changed": 0, "skipped_files": 0, "not_available": 0,
+                                                             "errors": 0})
+            cell["ran"] += 1 if rec.get("status") == "ran" else 0
+            cell["errors"] += 1 if rec.get("status") in ("error", "timeout") else 0
+            cell["changed"] += 1 if rec.get("changed") else 0
+            cell["skipped_files"] += len(rec.get("skipped") or {})
+            cell["not_available"] += 1 if rec.get("status") == "not_available" else 0
+    direct = [r for r in rows if r.get("outcome") == "direct" and "direct_raw_passed" in r]
+    return {"draws": len(gated), "changed_by_tools": sum(1 for d in gated if tools_changed(d)),
+            "passed_junior_alone": sum(1 for d in gated if raw_passed(d)),
+            "passed_junior_plus_tools": sum(1 for d in gated if d.get("passed")),
+            "direct_junior_plus_tools": len(direct),
+            "direct_junior_alone": sum(1 for r in direct if r["direct_raw_passed"]),
+            "by_tool": dict(sorted(by_tool.items())), "fix_select": RUFF_FIX_SELECT, "unsafe_fixes": False}
+
+
+def tools_line(records: Sequence[Mapping[str, Any]], *, raw_ok: bool, author: str = "model") -> str:
+    """One line of a PR body on the tools that ran after the edit of the model (or of the frontier)."""
+    said = []
+    for rec in records:
+        status = str(rec.get("status", ""))
+        if status == "ran":
+            state = "changed the diff" if rec.get("changed") else "no change"
+        elif status in ("error", "timeout"):
+            codes = ", ".join(str(r.get("rc")) for r in rec.get("runs") or []) or str(rec.get("rc"))
+            state = f"error: exit {codes}; its changes were dropped" if status == "error" else "error: timed out"
+        else:
+            state = status.replace("_", " ")
+        said.append(f"`{rec.get('tool')}` ({state})")
+    head = f"- Deterministic tools after the {author}'s edit, before the checks: " + ", ".join(said) + "."
+    if not any(rec.get("changed") for rec in records):
+        return head + f" No tool changed the diff: it is the {author}'s own edit."
+    return (head + f" The diff includes their changes; the {author}'s own edit, without them, "
+            f"{'also passed' if raw_ok else 'did not pass'} the gates.")
 
 
 # --- gates -------------------------------------------------------------------------------
@@ -1023,6 +1777,130 @@ def mechanical_summary(task: Task, draw: Mapping[str, Any] | None) -> str:
                 "The new test does not detect a deliberately broken version of the code under test.")
     tail = str(record.get("tail") or "")[-600:]
     return f"Gate '{failed}' failed: {record.get('detail', '')}".strip() + (f"\nOutput tail:\n{tail}" if tail else "")
+
+
+# --- mechanical self-repair (loop 2, switch ``self_repair``: B of LOOP2_PROPOSAL.md) -------------------------
+#
+# After attempt 1, when no draw passed every gate and the furthest draw failed a gate whose output is not hidden,
+# the junior gets that output (cut to the failing lines) with the original files, and tries again: attempts 2 to 4,
+# no reviewer.  A draw that fails only the hidden acceptance check or the mutation goes straight to the frontier
+# review.  Two attempts in a row with the same normalised output end the repairs.  The output of a hidden check never
+# reaches the junior: only the gates of an allow-list are used, and a text that holds a line of a hidden file is
+# withheld.  Files: ``draws/<task>/a1r<r>-c<i>.json`` for repair round r (attempt r + 1), ``repairs/<task>.json``.
+
+REPAIR_GATES = ("parse", "apply", "policy", "scope", "checks")
+REPAIR_OUTPUT_CHARS = 4500  # about 1,500 tokens at 3 characters per token
+_FAILING_LINE_RE = re.compile(
+    r"error|warning|fail|panicked|assert|traceback|exception|^\s*E\s|-->|^\s*\d+\s*\||^[^\s:]+:\d+(:\d+)?:|"
+    r"^Diff in|^[+-](?![+-])|\b[A-Z]{1,3}\d{3,4}\b", re.IGNORECASE)
+
+
+def failing_lines(text: str, limit: int = REPAIR_OUTPUT_CHARS) -> str:
+    """The lines of a tool's output that say what failed, with one line before and two after each; the last lines
+    when none looks like a failure.  At most ``limit`` characters (the end is kept)."""
+    lines = text.splitlines()
+    keep: set[int] = set()
+    for i, line in enumerate(lines):
+        if _FAILING_LINE_RE.search(line):
+            keep.update(range(max(0, i - 1), min(len(lines), i + 3)))
+    chosen = [lines[i] for i in sorted(keep)] if keep else lines[-40:]
+    return "\n".join(chosen)[-limit:]
+
+
+def repair_visible(task: Task, draw: Mapping[str, Any]) -> bool:
+    """Is the gate that stopped this draw one whose output the junior may see?"""
+    failed = draw.get("failed_gate")
+    return failed in REPAIR_GATES or (failed == "acceptance" and task.acceptance.visible)
+
+
+def repair_output(task: Task, draw: Mapping[str, Any]) -> str:
+    """What a mechanical attempt is told: the gate, its one-line detail and the failing lines of its output.  Empty
+    for a gate that is not on the allow-list.  Fail-closed: a text that holds a line of a hidden file is withheld."""
+    if not repair_visible(task, draw):
+        return ""
+    failed = str(draw.get("failed_gate"))
+    record = next((g for g in draw.get("gates", []) if g.get("gate") == failed), {})
+    head = f"Gate '{failed}' failed: {record.get('detail', '')}".strip()
+    lines = failing_lines(str(record.get("repair_output") or record.get("tail") or ""))
+    text = (head + (f"\nOutput (the failing lines):\n{lines}" if lines.strip() else ""))[:REPAIR_OUTPUT_CHARS]
+    if hidden_line_quoted(task, text) is not None:
+        return f"Gate '{failed}' failed (its output is withheld: it quotes a file the junior does not see)."
+    return text
+
+
+def failure_signature(draw: Mapping[str, Any] | None) -> str:
+    """The failure of a draw with paths, addresses, times and positions taken out: two attempts with the same
+    signature made no progress."""
+    if draw is None:
+        return "none"
+    failed = str(draw.get("failed_gate"))
+    record = next((g for g in draw.get("gates", []) if g.get("gate") == failed), {})
+    text = f"{record.get('detail', '')}\n{record.get('repair_output') or record.get('tail') or ''}"
+    text = re.sub(r"(?<![\w.])/[^\s:'\"`)]+", "<path>", text)
+    text = re.sub(r"\b0x[0-9a-fA-F]+\b", "<addr>", text)
+    text = re.sub(r"\b\d+(\.\d+)?\s*(ms|s|sec|seconds)\b", "<time>", text)
+    text = re.sub(r":\d+(:\d+)?", ":<pos>", text)
+    text = re.sub(r"\bline \d+", "line <n>", text)
+    return failed + "|" + re.sub(r"\s+", " ", text).strip()
+
+
+def repair_decision(task: Task, rounds: Sequence[Sequence[Mapping[str, Any]]], switches: Switches) -> dict[str, Any]:
+    """After the last gated round of attempt 1 (``rounds[0]``: attempt 1, ``rounds[r]``: repair round r, attempt
+    r + 1): is a mechanical attempt due?  ``{"due", "why", "round", "attempt", ...}``."""
+    sr = switches.self_repair
+    last = list(rounds[-1])
+    r = len(rounds) - 1
+    out: dict[str, Any] = {"round": r, "attempt": r + 1, "due": False}
+    best = furthest_draw(last)
+    out["signature"] = failure_signature(best) if best is not None and not best.get("passed") else None
+    if sr is None:
+        return {**out, "why": "no self-repair in this run"}
+    if task.role == "anchor":
+        return {**out, "why": "an anchor task has attempt 1 only"}
+    if any(d.get("passed") for d in last):
+        return {**out, "why": "a draw passed every gate"}
+    if best is None:
+        return {**out, "why": "no answer"}
+    out["gate"] = best.get("failed_gate")
+    if not repair_visible(task, best):
+        return {**out, "why": f"stopped at the gate '{best.get('failed_gate')}', whose output is hidden or not useful: "
+                              "straight to the frontier review"}
+    if r >= sr.max_mechanical:
+        return {**out, "why": f"{sr.max_mechanical} mechanical attempt(s) made"}
+    if r >= 1 and out["signature"] == failure_signature(furthest_draw(list(rounds[-2]))):
+        return {**out, "why": "two attempts in a row failed with the same output: no progress"}
+    return {**out, "due": True, "why": "a gate whose output the junior may see failed", "next_attempt": r + 2,
+            "output": repair_output(task, best)}
+
+
+def feedback_attempt_number(selection1: Mapping[str, Any] | None) -> int:
+    """The physical number of the frontier-feedback attempt: 2, or 2 plus the repair rounds of attempt 1."""
+    return 2 + int((selection1 or {}).get("repair_round") or 0)
+
+
+def self_repair_block(rows: Sequence[Mapping[str, Any]], draws: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Reported measures of the mechanical self-repair: success after mechanical repair only, after the frontier's
+    feedback, the draws and model seconds per attempt, and why the repairs stopped."""
+    per: dict[str, dict[str, Any]] = {}
+    for d in draws:
+        n = str(d.get("physical_attempt") or d.get("attempt"))
+        cell = per.setdefault(n, {"draws": 0, "passed": 0, "model_seconds": 0.0})
+        cell["draws"] += 1
+        cell["passed"] += 1 if d.get("passed") else 0
+        cell["model_seconds"] = round(cell["model_seconds"] + float(d.get("model_seconds") or 0.0), 1)
+    stops: dict[str, int] = {}
+    for r in rows:
+        why = r.get("repair_stop")
+        if why:
+            stops[why] = stops.get(why, 0) + 1
+    n = len(rows)
+    mechanical = sum(1 for r in rows if r.get("outcome") == "corrected" and r.get("corrected_by") == "mechanical")
+    frontier = sum(1 for r in rows if r.get("outcome") == "corrected" and r.get("corrected_by") != "mechanical")
+    return {"tasks_with_repairs": sum(1 for r in rows if (r.get("repair_rounds") or 0) > 0),
+            "repair_rounds": sum(int(r.get("repair_rounds") or 0) for r in rows),
+            "success_after_mechanical_repair_only": rate(mechanical, n),
+            "success_after_frontier_feedback": rate(frontier, n),
+            "by_attempt": dict(sorted(per.items())), "stops": dict(sorted(stops.items()))}
 
 
 # --- selection ---------------------------------------------------------------------------
@@ -1278,8 +2156,10 @@ def check_review(task: Task, review: Review, selected: int | None) -> None:
             raise ReviewError(f"review {tid}: {exc}") from exc
 
 
-def review_markdown(task: Task, attempt: int, draws: Sequence[Mapping[str, Any]], selection: Mapping[str, Any]) -> str:
-    """The file the reviewer reads for one task: the guide, every draw with its gates, the selected diff."""
+def review_markdown(task: Task, attempt: int, draws: Sequence[Mapping[str, Any]], selection: Mapping[str, Any],
+                    history: Sequence[Mapping[str, Any]] = ()) -> str:
+    """The file the reviewer reads for one task: the guide, every draw with its gates, the selected diff.
+    ``history`` (loop 2): the earlier draws of the mechanical repair rounds of this review round."""
     selected = selection.get("selected")
     lines = [f"# Review: task {task.id}, attempt {attempt}", "",
              f"- repository: {task.repo} at {task.base_sha[:12]} ({task.category}, {task.specialisation}, set {task.role})",
@@ -1292,6 +2172,17 @@ def review_markdown(task: Task, attempt: int, draws: Sequence[Mapping[str, Any]]
         detail = next((g.get("detail", "") for g in d.get("gates", []) if g.get("gate") == failed), "")
         lines.append(f"| {d.get('candidate')} | {'yes' if d.get('passed') else 'no'} | {failed or ''} | "
                      f"{str(detail).replace('|', '/')[:160]} |")
+    if history:
+        lines += ["", f"## Mechanical repair: earlier attempts (no reviewer; the draws above are of attempt "
+                      f"{int(selection.get('repair_round') or 0) + 1})", "",
+                  "| attempt | candidate | first gate not passed | detail |", "|---|---|---|---|"]
+        for d in history:
+            failed = d.get("failed_gate")
+            detail = next((g.get("detail", "") for g in d.get("gates", []) if g.get("gate") == failed), "")
+            lines.append(f"| {d.get('physical_attempt', d.get('attempt'))} | {d.get('candidate')} | {failed or ''} | "
+                         f"{str(detail).replace('|', '/')[:160]} |")
+        if selection.get("repair_stop"):
+            lines.append(f"\nRepairs stopped: {selection['repair_stop']}.")
     if "groups" in selection:
         lines += ["", *agreement_markdown(task, selection)]
     chosen = next((d for d in draws if d.get("candidate") == selected), None) if selected is not None else None
@@ -1349,7 +2240,8 @@ def review_template_row(task: Task, attempt: int, selected: int | None) -> dict[
 
 def task_outcome(*, selected1: int | None, review1: Review | None, attempt2_done: bool = False,
                  selected2: int | None = None, review2: Review | None = None,
-                 frontier_passed: bool = False, anchor: bool = False) -> dict[str, Any]:
+                 frontier_passed: bool = False, anchor: bool = False,
+                 repair_round1: int | None = None) -> dict[str, Any]:
     """Final state of one task.
 
     ``direct``: a candidate of the first attempt passed every gate and its review is ``ok``.
@@ -1357,10 +2249,17 @@ def task_outcome(*, selected1: int | None, review1: Review | None, attempt2_done
     ``frontier``: neither, and a frontier-written patch passed the same gates.  Never a junior success.
     ``failed``: none of the above.  ``complete`` is false while a junior step is still owed.
     An anchor task has one attempt only: it is ``direct`` or ``failed``.
+
+    ``repair_round1`` (a run with mechanical self-repair, loop 2): the repair round of the reviewed candidate of the
+    first review round.  A candidate of a repair round that is reviewed ``ok`` is ``corrected`` with
+    ``corrected_by: mechanical`` (never ``direct``); after the frontier's feedback ``corrected_by: frontier``.
+    Without it (loop 1) the result is as it always was.
     """
     if review1 is None:
         return {"outcome": "failed", "complete": False, "owed": "review of attempt 1"}
     if selected1 is not None and review1.verdict == "ok":
+        if repair_round1:
+            return {"outcome": "corrected", "complete": True, "owed": None, "corrected_by": "mechanical"}
         return {"outcome": "direct", "complete": True, "owed": None}
     if anchor:
         return {"outcome": "failed", "complete": True, "owed": None}
@@ -1370,7 +2269,8 @@ def task_outcome(*, selected1: int | None, review1: Review | None, attempt2_done
     elif selected2 is not None and review2 is None:
         owed = "review of attempt 2"
     elif selected2 is not None and review2 is not None and review2.verdict == "ok":
-        return {"outcome": "corrected", "complete": True, "owed": None}
+        return {"outcome": "corrected", "complete": True, "owed": None,
+                **({"corrected_by": "frontier"} if repair_round1 is not None else {})}
     return {"outcome": "frontier" if frontier_passed else "failed", "complete": owed is None, "owed": owed}
 
 
@@ -1664,7 +2564,8 @@ def pr_labels(task: Task) -> list[str]:
 
 
 def producer_statement(producer: str, *, model: str, model_digest: str, k: int, candidate: int | None,
-                       remote_reviewers: Sequence[str] = ()) -> str:
+                       remote_reviewers: Sequence[str] = (), corrected_by: str | None = None,
+                       attempt_number: int | None = None, self_repair: bool = False) -> str:
     """One honest paragraph on who wrote the change, and on who reviewed it when a review was remote.
 
     ``remote_reviewers``: the ``reviewer`` fields of the attempt reviews whose ``source`` is ``remote``
@@ -1681,6 +2582,17 @@ def producer_statement(producer: str, *, model: str, model_digest: str, k: int, 
                     "A frontier model (Claude Code) wrote the task and reviewed the result. It did not edit the change.")
         return (f"**Junior, direct.** The change was written by {who} at its first try (candidate "
                 f"{(candidate or 0) + 1} of {k}). {reviewed}{remote}")
+    if producer == "corrected" and corrected_by == "mechanical":
+        reviewer = "another AI coding agent" if names else "a frontier model (Claude Code)"
+        return (f"**Junior, after mechanical repair.** The first try of {who} did not pass the automatic checks. The "
+                "model then got the output of those checks (never the hidden acceptance check), with no reviewer's "
+                f"feedback, and wrote this change at attempt {attempt_number or 2} (candidate {(candidate or 0) + 1} of "
+                f"{k}). A frontier model (Claude Code) wrote the task; {reviewer} reviewed the result. Nobody edited "
+                f"the change.{remote}")
+    if producer == "corrected" and attempt_number is not None:  # loop 2: the feedback attempt may come after repairs
+        return (f"**Junior, after the reviewer's feedback.** The earlier tries of {who} were not accepted. A reviewer "
+                f"then gave written feedback once, with no code, and the model wrote this change at attempt "
+                f"{attempt_number} (candidate {(candidate or 0) + 1} of {k}). No reviewer edited it.{remote}")
     if producer == "corrected":
         if names:
             return (f"**Junior, after one correction.** The first try of {who} was not accepted. A reviewer then "
@@ -1689,6 +2601,11 @@ def producer_statement(producer: str, *, model: str, model_digest: str, k: int, 
         return (f"**Junior, after one correction.** The first try of {who} was not accepted. The frontier "
                 "reviewer (Claude Code) then gave written feedback once, with no code, and the model wrote "
                 f"this change (candidate {(candidate or 0) + 1} of {k}). The reviewer did not edit it.")
+    if producer == "frontier" and self_repair:  # loop 2: more than two tries before the frontier wrote it
+        return (f"**Frontier.** {who[0].upper() + who[1:]} did not solve this task in its tries (the first attempt, "
+                "its mechanical attempts on the output of the automatic checks, and one attempt after the reviewer's "
+                "feedback). A frontier model (Claude Code) then wrote this change. It is not counted as a success of "
+                f"the open-weight model.{remote}")
     if producer == "frontier":
         return (f"**Frontier.** {who[0].upper() + who[1:]} failed this task twice. A frontier model (Claude "
                 f"Code) then wrote this change. It is not counted as a success of the open-weight model.{remote}")
@@ -1702,11 +2619,15 @@ def _fence_safe(text: str) -> str:
 def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int, candidate: int | None,
             junior_title: str, junior_rationale: str, stats: ow.DiffStats,
             commands: Sequence[Mapping[str, Any]], roots: Iterable[str] = (),
-            remote_reviewers: Sequence[str] = (), agreement: Mapping[str, Any] | None = None) -> str:
+            remote_reviewers: Sequence[str] = (), agreement: Mapping[str, Any] | None = None,
+            tools: Sequence[Mapping[str, Any]] | None = None, raw_ok: bool = True,
+            corrected_by: str | None = None, attempt_number: int | None = None, self_repair: bool = False,
+            tools_author: str = "model") -> str:
     """PR description.  Tool output is redacted first; the caller still runs
     :func:`public_text_violations` on the result and refuses to publish on any hit.
     ``remote_reviewers``: see :func:`producer_statement` (a remote review is always said).
-    ``agreement``: the agreement record of the selected junior draw (:func:`agreement_status`), if any."""
+    ``agreement``: the agreement record of the selected junior draw (:func:`agreement_status`), if any.
+    ``tools``: the records of the deterministic tools that ran after the model's edit (loop 2), if any."""
     roots = list(roots)
     rows, tails = [], []
     for c in commands:
@@ -1721,7 +2642,8 @@ def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int,
         task.pr_body, "", agora_task_block(task, producer), "",
         "## Who produced this change",
         producer_statement(producer, model=model, model_digest=model_digest, k=k, candidate=candidate,
-                           remote_reviewers=remote_reviewers),
+                           remote_reviewers=remote_reviewers, corrected_by=corrected_by, attempt_number=attempt_number,
+                           self_repair=self_repair),
         "",
         f"This PR belongs to the guided junior PR loop {task.loop} (task `{task.id}`, {task.category}, "
         f"{task.specialisation}). The loop runner opened it and does not merge it.",
@@ -1745,6 +2667,8 @@ def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int,
         parts.append("- Mutation check: the new test fails on a deliberately broken copy of the code under test.")
     if agreement and producer != "frontier":
         parts.append(agreement_line(agreement))
+    if tools:
+        parts.append(tools_line(tools, raw_ok=raw_ok, author=tools_author))
     if tails:
         parts += ["", *tails]
     return "\n".join(parts).rstrip() + "\n"
@@ -1760,10 +2684,16 @@ def agreement_line(record: Mapping[str, Any]) -> str:
             "is a control of the loop: it is reported and it rejected nothing.")
 
 
-def commit_message(task: Task, *, producer: str, model: str, model_digest: str) -> str:
+def commit_message(task: Task, *, producer: str, model: str, model_digest: str, corrected_by: str | None = None,
+                   self_repair: bool = False) -> str:
     who = {"direct": f"open-weight model {model} (digest {model_digest}), first try, reviewed by the frontier",
            "corrected": f"open-weight model {model} (digest {model_digest}), after one written correction",
            "frontier": f"frontier model, after the open-weight model {model} failed twice"}[producer]
+    if producer == "corrected" and corrected_by == "mechanical":
+        who = (f"open-weight model {model} (digest {model_digest}), after a mechanical repair on the output of the "
+               "automatic checks (no reviewer feedback), reviewed by the frontier")
+    elif producer == "frontier" and self_repair:
+        who = f"frontier model, after the open-weight model {model} did not solve the task in its tries"
     return (f"{task.pr_title}\n\nGuided junior PR loop {task.loop}, task {task.id} "
             f"({task.category}, {task.specialisation}).\nWritten by: {who}.\n")
 
@@ -2074,7 +3004,9 @@ def cluster_split(cluster: str, *, salt: str = SPLIT_SALT, heldout_percent: int 
 
 def training_rows(task: Task, *, prompts: Mapping[int, str], draws: Sequence[Mapping[str, Any]],
                   selected: Mapping[int, int | None], reviews: Mapping[int, Review],
-                  frontier_draw: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+                  frontier_draw: Mapping[str, Any] | None = None,
+                  review_rounds: Mapping[int, int] | None = None,
+                  round_prompts: Mapping[int, str] | None = None) -> list[dict[str, Any]]:
     """(task prompt, candidate, label, source) rows of one task.  An anchor task gives no row.
 
     Labels: 1 for a junior candidate that passed the gates and the review, and for the frontier's
@@ -2092,18 +3024,25 @@ def training_rows(task: Task, *, prompts: Mapping[int, str], draws: Sequence[Map
         review = reviews.get(attempt)
         if not d.get("passed"):
             label, kind, failed = 0, "junior_failure", d.get("failed_gate")
-        elif selected.get(attempt) == idx and review is not None:
+        elif selected.get(attempt) == idx and review is not None and \
+                int(d.get("repair_round") or 0) == (review_rounds or {}).get(attempt, 0):
             ok = review.verdict == "ok"
             label, kind, failed = (1, "junior_success", None) if ok else (0, "junior_failure", "review")
         else:
             label, kind, failed = None, "gates_pass_unreviewed", None
         rows.append({**base, "attempt": attempt, "candidate": idx, "source": "junior", "label": label,
                      "label_kind": kind, "failed_gate": failed, "has_frontier_feedback": attempt == 2,
+                     **({"repair_round": d.get("repair_round"), "physical_attempt": d.get("physical_attempt")}
+                        if "physical_attempt" in d else {}),
                      "review_source": review.source if review is not None else None,
                      "agreement_status": (d.get("agreement") or {}).get("status"),
                      "agreement_group_size": (d.get("agreement") or {}).get("group_size"),
-                     "prompt": prompts.get(attempt, ""), "candidate_text": d.get("text", ""),
-                     "diff": d.get("diff", ""), "judge_score": d.get("judge_score")})
+                     "prompt": (round_prompts or {}).get(int(d.get("repair_round") or 0)) or prompts.get(attempt, ""),
+                     "candidate_text": d.get("text", ""),
+                     "diff": d.get("diff", ""), "judge_score": d.get("judge_score"),
+                     # loop 2: the diff is the tool-fixed one; say whether the model's own edit passed alone
+                     **({"raw_passed": raw_passed(d), "tools_changed": tools_changed(d)}
+                        if "post_edit_tools" in d else {})})
     if frontier_draw is not None and frontier_draw.get("passed"):
         rows.append({**base, "attempt": 0, "candidate": 0, "source": "frontier", "label": 1,
                      "label_kind": "frontier_final", "failed_gate": None, "has_frontier_feedback": False,
