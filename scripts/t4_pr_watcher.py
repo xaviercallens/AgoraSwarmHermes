@@ -119,9 +119,14 @@ def verdict_of(job: str, returncode: int, stdout: str) -> tuple[str, list[str]]:
     backend = str(rep.get("execution_backend", "none"))
     lines: list[str] = []
     if job in EGM_JOBS:
-        if status == "pass" and (returncode != 0 or backend != "cuda_t4"):
+        stages = rep.get("goldfish_stages") or []
+        ollama_answered = bool(stages) and all(st.get("llm_model_used") for st in stages)
+        if status == "pass" and (returncode != 0 or backend not in ("ollama_device_unverified", "cuda_t4") or not ollama_answered):
             status = "not_run"
-            lines.append(f"- not a T4 result: backend `{backend}`, exit {returncode}")
+            lines.append(
+                f"- not a T4 verifier result: backend `{backend}`, exit {returncode}, "
+                f"Ollama answered every stage: {ollama_answered} (only the deterministic oracles count otherwise)"
+            )
         lines += [
             f"- device label: `{backend}` (nvidia-smi admission only; the verifier's GPU use through Ollama is not measured)",
             f"- subjects scanned: {rep.get('subjects_scanned')}",
@@ -205,8 +210,9 @@ def one_pass(
                     note = (f"T4 watcher: `t4_job: {job}` **not run**: {cuda_why}. This head commit keeps its attempt; "
                             "the job runs once the watcher's interpreter has CUDA torch.")
                     commented = runner(["gh", "pr", "comment", str(pr["number"]), "-R", repo, "--body", note]).returncode == 0
-                    state[notice_key] = {"job": job, "utc": now.isoformat(timespec="seconds"), "reason": cuda_why}
-                    state_file.write_text(json.dumps(state, indent=1))
+                    if commented:  # a failed post is retried on the next pass
+                        state[notice_key] = {"job": job, "utc": now.isoformat(timespec="seconds"), "reason": cuda_why}
+                        state_file.write_text(json.dumps(state, indent=1))
                 events.append(ev | {"status": "not_run", "job": job, "reason": cuda_why, "commented": commented})
                 continue
             if args.dry_run:

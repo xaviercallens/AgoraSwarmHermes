@@ -213,8 +213,29 @@ def test_watcher_never_posts_pass_for_a_fallback(tmp_path: Path, report: str, rc
 
 
 def test_egm_verdict_does_not_trust_the_admission_label() -> None:
-    egm = {"status": "pass", "execution_backend": "cuda_t4", "subjects_scanned": 3, "verdict": "PASS"}
+    stages = [{"stage_name": "s1", "llm_model_used": "qwen2.5-coder:7b"}, {"stage_name": "s2", "llm_model_used": "qwen2.5-coder:7b"}]
+    egm = {"status": "pass", "execution_backend": "ollama_device_unverified", "subjects_scanned": 3, "verdict": "PASS",
+           "goldfish_stages": stages}
     verdict, lines = w.verdict_of("egm_quantum_w25", 0, json.dumps(egm))
     assert verdict == "pass" and any("not measured" in line for line in lines)
     verdict, _ = w.verdict_of("egm_quantum_w25", 0, json.dumps(egm | {"execution_backend": "cpu_dry_run"}))
     assert verdict == "not_run"
+    # Ollama did not answer a stage: only the deterministic oracles ran, so the GPU verifier is not a pass
+    silent = [stages[0], {"stage_name": "s2", "llm_model_used": None}]
+    verdict, lines = w.verdict_of("egm_quantum_w25", 0, json.dumps(egm | {"goldfish_stages": silent}))
+    assert verdict == "not_run" and any("Ollama answered every stage: False" in line for line in lines)
+
+
+def test_failed_notice_post_is_retried_next_pass(tmp_path: Path) -> None:
+    class FailingComment(FakeRunner):
+        def __call__(self, cmd: list[str], timeout: int = 0) -> subprocess.CompletedProcess[str]:
+            if cmd[1:3] == ["pr", "comment"]:
+                self.calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 1, "", "gh: network")
+            return super().__call__(cmd, timeout)
+
+    ev = w.one_pass(_args(tmp_path), runner=FailingComment(BODY), gpu=_free, now=NOON, preflight=_no_cuda)
+    assert ev[0]["status"] == "not_run" and ev[0]["commented"] is False
+    assert not (tmp_path / "state.json").exists() or "preflight:o/r#7@abc" not in json.loads((tmp_path / "state.json").read_text())
+    r = FakeRunner(BODY)
+    assert w.one_pass(_args(tmp_path), runner=r, gpu=_free, now=NOON, preflight=_no_cuda)[0]["commented"] is True
