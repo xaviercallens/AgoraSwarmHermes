@@ -1,0 +1,11 @@
+# Template (v1.0.0): see README.md here.
+[Unit]
+Description=Every 15 minutes: start the night reviewer when loop reviews have waited 30 minutes or more
+
+[Timer]
+OnBootSec=10min
+OnCalendar=*:2/15
+Persistent=false
+
+[Install]
+WantedBy=timers.target

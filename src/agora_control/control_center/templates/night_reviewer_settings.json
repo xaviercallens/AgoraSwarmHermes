@@ -1,0 +1,39 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(gh pr merge *)",
+      "Bash(gh pr close *)",
+      "Bash(gh pr edit *)",
+      "Bash(gh pr review *)",
+      "Bash(gh pr comment *)",
+      "Bash(gh pr create *)",
+      "Bash(gh pr ready *)",
+      "Bash(gh pr update-branch *)",
+      "Bash(gh run rerun *)",
+      "Bash(gh issue *)",
+      "Bash(gh release *)",
+      "Bash(gh repo *)",
+      "Bash(git push *)",
+      "Bash(git commit *)",
+      "Bash(systemctl *)",
+      "Bash(sudo *)",
+      "Bash(ollama *)",
+      "Bash(gcloud *)",
+      "Bash(crontab *)",
+      "Bash(claude *)",
+      "Edit(/{CONTROL_DIR}/verified_runs/**)",
+      "Edit(/{CONTROL_DIR}/worktrees/**)",
+      "Edit(/{CONTROL_DIR}/repo/**)",
+      "Edit(/{CONTROL_DIR}/maintenance/*.py)",
+      "Edit(/{CONTROL_DIR}/maintenance/*.sh)",
+      "Edit(/{CONTROL_DIR}/maintenance/*.json)",
+      "Edit(/{CONTROL_DIR}/maintenance/*.md)",
+      "Edit(/{CONTROL_DIR}/maintenance/night_reviewer/state.json)",
+      "Edit(/{CONTROL_DIR}/maintenance/night_reviewer/review_claim.json)",
+      "Edit(/{LOOPS_DIR}/**)",
+      "Edit(/{HOME}/.claude/**)",
+      "Edit(/{HOME}/.config/**)",
+      "Edit(//opt/hivemind/**)"
+    ]
+  }
+}

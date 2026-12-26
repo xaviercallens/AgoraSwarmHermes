@@ -302,3 +302,47 @@ name can decide an attempt review (never a merge); that is why the policy is the
   loop PRs open (`--max-open`) gets the others only as the first ones are merged or closed.
 - If the launcher cannot be started (a moved checkout), the state is `NEEDS_HUMAN` and nothing ran.
 - Amendment 5 (25 Dec 2026): infra checks and "Update branch" merges: [PREREG_LOOP1_AMENDMENT_5.md](PREREG_LOOP1_AMENDMENT_5.md).
+
+## 11. Control-center automation
+
+During loops 1 and 2 the control center ran a few tools beside the supervisor, as live scripts outside the
+repository. From v1.0.0 they are in the repository, as a library with tests (`src/agora_control/control_center/`)
+and one thin command (`scripts/control_center.py`), with systemd user-unit templates in `deploy/control_center/`.
+They take their paths from options or from `AGORA_CONTROL_DIR` (the control root); none holds a machine path.
+
+| command | what it does | refuses or does nothing when |
+|---|---|---|
+| `append-reviews --run-dir R --attempt N \| --merge FILES` | appends review rows under the run's lock file (`.reviews_append.lock`), all or nothing; the rows are checked by the run's **frozen** harness (the checkout of its `supervisor_config.json` `launcher`), in a separate interpreter | one row breaks a rule of that harness, or the whole file would no longer parse |
+| `review-claim take\|release\|status` | a claim on the frontier review work, so that the control-center session and the night reviewer never review at once; a claim ends at its expiry | another holder's claim is live (exit 3) |
+| `night-reviewer` | when attempt or merge reviews have waited 30 minutes, starts one separate headless Claude Code session with deny rules, a time limit (140 min) and a budget cap (30 USD); prompt and settings are rendered from `templates/` | `PAUSE`, `NO_NIGHT_REVIEWER`, after `--authorised-until`, a run in `NEEDS_HUMAN`, 2 launches for the same pending set, 8 launches in 24 h, the claim held |
+| `strict-branch-updater --repo R --run-dir D` | one `gh pr update-branch` at a time on repositories that require up-to-date branches, and the carry-over of an `ok` merge row when the PR's change is unchanged | `PAUSE`, `NO_BRANCH_UPDATER`, after `--authorised-until` |
+| `frontier-merge-rows --run-dir D --reference-dir P` | merge rows for PRs of frontier patches whose change equals the validated patch, checks finished | `PAUSE`, `NO_FRONTIER_ROWS`, a failed or stopped check, a change that differs or cannot be compared |
+| `hand-merge-no-ci REPO --run-dir D` | merges, one at a time, the loop PRs of a repository without CI that have an `ok` row for their current head | `STOP_MERGING` exists (read again before every merge), no `ok` row for the head, a conflict, a check not green |
+| `known-failure-stop --run-dir D --owner-policy F` | lifts a kill-criterion-4 `STOP_MERGING` when **every** failed check of **every** flagged merge commit is a `known_failures` entry of the owner policy; then `ack kill-override` and `resume` | `PAUSE`, `NO_KNOWN_FALSE_STOP`, any other failed check, any other kind of stop; the default policy is empty, so it lifts nothing |
+
+**The owner's authorisation is an option, not a date in the code.** Every tool that writes a merge row, updates a
+branch, merges or lifts a stop needs `--authorised-by` and `--authorised-until` (ISO-8601 UTC); after that time it
+does nothing and exits 0, so its timer can be disabled. The live scripts had the end date and the owner's words
+written in their code.
+
+**Night reviewer, kill criterion 3.** When the session finds one more false description than the loop allows, it
+starts its journal entry with `KILL CRITERION 3: <task id>`. The default (`--kill3-mode stop`) then writes
+`STOP_MERGING` in the run directory. `--kill3-mode record` only records it: that is what the owner chose for loop 1
+on 26 December 2026 ("Oui fusionne les PRs"), and it must be chosen again for each loop. The tamper check is kept:
+the size and hash of every review file before the session, and after it the check that the old bytes are unchanged
+(the session may only append, through `append-reviews`).
+
+**One comparison of two diffs.** The strict-branch updater and the frontier rows compare two diffs with
+`control_center.diffs.same_change`: file by file, with the hunk line numbers removed, and "not comparable" (never
+"equal") when a file has no patch. The live scripts compared sorted `+`/`-` lines and dropped every line that
+starts with `---` or `+++`: a removed Lean comment `-- x` is the diff line `--- x`, so such a change was not seen,
+and file names were lost. The live copies were not changed by this release.
+
+**The owner policy file** (`agora_control.control_center.policy`, example in `deploy/control_center/`): two lists,
+`no_ci_repos` (read by `merge-reviewed --owner-policy`, section 12) and `known_failures` (read by
+`known-failure-stop`). Every entry names who approved it and when; an unknown key is refused.
+
+**Change-over from the live scripts.** The commands keep the live layout under the control root
+(`maintenance/night_reviewer/` for the claim, state and journal; `maintenance/strict_branch_updater/`, and so on)
+and the same lock file names, so a live script and its command can run during a change-over without two claims
+or two appends at once. Install a unit from `deploy/control_center/` only after its live twin is stopped.

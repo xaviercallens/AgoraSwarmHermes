@@ -1,0 +1,10 @@
+# Template (v1.0.0): see README.md here.
+[Unit]
+Description=Every 10 minutes: merge rows for frontier-patch PRs
+
+[Timer]
+OnCalendar=*:7/10
+Persistent=false
+
+[Install]
+WantedBy=timers.target
