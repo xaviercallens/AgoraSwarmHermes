@@ -1,15 +1,17 @@
 """Lift a ``STOP_MERGING`` that only known pre-existing failures caused, on the owner's policy.
 
 Generalises the loop-1 tool of 26 December 2026 (one scheduled workflow of one repository, hard-coded) to the
-``known_failures`` list of the owner policy file (:mod:`.policy`): (repository, check name) pairs that the owner
-approved as failing before the loop and not caused by it.  The default policy is empty, so nothing is ever lifted
-without the owner's entry.
+``known_failures`` list of the owner policy file (:mod:`.policy`): (repository, workflow, job) checks that the owner
+approved as failing before the loop and not caused by it, for a run, until a date.  The default policy is empty,
+so nothing is ever lifted without the owner's entry.
 
 A stop is lifted only when it is the kill-criterion-4 stop written by ``collect`` ("the merge commit of [...]
-fails CI") and **every** failed check of **every** flagged merge commit is a known failure of that repository.
-Any other failed check, any other kind of stop, an unreadable record or check list: the stop stays.  A lift
-moves the file to the archive folder, then records the owner's word in the supervisor (``ack kill-override`` for
-the flagged tasks, ``resume`` to clear the ``NEEDS_HUMAN`` of the refused collect).
+fails CI"), **every** failed check of **every** flagged merge commit is a known failure (matched by its workflow -
+file or name, read from the runs API - and its job name, never the name alone) and **no other check** of those
+commits is still pending or re-running.  Any other failed or running check, any other kind of stop, an unreadable
+record, check list or workflow: the stop stays.  A lift moves the file to the archive folder, then records the
+owner's word in the supervisor (``ack kill-override`` for the flagged tasks, ``resume`` to clear the
+``NEEDS_HUMAN`` of the refused collect).
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from agora_control.control_center.gh import Gh, GhError
 from agora_control.control_center.policy import OwnerPolicy
 
 STOP_RE = re.compile(r"merge commit of \[(.*?)\] fails CI")
+RUN_RE = re.compile(r"/actions/runs/(\d+)")
 FAILED = ("failure", "timed_out", "action_required", "startup_failure")
 ACTOR = "claude-code-control-center"
 
@@ -58,12 +61,30 @@ def check_run(run_dir: Path, policy: OwnerPolicy, gh: Gh, auth: common.Authorisa
         except (OSError, ValueError, KeyError, AttributeError, GhError) as exc:
             log(f"{run_dir.name}: keep: {tid}: cannot read its merge commit's checks ({type(exc).__name__})")
             return {"lifted": False, "why": f"{tid}: unreadable"}
-        failed = sorted({str(c.get("name")) for c in runs if str(c.get("conclusion") or "").lower() in FAILED})
-        unknown = [n for n in failed if not policy.is_known_failure(repo, n)]
+        failed, running, unknown = [], [], []
+        workflows: dict[str, list[str]] = {}
+        for c in runs:
+            name = str(c.get("name"))
+            done = str(c.get("status") or "").lower() == "completed"
+            if done and str(c.get("conclusion") or "").lower() not in FAILED:
+                continue
+            (failed if done else running).append(name)
+            m = RUN_RE.search(str(c.get("details_url") or ""))
+            if m and m.group(1) not in workflows:
+                try:
+                    info = gh.json("api", f"repos/{repo}/actions/runs/{m.group(1)}")
+                    workflows[m.group(1)] = [str(info.get(k)) for k in ("path", "name") if info.get(k)]
+                except (GhError, AttributeError):
+                    workflows[m.group(1)] = []
+            names = workflows.get(m.group(1), []) if m else []
+            if not names or not policy.is_known_failure(repo, names, name, now=now, run=run_dir.name):
+                unknown.append(name)
         if not failed or unknown:
-            log(f"{run_dir.name}: keep: {tid} ({repo} {sha[:8]}) failed checks {failed}, not known: {unknown}")
-            return {"lifted": False, "why": f"{tid}: failed checks not known: {unknown or 'none failed'}"}
-        seen[tid] = failed
+            what = "running" if any(n in running for n in unknown) else "failed"
+            log(f"{run_dir.name}: keep: {tid} ({repo} {sha[:8]}) failed checks {sorted(failed)}, running "
+                f"{sorted(running)}, not known: {sorted(unknown)}")
+            return {"lifted": False, "why": f"{tid}: {what} checks not known: {sorted(unknown) or 'none failed'}"}
+        seen[tid] = sorted(failed)
     note = (f"owner policy (known_failures, authorised by {auth.by}): the only failed checks on the merge commit(s) of "
             f"{tids} are known pre-existing failures {sorted({n for v in seen.values() for n in v})}, not the loop's "
             "change")

@@ -158,7 +158,7 @@ def cmd_strict_branch_updater(a: argparse.Namespace) -> int:
         return EXIT_OK
     d = _maintenance(a, "strict_branch_updater")
     t = now()
-    out = strict_updates.run_tool(Gh(), a.repo, [Path(r) for r in a.run_dir], _auth(a), t, d / "state.json",
+    out = strict_updates.run_tool(Gh(), a.repo, [Path(r) for r in a.run_dir], _auth(a), t, d,
                                   lambda m: common.log_line(d / "log.txt", t, m),
                                   harness_src=None if a.harness_src == "this" else a.harness_src,
                                   reviewer="claude-code-control-center")
@@ -189,7 +189,7 @@ def cmd_hand_merge(a: argparse.Namespace) -> int:
     log_file = Path(a.log_file) if a.log_file else common.control_dir(a.control_dir) / "maintenance" / "hand_merges.jsonl"
     try:
         hand_merge.merge_all(a.repo, Path(a.run_dir), Gh(), _auth(a), now=now, sleep=time.sleep, log_file=log_file,
-                             method=a.method)
+                             method=a.method, policy=policy.load_policy(a.owner_policy))
     except hand_merge.StopMerging as exc:
         print(f"REFUSED: {exc}")
         return EXIT_REFUSED
@@ -289,6 +289,8 @@ def build_parser() -> argparse.ArgumentParser:
     hm.add_argument("--run-dir", required=True)
     hm.add_argument("--method", choices=jl.MERGE_METHODS, default="squash")
     hm.add_argument("--log-file", default=None, help="default: <control root>/maintenance/hand_merges.jsonl")
+    hm.add_argument("--owner-policy", default=None,
+                    help="owner policy file: a PR with no check at all is merged only when its repository is in no_ci_repos")
 
     kf = sub.add_parser("known-failure-stop", help="lift a STOP_MERGING caused only by owner-listed known failures")
     root(kf)

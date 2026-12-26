@@ -22,7 +22,7 @@ def unified_diff_files(text: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     sections = [s for s in ("\n" + text).split("\ndiff --git ")[1:]]
     for sec in sections:
-        lines = sec.splitlines()
+        lines = sec.split("\n")
         old = new = None
         rename_from = rename_to = None
         hunk_at = None
@@ -67,7 +67,9 @@ def changed_lines(files: Sequence[Mapping[str, Any]] | None) -> list[tuple[str, 
     for f in files:
         if not isinstance(f, Mapping) or not isinstance(f.get("patch"), str):
             return None
-        lines = tuple(line for line in f["patch"].splitlines() if line[:1] in ("+", "-"))
+        # split on "\n" only: splitlines() also cuts at U+2028 and other separators inside a line, and would drop
+        # the part of a changed line after one
+        lines = tuple(line for line in f["patch"].split("\n") if line[:1] in ("+", "-"))
         out.append((str(f.get("filename")), str(f.get("status")), str(f.get("previous_filename") or ""), lines))
     return sorted(out)
 

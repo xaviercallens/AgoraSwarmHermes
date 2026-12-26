@@ -14,7 +14,7 @@ placeholder, check the result, then install; nothing in this repository installs
 | `@LOOPS_DIR@` | the loops' folder: briefs, the night reviewer's start folder |
 | `@RUN_DIR@`, `@REFERENCE_DIR@` | a run directory; the validated frontier patches of that run |
 | `@STRICT_REPO@` | `owner/name` of a repository that requires up-to-date branches (repeat `--repo` for more) |
-| `@OWNER_POLICY@` | the owner policy file (start from `owner_policy.example.json`: every list empty) |
+| `@OWNER_POLICY@` | the owner policy file (start from `owner_policy.example.json`: every list empty; each entry needs `approved_by`, `approved_at` and `until`) |
 | `@AUTHORISED_BY@`, `@AUTHORISED_UNTIL@` | the owner's word the tool acts on and its end (ISO-8601 UTC, `+00:00`) |
 
 ```bash

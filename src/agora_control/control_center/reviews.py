@@ -25,6 +25,7 @@ from agora_control import junior_loop as jl
 from agora_control.control_center import reviews_validate
 
 LOCK_NAME = ".reviews_append.lock"  # the lock name of the live tool: both may run during a change-over
+LEDGER_NAME = ".reviews_append_ledger.jsonl"  # every append made by this tool: what a later check compares with
 VALIDATOR = Path(reviews_validate.__file__).resolve()
 THIS_SRC = Path(jl.__file__).resolve().parents[1]
 
@@ -102,10 +103,11 @@ def append_rows(run_dir: str | Path, kind: str, new_lines: Sequence[str], *, che
         if errors:
             raise RefusedRows("\n".join(errors[:40]))
         if not check_only:
+            text = ("\n" if old and not old.endswith("\n") else "") + "\n".join(lines) + "\n"
             with target.open("a") as fh:
-                if old and not old.endswith("\n"):
-                    fh.write("\n")
-                fh.write("\n".join(lines) + "\n")
+                fh.write(text)
+            with (rd / LEDGER_NAME).open("a") as fh:  # so that the night reviewer's wrapper can tell its appends apart
+                fh.write(json.dumps({"file": target.name, "text": text}) + "\n")
     return {"written": 0 if check_only else len(lines), "target": str(target), "harness": harness}
 
 

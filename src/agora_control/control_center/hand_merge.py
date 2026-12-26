@@ -1,9 +1,12 @@
 """Hand merge, one at a time, the loop PRs of a repository whose PRs get no CI, on the owner's authorisation.
 
 Refused while ``STOP_MERGING`` exists in the run directory (read again before every merge).  A PR is merged only
-with an ``ok`` merge row for its **current** head, no conflict (GitHub's ``mergeable`` is ``MERGEABLE``; it is
-recomputed after each merge, so it is read again for a while) and every check, if any, finished and green.
-``--match-head-commit`` makes GitHub refuse the merge if the head moved meanwhile.  Each merge is logged.
+with an ``ok`` merge row for its **current** head (the merge rows are read again just before each merge: a
+``defect`` row written meanwhile stops it), no conflict (GitHub's ``mergeable`` is ``MERGEABLE``; it is recomputed
+after each merge, so it is read again for a while) and every check finished and green.  A PR with **no check at
+all** is merged only when the owner policy lists the repository in ``no_ci_repos`` (for this run, until its date)
+and ``NO_CI_GRACE_MINUTES`` have passed since its head was pushed.  ``--match-head-commit`` makes GitHub refuse
+the merge if the head moved meanwhile.  Each merge is logged.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from typing import Any
 from agora_control import junior_loop as jl
 from agora_control.control_center import common
 from agora_control.control_center.gh import Gh, GhError
+from agora_control.control_center.policy import EMPTY, OwnerPolicy
 
 MERGEABLE_TRIES = 12
 MERGEABLE_WAIT_S = 10.0
@@ -34,12 +38,11 @@ def _stop(run_dir: Path) -> None:
 
 def merge_all(repo: str, run_dir: Path, gh: Gh, auth: common.Authorisation, *, now: Callable[[], dt.datetime],
               sleep: Callable[[float], None], log_file: Path, method: str = "squash",
-              out: Callable[[str], None] = print) -> list[dict[str, Any]]:
+              out: Callable[[str], None] = print, policy: OwnerPolicy = EMPTY) -> list[dict[str, Any]]:
     _stop(run_dir)
     auth.check(now())
     if method not in jl.MERGE_METHODS:
         raise ValueError(f"method must be one of {jl.MERGE_METHODS}")
-    rows = common.merge_reviews(run_dir)
     loop = common.run_loop(run_dir)
     prs = gh.json("pr", "list", "-R", repo, "--label", jl.PR_LABEL, "--state", "open", "--json", "number,headRefName",
                   "--limit", "100")
@@ -54,7 +57,7 @@ def merge_all(repo: str, run_dir: Path, gh: Gh, auth: common.Authorisation, *, n
         auth.check(now())
         try:
             for _ in range(MERGEABLE_TRIES):
-                v = gh.json("pr", "view", n, "-R", repo, "--json", "mergeable,headRefOid,statusCheckRollup")
+                v = gh.json("pr", "view", n, "-R", repo, "--json", "mergeable,headRefOid,statusCheckRollup,commits")
                 if v.get("mergeable") != "UNKNOWN":
                     break
                 sleep(MERGEABLE_WAIT_S)
@@ -62,7 +65,8 @@ def merge_all(repo: str, run_dir: Path, gh: Gh, auth: common.Authorisation, *, n
             out(f"{n} {tid} SKIP ['{exc}']")
             continue
         ci = jl.ci_summary(v.get("statusCheckRollup") or [])
-        row = rows.get(tid)
+        _stop(run_dir)
+        row = common.merge_reviews(run_dir).get(tid)  # read again just before the merge
         why = []
         if row is None or row.verdict != "ok":
             why.append("no ok merge row")
@@ -72,6 +76,13 @@ def merge_all(repo: str, run_dir: Path, gh: Gh, auth: common.Authorisation, *, n
             why.append(f"mergeable={v.get('mergeable')}")
         if ci["pending"] or ci["failed"] or ci["infra"]:
             why.append("checks not all finished and green")
+        elif ci["total"] == 0:
+            rec_f = run_dir / "prs" / f"{tid}.json"
+            rec = json.loads(rec_f.read_text()) if rec_f.exists() else {}
+            if not policy.allows_no_ci(repo, now=now(), run=run_dir.name):
+                why.append("no check at all and the owner policy does not list this repository for this run")
+            elif jl.minutes_since_push(rec, v, now()) < jl.NO_CI_GRACE_MINUTES:
+                why.append("no check yet, and the no-CI grace since the head's push is not over")
         if why:
             out(f"{n} {tid} SKIP {why}")
             continue

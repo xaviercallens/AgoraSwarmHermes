@@ -186,11 +186,13 @@ def test_b_supervisor_passes_the_options_only_when_set():
 from agora_control.control_center import policy as owner_policy  # noqa: E402
 from test_junior_loop import HEAD, merge_inputs  # noqa: E402
 
+UNTIL = "2099-01-01T00:00:00+00:00"
 POLICY = {"schema": owner_policy.SCHEMA,
           "no_ci_repos": [{"repo": "own/proj", "approved_by": "owner", "approved_at": "2026-12-25T18:00:00+00:00",
-                           "note": "the loop's paths run no CI"}],
-          "known_failures": [{"repo": "own/qc", "check": "Nightly roadmap PR", "approved_by": "owner",
-                              "approved_at": "2026-12-26T17:40:00+00:00"}]}
+                           "until": UNTIL, "note": "the loop's paths run no CI"}],
+          "known_failures": [{"repo": "own/qc", "workflow": ".github/workflows/nightly.yml", "check": "roadmap-pr",
+                              "approved_by": "owner", "approved_at": "2026-12-26T17:40:00+00:00", "until": UNTIL}]}
+NOW = jl.parse_utc("2026-12-27T00:00:00+00:00")
 
 
 def no_ci_inputs(**over):
@@ -201,24 +203,39 @@ def no_ci_inputs(**over):
     return base
 
 
+def entry(kind="no_ci_repos", **over):
+    row = dict(POLICY[kind][0])
+    row.update(over)
+    return {kind: [row]}
+
+
 def test_c_policy_file_rules(tmp_path):
     p = owner_policy.parse_policy(POLICY)
-    assert p.allows_no_ci("own/proj") and not p.allows_no_ci("own/other")
-    assert p.is_known_failure("own/qc", "Nightly roadmap PR") and not p.is_known_failure("own/qc", "tests")
-    assert owner_policy.load_policy(None) == owner_policy.EMPTY and not owner_policy.EMPTY.allows_no_ci("own/proj")
+    assert p.allows_no_ci("own/proj", now=NOW) and not p.allows_no_ci("own/other", now=NOW)
+    assert p.is_known_failure("own/qc", ".github/workflows/nightly.yml", "roadmap-pr", now=NOW)
+    assert p.is_known_failure("own/qc", ["Nightly", ".github/workflows/nightly.yml"], "roadmap-pr", now=NOW)
+    assert not p.is_known_failure("own/qc", "other.yml", "roadmap-pr", now=NOW)  # same job name, other workflow
+    assert not p.is_known_failure("own/qc", ".github/workflows/nightly.yml", "tests", now=NOW)
+    assert owner_policy.load_policy(None) == owner_policy.EMPTY and not owner_policy.EMPTY.allows_no_ci("own/proj", now=NOW)
     f = tmp_path / "policy.json"
     f.write_text(json.dumps(POLICY))
     assert owner_policy.load_policy(f) == p and len(owner_policy.load_policy(str(f)).entries) == 2
+    # until (required) and runs (optional)
+    ended = owner_policy.parse_policy(entry(until="2026-12-26T23:00:00+00:00"))
+    assert not ended.allows_no_ci("own/proj", now=NOW)
+    runs = owner_policy.parse_policy(entry(runs=["junior_loop_L2"]))
+    assert runs.allows_no_ci("own/proj", now=NOW, run="junior_loop_L2")
+    assert not runs.allows_no_ci("own/proj", now=NOW, run="junior_loop_L1") and not runs.allows_no_ci("own/proj", now=NOW)
+    no_until = {k: v for k, v in POLICY["no_ci_repos"][0].items() if k != "until"}
     for bad, match in (([], "JSON object"), ({"extra": 1}, "unknown keys"), ({"schema": "x"}, "schema"),
                        ({"no_ci_repos": {}}, "must be a list"), ({"no_ci_repos": ["own/proj"]}, "not an object"),
-                       ({"no_ci_repos": [{"repo": "own/proj", "approved_by": "o", "approved_at": "2026-12-25T18:00:00+00:00",
-                                          "why": "x"}]}, "unknown keys"),
-                       ({"no_ci_repos": [{"repo": "proj", "approved_by": "o", "approved_at": "x"}]}, "owner/name"),
-                       ({"no_ci_repos": [{"repo": "own/proj", "approved_at": "2026-12-25T18:00:00+00:00"}]}, "approved_by"),
-                       ({"no_ci_repos": [{"repo": "own/proj", "approved_by": "o", "approved_at": "2026-12-25T18:00:00Z"}]},
-                        "approved_at"),
-                       ({"known_failures": [{"repo": "own/qc", "check": " ", "approved_by": "o",
-                                             "approved_at": "2026-12-25T18:00:00+00:00"}]}, "check must be")):
+                       (entry(why="x"), "unknown keys"), (entry(repo="proj"), "owner/name"),
+                       (entry(approved_by=" "), "approved_by"), (entry(approved_at="2026-12-25T18:00:00Z"), "approved_at"),
+                       ({"no_ci_repos": [no_until]}, "until is needed"),
+                       (entry(until="2026-12-25T17:00:00+00:00"), "until must come after"),
+                       (entry(runs="junior_loop_L2"), "runs must be"),
+                       (entry("known_failures", check=" "), "check must be"),
+                       (entry("known_failures", workflow=""), "workflow must be")):
         with pytest.raises(owner_policy.PolicyError, match=match):
             owner_policy.parse_policy(bad)
     with pytest.raises(owner_policy.PolicyError, match="No such file|nope"):
@@ -233,15 +250,20 @@ def test_c_without_the_policy_a_pr_without_checks_waits_as_before():
     assert d["merge"] is False and d["reasons"] == ["ci_has_reported_no_check_yet"] and d["ci_basis"] == "ci"
 
 
-def test_c_with_the_policy_it_merges_on_the_ok_row_after_the_grace():
+def test_c_with_the_policy_it_merges_on_the_ok_row_after_the_grace_from_the_push():
     d = jl.merge_decision(**no_ci_inputs(no_ci_approved=True))
     assert d["merge"] is True and d["ci_basis"] == "owner_no_ci" and d["head_sha"] == HEAD
     young = no_ci_inputs(no_ci_approved=True)
     young["record"] = {**young["record"], "opened_at": "2026-12-24T11:45:00+00:00"}  # 15 minutes before NOW
     assert jl.merge_decision(**young)["reasons"] == ["no_ci_grace_not_over"]
+    pushed = no_ci_inputs(no_ci_approved=True)   # opened long ago, but its head was pushed 10 minutes ago
+    pushed["pr"] = {**pushed["pr"], "commits": [{"committedDate": "2026-12-24T11:50:00Z"}]}
+    pushed["review"] = jl.MergeReview("t1", "ok", HEAD, "2026-12-24T11:55:00+00:00", "claude-code")
+    assert jl.merge_decision(**pushed)["reasons"] == ["no_ci_grace_not_over"]
     unknown = no_ci_inputs(no_ci_approved=True)
     unknown["record"] = {k: v for k, v in unknown["record"].items() if k != "opened_at"}
-    assert jl.merge_decision(**unknown)["reasons"] == ["no_ci_grace_not_over"]
+    unknown["pr"] = {**unknown["pr"], "commits": [{"committedDate": "bad"}]}
+    assert "no_ci_grace_not_over" in jl.merge_decision(**unknown)["reasons"]
     assert jl.merge_decision(**no_ci_inputs(no_ci_approved=True, gates_passed=False))["reasons"] == [
         "no_ci_and_no_passing_sandbox_record"]
     defect = no_ci_inputs(no_ci_approved=True)
@@ -251,6 +273,36 @@ def test_c_with_the_policy_it_merges_on_the_ok_row_after_the_grace():
     pending = no_ci_inputs(no_ci_approved=True)
     pending["pr"] = {**pending["pr"], "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "QUEUED"}]}
     assert "ci_pending" in jl.merge_decision(**pending)["reasons"]
+
+
+def test_c_a_listed_repository_that_shows_ci_is_not_read_as_no_ci(runner, monkeypatch):  # noqa: F811
+    answers = {}
+
+    def fake(cmd):
+        if cmd[:2] == ["pr", "list"]:
+            return answers["prs"]
+        if cmd[1].endswith("/check-runs?per_page=100"):
+            return answers["main"]
+        if "/actions/runs/" in cmd[1]:
+            return {"event": answers["event"]}
+        raise AssertionError(cmd)
+    monkeypatch.setattr(runner, "gh_json", fake)
+    actions = {"name": "nightly", "status": "completed", "conclusion": "failure", "id": 5,
+               "details_url": "https://github.com/own/proj/actions/runs/77/job/5", "output": {"annotations_count": 0}}
+    answers.update(prs=[{"number": 3, "statusCheckRollup": []}, {"number": 7, "statusCheckRollup": [{"name": "x"}]}],
+                   main={"check_runs": []}, event="schedule")
+    assert runner.repo_ci_evidence("own/proj", "main", 3) == "PR #7 has checks"
+    assert runner.repo_ci_evidence("own/proj", "main", 7) is None  # its own checks are not evidence of others'
+    answers.update(prs=[], main={"check_runs": [actions]})
+    assert runner.repo_ci_evidence("own/proj", "main", 3) is None  # a scheduled workflow is not CI of PRs
+    answers["event"] = "push"
+    assert "workflow run on push" in runner.repo_ci_evidence("own/proj", "main", 3)
+    answers["main"] = {"check_runs": [{"name": "ext", "status": "completed", "conclusion": "success", "id": 6}]}
+    assert "another app" in runner.repo_ci_evidence("own/proj", "main", 3)
+    answers["main"] = {"error": "HTTP 502"}
+    assert "cannot be read" in runner.repo_ci_evidence("own/proj", "main", 3)
+    answers["prs"] = {"error": "HTTP 502"}
+    assert "cannot be read" in runner.repo_ci_evidence("own/proj", "main", 3)
 
 
 def test_c_supervisor_passes_the_policy_only_when_set():
@@ -274,19 +326,20 @@ def test_c_runner_refuses_a_policy_file_it_cannot_read(runner, tmp_path):  # noq
 from test_junior_pr_loop_runner import merge_log, merge_reviews, open_all, toy4  # noqa: E402,F401 - fixture
 
 
-def test_c_runner_merges_a_listed_repository_without_checks(toy4, tmp_path, capsys):  # noqa: F811
+def test_c_runner_merges_a_listed_repository_without_checks(toy4, tmp_path, capsys, monkeypatch):  # noqa: F811
     toy = toy4
     open_all(toy)
     merge_reviews(toy, ["readme"])
     toy.gh.rollup = []  # the repository has workflows, but none ran on this PR
+    toy.gh.base_checks = []  # ... and none on the default branch either
     assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme") == 0
     assert merge_log(toy)[-1]["reasons"] == ["ci_has_reported_no_check_yet"]  # without the policy: as before
     policy = tmp_path / "policy.json"
     policy.write_text(json.dumps(POLICY))
     assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme", "--owner-policy", str(policy)) == 0
     assert merge_log(toy)[-1]["reasons"] == ["no_ci_grace_not_over"]  # just opened: CI may still register
-    rec_f = toy.run_dir / "prs" / "readme.json"
-    rec_f.write_text(json.dumps({**json.loads(rec_f.read_text()), "opened_at": "2026-12-01T00:00:00+00:00"}))
+    later = jl.dt.datetime.now(jl.dt.timezone.utc) + jl.dt.timedelta(hours=1)  # the grace counts from the push
+    monkeypatch.setattr(toy.runner, "now", lambda: later)
     capsys.readouterr()
     assert toy.cli("merge-reviewed", "--loop", "1", "--task-ids", "readme", "--owner-policy", str(policy)) == 0
     row = merge_log(toy)[-1]
@@ -375,7 +428,7 @@ def test_e_runner_update_branch_carries_over_then_updates_one(runner, tmp_path, 
     gh = UpdateGh()
     monkeypatch.setattr(runner, "run", gh)
     cli = ["update-branch", "--run-dir", str(run), "--cache", str(tmp_path / "cache"), "--loop", "1",
-           "--repos", "own/proj,own/elsewhere"]
+           "--repos", "own/proj,own/elsewhere", "--update-state-dir", str(tmp_path / "su")]
     assert runner.main(cli) == 0
     rows = jl.parse_merge_reviews_text((run / "reviews_merge.jsonl").read_text())
     assert rows["m1"].head_sha == "2" * 40 and rows["m1"].reviewer == "update-branch-carry-over"
@@ -386,12 +439,19 @@ def test_e_runner_update_branch_carries_over_then_updates_one(runner, tmp_path, 
     gh.same = False
     assert runner.main(cli) == 0
     assert ["gh", "pr", "update-branch", "6", "-R", "own/proj"] in gh.calls
-    assert json.loads((run / "update_branch_state.json").read_text())["own/proj"]["pr"] == 6
+    assert json.loads((tmp_path / "su" / "state_own__proj.json").read_text())["pr"] == 6  # shared with the tool
     calls = len(gh.calls)
     assert runner.main([*cli, "--dry-run"]) == 0 and len(gh.calls) == calls
     (run / "STOP_MERGING").write_text("stop\n")
     assert runner.main(cli) == 0 and len(gh.calls) == calls
     assert runner.main([c for c in cli if c not in ("--loop", "1")]) == jl.EXIT_REFUSED
+    (run / "STOP_MERGING").unlink()
+    monkeypatch.delenv("AGORA_CONTROL_DIR", raising=False)
+    no_dir = cli[:-2]  # the run is not under verified_runs/ and no control root is given: refused
+    assert runner.main(no_dir) == jl.EXIT_REFUSED
+    monkeypatch.setenv("AGORA_CONTROL_DIR", str(tmp_path / "ctl"))
+    assert runner.main(no_dir) == 0 and (tmp_path / "ctl" / "maintenance" / "strict_branch_updater").is_dir()
+    (run / "STOP_MERGING").write_text("stop\n")
     runner.PAUSE_FILE.parent.mkdir(parents=True)
     runner.PAUSE_FILE.write_text("")
     assert runner.main(cli) == jl.EXIT_NEVER_STARTED
@@ -435,3 +495,23 @@ def test_polling_steps_share_the_ticks_when_update_branch_is_planned():
     gaps = [b - a for a, b in zip([i for i, c in enumerate(ran) if c == "collect"],
                                   [i for i, c in enumerate(ran) if c == "collect"][1:])]
     assert max(gaps) <= 3                                      # collect (kill criterion 4) runs at least every 15 min
+
+
+from test_junior_loop_supervisor_cli import cli  # noqa: E402,F401 - fixture
+
+
+def test_c_register_resolves_and_checks_the_owner_policy_file(cli, tmp_path, monkeypatch, capsys):  # noqa: F811
+    run = fk.make_run(tmp_path, [fk.task("m1")])
+    launcher = tmp_path / "scripts" / "run_junior_pr_loop.sh"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\n")
+    reg = ["register", "--run-dir", str(run), "--launcher", str(launcher), "--registry", str(tmp_path / "reg.json")]
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "policy.json").write_text(json.dumps(POLICY))
+    assert cli.main([*reg, "--set", 'owner_policy_file="policy.json"']) == 0
+    written = json.loads((run / "supervisor_config.json").read_text())
+    assert written["owner_policy_file"] == str((tmp_path / "policy.json").resolve())  # resolved to an absolute path
+    (tmp_path / "bad.json").write_text(json.dumps(entry(until="2020-01-01T00:00:00+00:00")))
+    assert cli.main([*reg, "--set", 'owner_policy_file="bad.json"']) == 2 and "owner_policy_file" in capsys.readouterr().err
+    assert cli.main([*reg, "--set", 'owner_policy_file="missing.json"']) == 2
+    assert "owner_policy_file: no such file" in capsys.readouterr().err

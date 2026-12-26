@@ -314,13 +314,13 @@ They take their paths from options or from `AGORA_CONTROL_DIR` (the control root
 
 | command | what it does | refuses or does nothing when |
 |---|---|---|
-| `append-reviews --run-dir R --attempt N \| --merge FILES` | appends review rows under the run's lock file (`.reviews_append.lock`), all or nothing; the rows are checked by the run's **frozen** harness (the checkout of its `supervisor_config.json` `launcher`), in a separate interpreter | one row breaks a rule of that harness, or the whole file would no longer parse |
+| `append-reviews --run-dir R --attempt N \| --merge FILES` | appends review rows under the run's lock file (`.reviews_append.lock`), all or nothing, and records each append in `.reviews_append_ledger.jsonl`; the rows are checked by the run's **frozen** harness (the checkout of its `supervisor_config.json` `launcher`), in a separate interpreter | one row breaks a rule of that harness, or the whole file would no longer parse |
 | `review-claim take\|release\|status` | a claim on the frontier review work, so that the control-center session and the night reviewer never review at once; a claim ends at its expiry | another holder's claim is live (exit 3) |
 | `night-reviewer` | when attempt or merge reviews have waited 30 minutes (the supervisor's `list` and `tick --dry-run`), starts one separate headless Claude Code session with deny rules, a time limit (140 min) and a budget cap (30 USD); prompt and settings are rendered from `templates/` | `PAUSE`, `NO_NIGHT_REVIEWER`, after `--authorised-until`, a run in `NEEDS_HUMAN`, 2 launches for the same pending set, 8 launches in 24 h, the claim held |
-| `strict-branch-updater --repo R --run-dir D` | one `gh pr update-branch` at a time on repositories that require up-to-date branches, and the carry-over of an `ok` merge row when the PR's change is unchanged | `PAUSE`, `NO_BRANCH_UPDATER`, after `--authorised-until` |
+| `strict-branch-updater --repo R --run-dir D` | one `gh pr update-branch` at a time on repositories that require up-to-date branches, and the carry-over of an `ok` merge row when the PR's change is unchanged and **every** check is green; a PR with an `ok` row that has a failed check or was refused 3 times by `merge-reviewed` is skipped, not waited for. One state file per repository (`state_<owner>__<name>.json`, under a lock), shared with the runner's `update-branch` step | `PAUSE`, `NO_BRANCH_UPDATER`, after `--authorised-until` |
 | `frontier-merge-rows --run-dir D --reference-dir P` | merge rows for PRs of frontier patches whose change equals the validated patch, checks finished | `PAUSE`, `NO_FRONTIER_ROWS`, a failed or stopped check, a change that differs or cannot be compared |
-| `hand-merge-no-ci REPO --run-dir D` | merges, one at a time, the loop PRs of a repository without CI that have an `ok` row for their current head | `PAUSE`, `NO_HAND_MERGE`, `STOP_MERGING` exists (read again before every merge), no `ok` row for the head, a conflict, a check not green |
-| `known-failure-stop --run-dir D --owner-policy F` | lifts a kill-criterion-4 `STOP_MERGING` when **every** failed check of **every** flagged merge commit is a `known_failures` entry of the owner policy; then `ack kill-override` and `resume` | `PAUSE`, `NO_KNOWN_FALSE_STOP`, any other failed check, any other kind of stop; the default policy is empty, so it lifts nothing |
+| `hand-merge-no-ci REPO --run-dir D [--owner-policy F]` | merges, one at a time, the loop PRs that have an `ok` row for their current head (the merge rows are read again just before each merge) | `PAUSE`, `NO_HAND_MERGE`, `STOP_MERGING` exists (read again before every merge), no `ok` row for the head, a conflict, a check not green; a PR with **no check at all** unless the owner policy lists the repository in `no_ci_repos` (for this run, until its date) and 30 minutes have passed since its head was pushed |
+| `known-failure-stop --run-dir D --owner-policy F` | lifts a kill-criterion-4 `STOP_MERGING` when **every** failed check of **every** flagged merge commit is a `known_failures` entry of the owner policy, matched by workflow (file or name, read from the runs API) and job name, never by the name alone; then `ack kill-override` and `resume` | `PAUSE`, `NO_KNOWN_FALSE_STOP`, any other failed check, any check not known that is still pending or re-running, any other kind of stop, an unreadable workflow; the default policy is empty, so it lifts nothing |
 
 **The owner's authorisation is an option, not a date in the code.** Every tool that writes a merge row, updates a
 branch, merges or lifts a stop needs `--authorised-by` and `--authorised-until` (ISO-8601 UTC); after that time it
@@ -334,8 +334,24 @@ to the false descriptions of the run's attempt reviews, read as the supervisor r
 crossed only above 20 % with at least 10 reviewed candidates (one finding alone never stops a loop). The default
 (`--kill3-mode stop`) then writes `STOP_MERGING` in the run directory. `--kill3-mode record` only records it: that
 is what the owner chose for loop 1 on 26 December 2026 ("Oui fusionne les PRs"), and it must be chosen again for
-each loop. The tamper check is kept: the size and hash of every review file before the session, and after it the
-check that the old bytes are unchanged (the session may only append, through `append-reviews`).
+each loop.
+
+**Night reviewer, what is enforced and what is not.** The session runs with deny rules (the settings template):
+no `gh pr merge/close/edit/review/comment/create/ready/update-branch`, no `gh api` call with `-X`, `--method`,
+`-f`, `-F`, `--field`, `--input`, a `/merge` path or GraphQL, no `git push` or `git commit` in any form
+(`git -C ... push` included), no supervisor `ack`, `resume`, `register`, `unregister` or `tick`, no runner command,
+no other control-center command than `append-reviews`, no shell redirection, `tee`, `cp`, `mv`, `rm`, `sed -i` or
+`truncate` that names a run directory, and no Edit or Write tool in the run directories, the worktrees, the live
+scripts, the loops' folder and the user's settings. After the session the wrapper checks that the review files'
+old bytes are unchanged **and** that every byte appended to them is one that `append-reviews` recorded in its
+ledger; if either check fails it writes `STOP_MERGING` with the reason and an ALERT in the journal.
+
+*Residual risk.* Deny rules match command text; they cannot block every way a shell can write (for example a
+Python one-liner, or a path given through a variable). A session that wrote outside the review files (another
+file of a run directory, or a GitHub change through a tool not listed) is not detected by the wrapper; a session
+that wrote a review row by hand *and* a matching ledger line by hand is not detected either. The claim, the time
+limit, the budget cap and the owner's end date bound the exposure; the deny rules and the two checks catch the
+usual mistakes, not a determined adversary.
 
 **One comparison of two diffs.** The strict-branch updater and the frontier rows compare two diffs with
 `control_center.diffs.same_change`: file by file (name, status, previous name) and, in each file, the changed lines
@@ -346,8 +362,11 @@ names were lost. Replayed read-only on loop 1, the new comparison finds the 39 f
 patches and the 6 carried-over rows equal to their reviewed change. The live copies were not changed by this release.
 
 **The owner policy file** (`agora_control.control_center.policy`, example in `deploy/control_center/`): two lists,
-`no_ci_repos` (read by `merge-reviewed --owner-policy`, section 12) and `known_failures` (read by
-`known-failure-stop`). Every entry names who approved it and when; an unknown key is refused.
+`no_ci_repos` (read by `merge-reviewed --owner-policy`, section 12, and `hand-merge-no-ci`) and `known_failures`
+(`repo`, `workflow`, `check`; read by `known-failure-stop`). Every entry names who approved it, when, and **until
+when** (`until`, required: after it the entry allows nothing); `runs` (optional) limits it to named run
+directories. An unknown key is refused. `register` resolves the file to an absolute path and refuses one that
+does not load.
 
 **Change-over from the live scripts.** The commands keep the live layout under the control root
 (`maintenance/night_reviewer/` for the claim, state and journal; `maintenance/strict_branch_updater/`, and so on)
@@ -372,7 +391,7 @@ launcher **and** supervisor checkouts are v1.0.0 or later. With `strict_update_r
 | switch `fewshot_guide_cut` | `freeze --switches` (lock) | a few-shot row whose guide is longer than 1,500 characters is shown cut at 1,500 with a mark, instead of being left out; the hidden-line rule still reads the whole guide | every tests and improvement row of loop 2's few-shot file was left out |
 | `kill4_preexisting` | supervisor config; `collect` / `merge-reviewed --kill4-preexisting` | a failed check of a loop's merge commit is recorded as `preexisting`, not as a break, only when the **same check** (app, workflow file, job name; never the name alone) **failed** on the merge commit's first parent. `merge-reviewed` resolves the default branch's head once and applies the rule only when that head is a merge commit of the run's own loop PRs; any other head blocks as before | false kill-criterion-4 stops of loop 1 |
 | `kill4_rerun` | supervisor config; `collect --kill4-rerun` | the failed jobs of a loop's merge commit are re-run once (as soon as their own workflow run has no job running). The re-run is followed by check identity (Actions run and job name): only a re-run check that completes **SUCCESS** counts; one that fails, is cancelled, skipped or times out stops at once. The 180-minute clock starts at the **first failed reading**: with no passing re-run by then, STOP (also while the failure is held because its run still runs). A check that cannot be re-run (not GitHub Actions) stops at once. Only a pass of every re-run check is recorded as `flaky` | owner decision (e) of PREREG_LOOP2 section 13 |
-| `owner_policy_file` | supervisor config; `merge-reviewed --owner-policy` | a PR of a repository in the policy's `no_ci_repos`, with no check at all, is merged on its `ok` merge row and passing sandbox gates, 30 minutes after it was opened | loop PRs of a repository with no CI for their paths were merged by hand |
+| `owner_policy_file` | supervisor config; `merge-reviewed --owner-policy` | a PR of a repository in the policy's `no_ci_repos` (for this run, until the entry's date), with no check at all, is merged on its `ok` merge row and passing sandbox gates, 30 minutes after its current head was pushed (the later of its opening and its newest commit) - unless the repository shows CI for PRs: a check on one of its recent PRs, or a check on the default branch's head from another app or from a push or pull-request workflow (an unreadable answer counts as CI) | loop PRs of a repository with no CI for their paths were merged by hand |
 | `strict_update_repos` | supervisor config; runner `update-branch` | one "Update branch" at a time and the carry-over of an `ok` merge row when the changed lines are unchanged, planned by the supervisor (the stand-alone `strict-branch-updater` of section 11 is then not needed for that run) | repositories that require up-to-date branches put every other PR behind after each merge |
 
 Every change of a kill-criterion-4 reading is appended once to `kill4.jsonl` of the run (not at every `collect`)

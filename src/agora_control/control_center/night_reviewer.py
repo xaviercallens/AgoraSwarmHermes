@@ -9,9 +9,12 @@ effects (the supervisor's ``list`` and ``tick --dry-run``, the session itself, t
   more without a break, at most ``max_per_key`` launches for the same pending set and ``max_per_day`` in 24 h,
   nothing for a run in ``NEEDS_HUMAN`` (a human decision comes first).
 * :func:`render` - the prompt and the settings file from their templates (no machine path in the templates).
-* :func:`review_snapshot` / :func:`tampered` - the session may only *append* rows (through the append tool): the
-  size and hash of every review file before, and the check after that the old bytes are unchanged (lesson of
-  arXiv 2611.31480: an agent that runs as the evaluator's user can change what the evaluator set up).
+* :func:`review_snapshot` / :func:`tampered` / :func:`unledgered` - the session must only *append* rows, through the
+  append tool: the size and hash of every review file before, and the checks after that the old bytes are
+  unchanged and that every byte appended is one the append tool recorded in its ledger (lesson of arXiv
+  2611.31480: an agent that runs as the evaluator's user can change what the evaluator set up).  A failed check
+  writes ``STOP_MERGING``.  The deny rules of the settings block the usual ways to write or merge; they cannot
+  block every shell write, which is why these checks exist.
 * :func:`false_description_ids` / :func:`kill3_status` - the session writes one ``FALSE DESCRIPTION: <task id>``
   line per PR whose text it finds false at the merge review; the wrapper keeps these findings per run and adds them
   to the false descriptions of the run's attempt reviews.  Kill criterion 3 is crossed only when the rate is above
@@ -197,6 +200,32 @@ def tampered(run_dir: Path, before: Mapping[str, Sequence[Any]]) -> list[str]:
     return bad
 
 
+def ledger_size(run_dir: Path) -> int:
+    f = Path(run_dir) / reviews.LEDGER_NAME
+    return f.stat().st_size if f.exists() else 0
+
+
+def unledgered(run_dir: Path, before: Mapping[str, Sequence[Any]], ledger_before: int) -> list[str]:
+    """Review files that grew by bytes the append tool did not write: what was appended to each file during the
+    session must be exactly the texts the tool recorded in its ledger for that file, in order."""
+    rd = Path(run_dir)
+    ledger = rd / reviews.LEDGER_NAME
+    raw = ledger.read_bytes()[ledger_before:].decode("utf-8", "replace") if ledger.exists() else ""
+    written: dict[str, str] = {}
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+            written[str(row["file"])] = written.get(str(row["file"]), "") + str(row["text"])
+        except (ValueError, KeyError, TypeError):
+            return ["(append ledger unreadable)"]
+    bad = []
+    for f in sorted(rd.glob("reviews_*.jsonl")):
+        size = int(before.get(f.name, [0])[0])
+        if f.read_bytes()[size:] != written.get(f.name, "").encode():
+            bad.append(f.name)
+    return bad
+
+
 def false_description_ids(journal_tail: str) -> list[str]:
     """The task ids of every ``FALSE DESCRIPTION: <task id>`` line (or the loop-1 form ``KILL CRITERION 3: <id>``)."""
     out: list[str] = []
@@ -365,6 +394,7 @@ def _launch(cfg: Config, fx: Effects, dec: Mapping[str, Any], run_dir: Path, sta
     settings_file.write_text(settings)
     log(f"launch {ts} on {run_dir} (key {dec['key']})")
     before = review_snapshot(run_dir)
+    ledger_before = ledger_size(run_dir)
     journal = nr / "JOURNAL.md"
     jsize = journal.stat().st_size if journal.exists() else 0
     out_f, err_f = nr / "logs" / f"{ts}.json", nr / "logs" / f"{ts}.err"
@@ -377,12 +407,21 @@ def _launch(cfg: Config, fx: Effects, dec: Mapping[str, Any], run_dir: Path, sta
     if found:
         _kill3(cfg, fx, run_dir, found, ts, journal, log, result, test=test)
     bad = tampered(run_dir, before)
-    if bad:
-        log(f"ALERT: rows written before this session were changed in: {' '.join(bad)}")
+    extra = [f for f in unledgered(run_dir, before, ledger_before) if f not in bad]
+    if bad or extra:
+        why = "; ".join(x for x in (
+            f"rows written before the session were changed in {' '.join(bad)}" if bad else "",
+            f"rows were appended without the append tool to {' '.join(extra)}" if extra else "") if x)
+        stop = run_dir / "STOP_MERGING"
+        if not stop.exists():
+            stop.write_text(f"{jl.iso_utc(fx.now())}: tamper check of the night reviewer after session {ts}: {why}.\n"
+                            "Stop merging, check the review files, report to the owner. Remove this file only on the "
+                            "owner's word.\n")
+        log(f"ALERT: {why}: STOP_MERGING written")
         with journal.open("a") as fh:
-            fh.write(f"\n## {jl.iso_utc(fx.now())} ALERT (wrapper)\nRows written before session {ts} were changed in: "
-                     f"{' '.join(bad)}. Check them before any merge.\n")
-        result["tampered"] = bad
+            fh.write(f"\n## {jl.iso_utc(fx.now())} ALERT (wrapper)\nSession {ts}: {why}. STOP_MERGING written in the run "
+                     "directory; check the review files before any merge.\n")
+        result["tampered"] = bad + extra
     else:
-        log("tamper check: earlier rows unchanged")
+        log("tamper check: earlier rows unchanged, every new row appended by the append tool")
     return result

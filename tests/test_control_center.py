@@ -105,6 +105,29 @@ def test_same_change_compares_changed_lines_per_file_and_is_never_equal_when_not
         assert diffs.same_change(a, bad) is None and diffs.same_change(bad, a) is None
 
 
+def test_review_probes_of_the_diff_rule():
+    """Probes p3 and p4 of the review of PR #56."""
+    ref = ("diff --git a/A.lean b/A.lean\nindex 1..2 100644\n--- a/A.lean\n+++ b/A.lean\n@@ -1,3 +1,2 @@\n theorem t\n"
+           "--- old comment\n+-- new comment\n@@ -10,2 +9,2 @@\n--- a/fake\n+++ b/fake\n"
+           "diff --git a/old.py b/new.py\nsimilarity index 90%\nrename from old.py\nrename to new.py\n--- a/old.py\n"
+           "+++ b/new.py\n@@ -1 +1 @@\n-x\n+y\n"
+           "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n")
+    files = diffs.unified_diff_files(ref)
+    assert [(f["filename"], f["status"], "patch" in f) for f in files] == [
+        ("A.lean", "modified", True), ("new.py", "renamed", True), ("img.png", "modified", False)]
+    gh = [{"filename": "A.lean", "status": "modified",
+           "patch": "@@ -1,3 +1,2 @@\n theorem t\n--- old comment\n+-- new comment\n@@ -10,2 +9,2 @@\n--- a/fake\n+++ b/fake"},
+          {"filename": "new.py", "status": "renamed", "previous_filename": "old.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    text = [f for f in files if f["filename"] != "img.png"]
+    assert diffs.same_change(gh, files) is None and diffs.same_change(gh, text) is True
+    dropped = [dict(gh[0], patch=gh[0]["patch"].replace("--- old comment\n", "")), gh[1]]
+    assert diffs.same_change(dropped, text) is False  # the removed "-- old comment" line is a change
+    assert diffs.same_change([], []) is None and diffs.same_change(None, gh) is None
+    a = [{"filename": "x.lean", "status": "modified", "patch": "@@ -1 +1 @@\n+a\u2028b"}]
+    b = [{"filename": "x.lean", "status": "modified", "patch": "@@ -1 +1 @@\n+a\u2028c"}]
+    assert diffs.same_change(a, b) is False  # N1: a line is split on newlines only, never on U+2028
+
+
 # ------------------------------------------------------------------ append and claim
 
 def attempt_run(tmp_path):
@@ -393,12 +416,55 @@ def test_night_reviewer_kill3_stops_only_above_the_line(tmp_path):
     assert res["kill3_status"]["crossed"] is None or "error" in res["kill3_status"] or res["kill3_status"]["reviewed"] == 0
 
 
-def test_night_reviewer_tamper_alert(tmp_path):
+def test_night_reviewer_tamper_alert_stops_merging(tmp_path):
     run = nr_run(tmp_path)
     ticks = {str(run): {"state": "WAITING_FRONTIER", "waiting_for": ITEMS}}
     res = night_reviewer.run_once(nr_config(tmp_path), nr_effects(tmp_path, ticks, tamper=True), test_run=(str(run), ITEMS))
     assert res["tampered"] == ["reviews_merge.jsonl"]
     assert "ALERT (wrapper)" in (tmp_path / "ctl" / "maintenance" / "night_reviewer" / "JOURNAL.md").read_text()
+    assert "were changed in reviews_merge.jsonl" in (run / "STOP_MERGING").read_text()
+
+
+def test_night_reviewer_rows_must_come_from_the_append_tool(tmp_path):
+    run = nr_run(tmp_path)
+    ticks = {str(run): {"state": "WAITING_FRONTIER", "waiting_for": ITEMS}}
+
+    def effects(write):
+        fx = nr_effects(tmp_path, ticks)
+        launch = fx.launch
+
+        def session(argv, cwd, out_f, err_f, timeout_s):
+            write()
+            return launch(argv, cwd, out_f, err_f, timeout_s)
+        fx.launch = session
+        return fx
+
+    tool = lambda: reviews.append_rows(run, "merge", [merge_row("m2", H2)], harness_src=None)  # noqa: E731
+    res = night_reviewer.run_once(nr_config(tmp_path), effects(tool), test_run=(str(run), ITEMS))
+    assert "tampered" not in res and not (run / "STOP_MERGING").exists()
+    assert "every new row appended by the append tool" in (night_reviewer.Config.nr_dir.fget(nr_config(tmp_path)) /
+                                                          "night_reviewer.log").read_text()
+
+    def by_hand():
+        with (run / "reviews_merge.jsonl").open("a") as fh:
+            fh.write(merge_row("m3", H2) + "\n")
+    res = night_reviewer.run_once(nr_config(tmp_path), effects(by_hand), test_run=(str(run), ITEMS))
+    assert res["tampered"] == ["reviews_merge.jsonl"]
+    assert "appended without the append tool" in (run / "STOP_MERGING").read_text()
+    (run / reviews.LEDGER_NAME).write_text("not json\n")
+    assert night_reviewer.unledgered(run, {}, 0) == ["(append ledger unreadable)"]
+
+
+def test_night_reviewer_settings_deny_the_ways_to_write_or_merge():
+    values = night_reviewer.prompt_values(nr_config(Path("/c")), "/r", Path("/w"), [], "/h")
+    deny = json.loads(night_reviewer.render(night_reviewer.SETTINGS_TEMPLATE.read_text(), values))["permissions"]["deny"]
+    for rule in ("Bash(gh api *-X*)", "Bash(gh api *--method*)", "Bash(gh api */merge*)", "Bash(git * push*)",
+                 "Bash(git push*)", "Bash(*junior_loop_supervisor* ack*)", "Bash(*junior_loop_supervisor* resume*)",
+                 "Bash(*junior_loop_supervisor* register*)", "Bash(*run_junior_pr_loop*)",
+                 "Bash(*control_center.py hand-merge-no-ci*)", "Bash(*control_center.py known-failure-stop*)",
+                 "Bash(*>*verified_runs*)", "Write(//c/ctl/verified_runs/**)", "Edit(//c/ctl/verified_runs/**)"):
+        assert rule in deny, rule
+    assert not any("append-reviews" in r for r in deny)  # the one write path the session has
 
 
 def test_night_reviewer_does_nothing_when_off_ended_not_due_or_claimed(tmp_path):
@@ -446,7 +512,11 @@ def test_strict_protection_and_required_checks():
     assert strict_updates.required_state(roll, ["ext"]) == "failed"
     assert strict_updates.required_state(roll, ["x"]) == "cancelled"
     assert strict_updates.required_state(roll, ["missing"]) == "pending"
-    assert strict_updates.required_state(None, []) == "green"
+    # nothing required: every check counts, and no check at all is never "green" (probe p4)
+    assert strict_updates.required_state(None, []) == "none"
+    assert strict_updates.required_state([{"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"}], []) == "failed"
+    assert strict_updates.required_state(roll[:1], []) == "green" and strict_updates.required_state(roll, []) == "failed"
+    assert strict_updates.strict_contexts({"required_status_checks": {"strict": True, "contexts": [], "checks": []}}) == []
 
 
 def test_strict_step_one_action_per_repository():
@@ -464,7 +534,11 @@ def test_strict_step_one_action_per_repository():
     res, _ = step([pr(1, "a", H2, review_head=H1)], same=None)
     assert res["action"] == "none" and "cannot be compared" in res["why"]
     res, _ = step([pr(1, "a", H2, ci="failed", review_head=H1)])
-    assert res["action"] == "none" and "required checks failed" in res["why"]
+    assert res["action"] == "none" and "checks failed: not carried over" in res["why"]
+    # the carry-over needs EVERY check green, not only the required ones
+    res, _ = step([strict_updates.PrInfo(1, "a", H2, "CLEAN", "green", pr(1, "a", H2, review_head=H1).review,
+                                         all_ci="failed")])
+    assert res["action"] == "none" and "every check must be green" in res["why"]
     res, _ = step([pr(1, "a", H2, ci="pending", review_head=H1)])
     assert res["action"] == "wait" and "still being checked" in res["why"]
     res, _ = step([pr(1, "a", H2, review_head=H1)], carry_err="refused row")
@@ -475,6 +549,19 @@ def test_strict_step_one_action_per_repository():
     assert res["action"] == "updated" and log == [("update", 2)]
     res, _ = step([pr(2, "b", H1, state="BEHIND", review_head=H1)], update_err="HTTP 422")
     assert res["action"] == "refused" and "HTTP 422" in res["why"]
+
+
+def test_strict_step_never_waits_forever_on_a_pr_merge_reviewed_refuses():
+    ok = pr(1, "a", H1, state="BLOCKED", review_head=H1).review
+    failed = strict_updates.PrInfo(1, "a", H1, "BLOCKED", "green", ok, all_ci="failed")  # probe p4: an optional check failed
+    behind = pr(2, "b", H2, state="BEHIND", review_head=H2)
+    res, log = step([failed, behind])
+    assert res["action"] == "updated" and log == [("update", 2)] and "a check failed" in res["why"]
+    refused = strict_updates.PrInfo(1, "a", H1, "CLEAN", "green", ok, refusals=strict_updates.MAX_REFUSALS)
+    res, _ = step([refused, behind])
+    assert res["action"] == "updated" and "refused 3 times by merge-reviewed" in res["why"]
+    fresh = strict_updates.PrInfo(1, "a", H1, "CLEAN", "green", ok, refusals=strict_updates.MAX_REFUSALS - 1)
+    assert step([fresh, behind])[0]["action"] == "wait"
 
 
 def strict_gh(tmp_path, *, strict=True, same=True, update_rc=0):
@@ -511,25 +598,26 @@ def strict_run(tmp_path):
 
 def test_strict_tool_carries_over_then_updates(tmp_path):
     run = strict_run(tmp_path)
-    state_f, logs = tmp_path / "su" / "state.json", []
+    state_d, logs = tmp_path / "su", []
+    state_f = strict_updates.state_paths(state_d, "own/proj")[0]
     gh = strict_gh(tmp_path)
-    out = strict_updates.run_tool(gh, ["own/proj"], [run], AUTH, T0, state_f, logs.append, harness_src=None)
+    out = strict_updates.run_tool(gh, ["own/proj"], [run], AUTH, T0, state_d, logs.append, harness_src=None)
     assert out["own/proj"]["action"] == "carried"
     rows = common.merge_reviews(run)
     assert rows["m1"].head_sha == H2 and rows["m1"].reviewer == strict_updates.REVIEWER
-    out = strict_updates.run_tool(gh, ["own/proj"], [run], AUTH, T0, state_f, logs.append, harness_src=None)
+    out = strict_updates.run_tool(gh, ["own/proj"], [run], AUTH, T0, state_d, logs.append, harness_src=None)
     assert out["own/proj"]["action"] == "wait"  # m1 now has an ok row for its head: the supervisor merges it
     (run / "reviews_merge.jsonl").write_text(merge_row("m1", H1) + "\n" + merge_row("m2", H1) + "\n")
     gh = strict_gh(tmp_path, same=False)
-    out = strict_updates.run_tool(gh, ["own/proj"], [run], AUTH, T0, state_f, logs.append, harness_src=None)
+    out = strict_updates.run_tool(gh, ["own/proj"], [run], AUTH, T0, state_d, logs.append, harness_src=None)
     assert out["own/proj"]["action"] == "updated" and ["pr", "update-branch", "6", "-R", "own/proj"] in gh.calls
-    assert json.loads(state_f.read_text())["own/proj"]["pr"] == 6
-    out = strict_updates.run_tool(strict_gh(tmp_path, strict=False), ["own/proj"], [run], AUTH, T0, state_f, logs.append)
+    assert json.loads(state_f.read_text())["pr"] == 6 and state_f.name == "state_own__proj.json"
+    out = strict_updates.run_tool(strict_gh(tmp_path, strict=False), ["own/proj"], [run], AUTH, T0, state_d, logs.append)
     assert out == {} and "not a repository that requires" in logs[-1]
     with pytest.raises(common.AuthorisationEnded):
-        strict_updates.run_tool(gh, ["own/proj"], [run], AUTH, AUTH.until, state_f, logs.append)
+        strict_updates.run_tool(gh, ["own/proj"], [run], AUTH, AUTH.until, state_d, logs.append)
     (run / "reviews_merge.jsonl").write_text("{broken\n")
-    out = strict_updates.run_tool(gh, ["own/proj"], [run], AUTH, T0, state_f, logs.append)
+    out = strict_updates.run_tool(gh, ["own/proj"], [run], AUTH, T0, state_d, logs.append)
     assert out["own/proj"]["action"] == "none" and "left alone" in "\n".join(logs)
 
 
@@ -544,7 +632,7 @@ def test_strict_tool_unreadable_answers(tmp_path):
         if args[:2] == ["pr", "list"]:
             return (1, "", "HTTP 502")
         return strict_gh(tmp_path).handler(args)
-    out = strict_updates.run_tool(FakeGh(handler), ["own/proj"], [run], None, T0, tmp_path / "s.json", logs.append)
+    out = strict_updates.run_tool(FakeGh(handler), ["own/proj"], [run], None, T0, tmp_path / "s", logs.append)
     assert out == {} and "HTTP 502" in logs[-1]
 
 
@@ -616,7 +704,11 @@ def test_frontier_rows_refused_append_writes_nothing(tmp_path, monkeypatch):
 
 # ------------------------------------------------------------------ hand merge
 
-def hand_setup(tmp_path, *, mergeable=("UNKNOWN", "MERGEABLE"), checks=(), merge_rc=0):
+GREEN_CHECK = [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+
+
+def hand_setup(tmp_path, *, mergeable=("UNKNOWN", "MERGEABLE"), checks=tuple(GREEN_CHECK), merge_rc=0,
+               pushed="2026-12-20T00:00:00Z", on_view=None):
     run = attempt_run(tmp_path)
     (run / "reviews_merge.jsonl").write_text(merge_row("m1", H1) + "\n" + merge_row("m2", H2, verdict="defect") + "\n")
     seq = list(mergeable)
@@ -625,15 +717,23 @@ def hand_setup(tmp_path, *, mergeable=("UNKNOWN", "MERGEABLE"), checks=(), merge
         if args[:2] == ["pr", "list"]:
             return [{"number": 3, "headRefName": "agora/junior/L1-m1"}, {"number": 4, "headRefName": "agora/junior/L1-m2"},
                     {"number": 5, "headRefName": "agora/junior/L2-m1"}]
-        if args[:2] == ["pr", "view"] and "mergeable,headRefOid,statusCheckRollup" in args:
+        if args[:2] == ["pr", "view"] and args[-1].startswith("mergeable,headRefOid,statusCheckRollup"):
+            if on_view:
+                on_view(run)
             m = seq.pop(0) if len(seq) > 1 else seq[0]
-            return {"mergeable": m, "headRefOid": H1 if args[2] == "3" else H2, "statusCheckRollup": list(checks)}
+            return {"mergeable": m, "headRefOid": H1 if args[2] == "3" else H2, "statusCheckRollup": list(checks),
+                    "commits": [{"committedDate": pushed}]}
         if args[:2] == ["pr", "merge"]:
             return (merge_rc, "", "blocked" if merge_rc else "")
         if args[:2] == ["pr", "view"]:
             return {"state": "MERGED", "mergeCommit": {"oid": "d" * 40}}
         raise AssertionError(args)
     return run, FakeGh(handler)
+
+
+def hand(run, gh, tmp_path, out, **kw):
+    return hand_merge.merge_all("own/proj", run, gh, AUTH, now=lambda: T0, sleep=lambda s: None,
+                                log_file=tmp_path / "hm.jsonl", out=out.append, **kw)
 
 
 def test_hand_merge_merges_only_ok_rows_for_the_head(tmp_path):
@@ -648,12 +748,40 @@ def test_hand_merge_merges_only_ok_rows_for_the_head(tmp_path):
     assert hand_merge.MERGEABLE_WAIT_S in sleeps and json.loads((tmp_path / "hm.jsonl").read_text())["pr"] == 3
     run2, gh2 = hand_setup(tmp_path / "b", checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}])
     out.clear()
-    assert hand_merge.merge_all("own/proj", run2, gh2, AUTH, now=lambda: T0, sleep=sleeps.append,
-                                log_file=tmp_path / "hm2.jsonl", out=out.append) == []
-    assert "checks not all finished and green" in out[0]
+    assert hand(run2, gh2, tmp_path, out) == [] and "checks not all finished and green" in out[0]
     with pytest.raises(ValueError):
         hand_merge.merge_all("own/proj", run2, gh2, AUTH, now=lambda: T0, sleep=sleeps.append,
                              log_file=tmp_path / "x", method="force")
+
+
+def test_hand_merge_reads_the_merge_rows_again_just_before_each_merge(tmp_path):
+    def defect_meanwhile(run):
+        with (run / "reviews_merge.jsonl").open("a") as fh:
+            fh.write(merge_row("m1", H1, verdict="defect") + "\n")
+    run, gh = hand_setup(tmp_path, on_view=defect_meanwhile)
+    out: list = []
+    assert hand(run, gh, tmp_path, out) == [] and "no ok merge row" in out[0]
+    assert not any(c[:2] == ["pr", "merge"] for c in gh.calls)
+
+
+def test_hand_merge_of_a_pr_without_checks_needs_the_owner_policy_and_the_grace(tmp_path):
+    out: list = []
+    run, gh = hand_setup(tmp_path / "a", checks=())
+    assert hand(run, gh, tmp_path, out) == [] and "does not list this repository" in out[0]
+    listed = policy.parse_policy({"no_ci_repos": [{"repo": "own/proj", "approved_by": "owner",
+                                                   "approved_at": "2026-12-25T18:00:00+00:00",
+                                                   "until": "2099-01-01T00:00:00+00:00"}]})
+    run, gh = hand_setup(tmp_path / "b", checks=(), pushed=jl.iso_utc(T0 - dt.timedelta(minutes=10)).replace("+00:00", "Z"))
+    out.clear()
+    assert hand(run, gh, tmp_path, out, policy=listed) == [] and "grace" in out[0]
+    run, gh = hand_setup(tmp_path / "c", checks=())
+    assert [d["pr"] for d in hand(run, gh, tmp_path, out, policy=listed)] == [3]
+    other_run = policy.parse_policy({"no_ci_repos": [{"repo": "own/proj", "approved_by": "owner", "runs": ["junior_loop_L9"],
+                                                      "approved_at": "2026-12-25T18:00:00+00:00",
+                                                      "until": "2099-01-01T00:00:00+00:00"}]})
+    run, gh = hand_setup(tmp_path / "d", checks=())
+    out.clear()
+    assert hand(run, gh, tmp_path, out, policy=other_run) == [] and "does not list" in out[0]
 
 
 def test_hand_merge_refuses_on_stop_merging(tmp_path):
@@ -666,18 +794,32 @@ def test_hand_merge_refuses_on_stop_merging(tmp_path):
 
 # ------------------------------------------------------------------ known failures
 
-KNOWN = policy.parse_policy({"known_failures": [{"repo": "own/qc", "check": "Nightly roadmap PR", "approved_by": "owner",
-                                                 "approved_at": "2026-12-26T17:40:00+00:00"}]})
+KNOWN_ROW = {"repo": "own/qc", "workflow": ".github/workflows/nightly.yml", "check": "roadmap-pr", "approved_by": "owner",
+             "approved_at": "2026-12-26T17:40:00+00:00", "until": "2099-01-01T00:00:00+00:00"}
+KNOWN = policy.parse_policy({"known_failures": [KNOWN_ROW]})
 
 
-def stop_setup(tmp_path, failed=("Nightly roadmap PR",), text=None):
+def stop_setup(tmp_path, failed=("roadmap-pr",), text=None, *, workflow=".github/workflows/nightly.yml", running=()):
     run = attempt_run(tmp_path)
     (run / "prs").mkdir()
     (run / "prs" / "m1.json").write_text(json.dumps({"task_id": "m1", "repo": "own/qc", "merge_commit": "d" * 40}))
     (run / "STOP_MERGING").write_text(text or "2026-12-26T17:00:00+00:00: the merge commit of ['m1'] fails CI on the "
                                               "default branch.\n")
-    runs = [{"name": n, "conclusion": "failure"} for n in failed] + [{"name": "tests", "conclusion": "success"}]
-    return run, FakeGh(lambda args: {"check_runs": runs})
+
+    def check(name, status, concl, run_id):
+        return {"name": name, "status": status, "conclusion": concl,
+                "details_url": f"https://github.com/own/qc/actions/runs/{run_id}/job/1"}
+    runs = [check(n, "completed", "failure", 50) for n in failed] + [check("tests", "completed", "success", 60)]
+    runs += [check(n, "in_progress", None, 70) for n in running]
+    workflows = {"50": {"path": workflow, "name": "Nightly"}, "60": {"path": ".github/workflows/ci.yml"},
+                 "70": {"path": ".github/workflows/ci.yml", "name": "CI"}}
+
+    def handler(args):
+        if "/actions/runs/" in args[1]:
+            rid = args[1].rsplit("/", 1)[1]
+            return workflows[rid] if rid in workflows else (1, "", "HTTP 404")
+        return {"check_runs": runs}
+    return run, FakeGh(handler)
 
 
 def test_known_failure_stop_lifts_only_known_failures(tmp_path):
@@ -688,15 +830,26 @@ def test_known_failure_stop_lifts_only_known_failures(tmp_path):
     assert res[run.name]["lifted"] and not (run / "STOP_MERGING").exists()
     assert [c[:2] for c in calls] == [["ack", "kill-override"], ["resume", "--run-dir"]]
     assert list((tmp_path / "kf").glob("STOP_MERGING_*.lifted"))
-    # the default (empty) policy never lifts; an unknown failure, another kind of stop or no failure keeps it
-    for pol, kw in ((policy.EMPTY, {}), (KNOWN, {"failed": ("Nightly roadmap PR", "tests-2")}),
-                    (KNOWN, {"text": "kill criterion 3 crossed"}), (KNOWN, {"failed": ()})):
-        r, g = stop_setup(tmp_path / str(len(calls)) / str(id(kw)), **kw)
-        assert not known_failures.run_once([r], pol, g, AUTH, T0, sup, tmp_path / "kf")[r.name]["lifted"]
-        assert (r / "STOP_MERGING").exists()
+    # the default (empty) policy never lifts; an unknown failure, the same job name in another workflow, an unknown
+    # check still running, another kind of stop, no failure, or an ended entry keep it
+    ended = policy.parse_policy({"known_failures": [{**KNOWN_ROW, "until": "2026-12-26T18:00:00+00:00"}]})
+    for i, (pol, kw, why) in enumerate((
+            (policy.EMPTY, {}, "not known"), (KNOWN, {"failed": ("roadmap-pr", "tests-2")}, "not known"),
+            (KNOWN, {"workflow": ".github/workflows/other.yml"}, "not known"),
+            (KNOWN, {"running": ("slow-tests",)}, "running checks not known"),
+            (KNOWN, {"text": "kill criterion 3 crossed"}, "another kind"), (KNOWN, {"failed": ()}, "none failed"),
+            (ended, {}, "not known"))):
+        r, g = stop_setup(tmp_path / f"case{i}", **kw)
+        res = known_failures.run_once([r], pol, g, AUTH, T0 + dt.timedelta(days=1), sup, tmp_path / "kf")[r.name]
+        assert not res["lifted"] and why in res["why"] and (r / "STOP_MERGING").exists(), (i, res)
     r, _ = stop_setup(tmp_path / "unread")
     assert not known_failures.run_once([r], KNOWN, FakeGh(lambda a: (1, "", "x")), AUTH, T0, sup, tmp_path / "kf")[
         r.name]["lifted"]
+    r2, g2 = stop_setup(tmp_path / "noworkflow")
+    g2.handler = lambda args: (1, "", "HTTP 404") if "/actions/runs/" in args[1] else {"check_runs": [
+        {"name": "roadmap-pr", "status": "completed", "conclusion": "failure",
+         "details_url": "https://github.com/own/qc/actions/runs/50/job/1"}]}
+    assert not known_failures.run_once([r2], KNOWN, g2, AUTH, T0, sup, tmp_path / "kf")[r2.name]["lifted"]
     (r / "STOP_MERGING").unlink()
     assert known_failures.run_once([r], KNOWN, gh, AUTH, T0, sup, tmp_path / "kf")[r.name] == {
         "lifted": False, "why": "no STOP_MERGING"}
@@ -785,8 +938,7 @@ def test_cli_frontier_hand_and_known(tmp_path, monkeypatch, capsys):
     srun, sgh = stop_setup(tmp_path / "k")
     monkeypatch.setattr(cli, "Gh", lambda: sgh)
     pol = tmp_path / "policy.json"
-    pol.write_text(json.dumps({"known_failures": [{"repo": "own/qc", "check": "Nightly roadmap PR", "approved_by": "o",
-                                                   "approved_at": "2026-12-26T17:40:00+00:00"}]}))
+    pol.write_text(json.dumps({"known_failures": [KNOWN_ROW]}))
     fake_sup = tmp_path / "sup.sh"
     fake_sup.write_text("#!/bin/sh\nexit 0\n")
     fake_sup.chmod(0o755)
@@ -834,3 +986,19 @@ def test_new_public_files_hold_no_machine_path_or_email():
             text = f.read_text()
             assert "/home/" not in text and "/mnt/" not in text and "disk-socrateai" not in text, f
             assert not email.search(text), f
+
+
+def test_strict_tool_counts_merge_reviewed_refusals_and_shares_one_locked_state_per_repo(tmp_path):
+    run = strict_run(tmp_path)
+    (run / "reviews_merge.jsonl").write_text(merge_row("m1", H2) + "\n" + merge_row("m2", H1) + "\n")
+    rows = [{"task_id": "m1", "head_sha": H2, "decision": "refused"}] * 3 + [{"task_id": "m1", "head_sha": H1,
+                                                                               "decision": "refused"}]
+    (run / "merges.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows) + "not json\n")
+    assert strict_updates.refusals(run, "m1", H2) == 3 and strict_updates.refusals(run, "m2", H1) == 0
+    logs: list = []
+    gh = strict_gh(tmp_path)
+    out = strict_updates.run_tool(gh, ["own/proj"], [run], AUTH, T0, tmp_path / "su", logs.append, harness_src=None)
+    assert out["own/proj"]["action"] == "updated" and "refused 3 times" in out["own/proj"]["why"]
+    state_f, lock_f = strict_updates.state_paths(tmp_path / "su", "own/proj")
+    assert json.loads(state_f.read_text())["pr"] == 6 and lock_f.exists()
+    assert strict_updates.refusals(tmp_path / "nowhere", "m1", H2) == 0

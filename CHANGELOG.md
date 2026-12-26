@@ -20,8 +20,8 @@ a run frozen or registered before v1.0.0 keeps its behaviour on this harness (go
   changed lines are unchanged; merge rows for validated frontier patches; a hand merge for no-CI repositories that
   refuses while `STOP_MERGING` exists; the lift of a stop caused only by failures of the owner policy's allow-list
   (empty by default). The owner's authorisation is an option with an end date.
-- **Owner policy file** (`control_center.policy`): `no_ci_repos` and `known_failures`, each entry with who approved
-  it and when.
+- **Owner policy file** (`control_center.policy`): `no_ci_repos` and `known_failures` (by workflow and job), each
+  entry with who approved it, when and until when, optionally for named runs.
 - **Runner** `update-branch` sub-command, planned by the supervisor with the setting `strict_update_repos`.
 - Docs: `docs/junior_pr_loops/IMPROVEMENTS_NEXT.md` (twelve lessons of loops 1 and 2, with evidence and the next
   fix or experiment) and `docs/junior_pr_loops/JUNIOR_MODE_T4.md` (a proposal for a continuous junior mode on the
@@ -30,11 +30,14 @@ a run frozen or registered before v1.0.0 keeps its behaviour on this harness (go
 ### Changed (behind settings, off by default)
 - `freeze --loop-size N`: a loop of 20 to 100 main tasks keeps the shape `loop` (loop 2 has 50).
 - Switch `fewshot_guide_cut`: a few-shot guide longer than 1,500 characters is shown cut instead of left out.
-- Kill criterion 4: `collect --kill4-preexisting` (a failure already present on the merge commit's first parent is
-  recorded, not a break) and `--kill4-rerun` (one re-run of the failed jobs before `STOP_MERGING`, owner decision
-  (e) of PREREG_LOOP2); `merge-reviewed --kill4-preexisting` reads the default branch the same way.
+- Kill criterion 4: `collect --kill4-preexisting` (a failure of the same workflow and job already present on the
+  merge commit's first parent is recorded, not a break) and `--kill4-rerun` (one re-run of the failed jobs before
+  `STOP_MERGING`, followed by check identity; only a SUCCESS re-run passes; 180 minutes from the first failed
+  reading at most; owner decision (e) of PREREG_LOOP2); `merge-reviewed --kill4-preexisting` reads the default
+  branch the same way, only when its head is one of the run's own merge commits.
 - `merge-reviewed --owner-policy`: a PR of an owner-listed no-CI repository with no check at all is merged on its
-  `ok` merge row and passing sandbox gates, after a 30-minute grace.
+  `ok` merge row and passing sandbox gates, 30 minutes after its head was pushed, unless the repository shows CI
+  for PRs.
 
 ### Fixed
 - The diff comparison of the live strict-branch updater and frontier-row tools dropped every line starting with

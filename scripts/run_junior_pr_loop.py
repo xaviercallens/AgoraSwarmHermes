@@ -2117,6 +2117,45 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
 # --------------------------------------------------------------------------- merge (frontier session only)
 
+NO_CI_EVENTS = ("schedule", "workflow_dispatch", "repository_dispatch")  # workflow runs that are not CI of a push or PR
+
+
+def repo_ci_evidence(repo: str, branch: str, pr_number: int) -> str | None:
+    """v1.0.0 (owner policy ``no_ci_repos``): evidence that the repository does run CI for PRs, or None.  Evidence: a
+    check on one of its recent PRs (other than this one), or a check on the default branch's head that comes from
+    another app or from a workflow run of a push or pull-request event.  An unreadable answer is evidence."""
+    prs = gh_json(["pr", "list", "-R", repo, "--state", "all", "--limit", "20", "--json", "number,statusCheckRollup"])
+    if not isinstance(prs, list):
+        return "its recent PRs cannot be read"
+    for p in prs:
+        if isinstance(p, dict) and int(p.get("number") or 0) != pr_number and p.get("statusCheckRollup"):
+            return f"PR #{p.get('number')} has checks"
+    items = commit_check_items(repo, branch)
+    if isinstance(items, dict):
+        return f"the checks of {branch} cannot be read"
+    for item in items:
+        job = jl.actions_job(item)
+        if job is None:
+            return f"{branch} has the check {jl.check_name(item)!r} of another app"
+        info = gh_json(["api", f"repos/{repo}/actions/runs/{job[0]}"])
+        event = info.get("event") if isinstance(info, dict) else None
+        if event not in NO_CI_EVENTS:
+            return f"{branch} has the check {jl.check_name(item)!r} of a workflow run on {event or 'an unreadable event'}"
+    return None
+
+
+def no_ci_allowed(policy: Any, t: jl.Task, rec: dict[str, Any], cache: dict[str, Any], run_name: str) -> bool:
+    """The owner policy lists the repository for this run and now, and the repository shows no CI for PRs."""
+    if not policy.allows_no_ci(t.repo, now=now(), run=run_name):
+        return False
+    key = ("no_ci_evidence", t.repo)
+    if key not in cache:
+        cache[key] = repo_ci_evidence(t.repo, t.base_branch, int(rec.get("pr_number") or 0))
+        if cache[key]:
+            log(f"{t.repo}: listed as a no-CI repository, but {cache[key]}: CI is waited for as usual")
+    return cache[key] is None
+
+
 def append_merge_row(loop: Loop, row: dict[str, Any]) -> None:
     path = loop.run_dir / "merges.jsonl"
     rows = read_jsonl(path)
@@ -2188,7 +2227,7 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
                 repo_has_ci=cache["has_ci"], gates_passed=bool(draw and draw.get("passed")), now=now(),
                 include_frontier=args.include_frontier_patches, include_dryrun=args.include_dryrun,
                 prefer_method=args.prefer_method, base_update=base_update_evidence(t, rec, pr) if moved else None,
-                no_ci_approved=policy.allows_no_ci(t.repo))
+                no_ci_approved=no_ci_allowed(policy, t, rec, cache, loop.run_dir.name))
         if st["outcome"] != rec.get("producer"):
             decision["reasons"].append("loop_outcome_differs_from_the_pr_record")
         base_ci = cache["base"][t.base_branch]
@@ -2237,6 +2276,20 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
     return jl.EXIT_OK
 
 
+def update_state_dir(args: argparse.Namespace, run_dir: Path) -> Path:
+    """The folder of the per-repository state files of the branch updates, shared with the stand-alone
+    ``control_center.py strict-branch-updater``: ``--update-state-dir``, else ``$AGORA_CONTROL_DIR``, else the control
+    root of the standard layout ``<root>/verified_runs/<run>``; ``<root>/maintenance/strict_branch_updater``."""
+    if args.update_state_dir:
+        return Path(args.update_state_dir)
+    root = os.environ.get("AGORA_CONTROL_DIR")
+    if root:
+        return Path(root) / "maintenance" / "strict_branch_updater"
+    if run_dir.resolve().parent.name == "verified_runs":
+        return run_dir.resolve().parent.parent / "maintenance" / "strict_branch_updater"
+    raise Refused("update-branch: give --update-state-dir (or AGORA_CONTROL_DIR): the run is not under verified_runs/")
+
+
 def cmd_update_branch(args: argparse.Namespace) -> int:
     """v1.0.0 (the supervisor plans it with ``strict_update_repos``): on each repository of ``--repos`` that requires
     up-to-date branches, one GitHub "Update branch" at a time for this run's loop PRs whose latest merge row is
@@ -2258,7 +2311,7 @@ def cmd_update_branch(args: argparse.Namespace) -> int:
         log(f"dry run: would check {repos} (nothing updated, nothing written)")
         return jl.EXIT_OK
     gh = Gh(runner=lambda argv, **kw: run(argv, timeout=120))
-    out = strict_updates.run_tool(gh, repos, [loop.run_dir], None, now(), loop.run_dir / "update_branch_state.json",
+    out = strict_updates.run_tool(gh, repos, [loop.run_dir], None, now(), update_state_dir(args, loop.run_dir),
                                   lambda m: log(jl.redact_public(m, loop.roots())), harness_src=None)
     with (loop.run_dir / "update_branch.jsonl").open("a") as fh:
         for repo, res in out.items():
@@ -2652,6 +2705,9 @@ def build_parser() -> argparse.ArgumentParser:
     common(ub)
     ub.add_argument("--repos", required=True,
                     help="v1.0.0: comma-separated owner/name of the repositories that require up-to-date branches")
+    ub.add_argument("--update-state-dir", default=None,
+                    help="folder of the per-repository state files, shared with control_center.py "
+                         "strict-branch-updater (default: <control root>/maintenance/strict_branch_updater)")
     g = sub.add_parser("gain")
     g.add_argument("--previous", required=True, help="sealed receipt of the earlier loop")
     g.add_argument("--current", required=True, help="sealed receipt of the later loop")

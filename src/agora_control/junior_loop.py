@@ -3107,6 +3107,22 @@ def base_update_check(*, recorded_head: str, pr_head: str, chain: Sequence[Mappi
             "commits": commits}
 
 
+def minutes_since_push(record: Mapping[str, Any] | None, pr: Mapping[str, Any], now: dt.datetime) -> float:
+    """Minutes since the PR's current head was pushed: from the later of its opening and its newest commit (an
+    "Update branch" makes a new head).  -1 when neither can be read, so that no grace is ever taken as over."""
+    times = []
+    try:
+        times.append(parse_utc(str((record or {}).get("opened_at"))))
+    except ValueError:
+        pass
+    for c in pr.get("commits") or []:
+        try:
+            times.append(parse_github_time(str(c["committedDate"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return (now - max(times)).total_seconds() / 60 if times else -1.0
+
+
 def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[str, Any],  # noqa: C901, PLR0912, PLR0915
                    review: MergeReview | None, repo_info: Mapping[str, Any], repo_has_ci: bool,
                    gates_passed: bool, now: dt.datetime, include_frontier: bool = False,
@@ -3115,10 +3131,11 @@ def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[
     """May the frontier session merge this loop PR?  Every condition must hold; each failed one
     is named in ``reasons``.  The runner's other commands never merge: only ``merge-reviewed`` asks.
 
-    ``no_ci_approved`` (v1.0.0; the repository is in the owner policy's ``no_ci_repos``): a PR on which CI
-    reported no check at all is merged on its ``ok`` merge row and its passing sandbox gates (basis
-    ``owner_no_ci``), once ``NO_CI_GRACE_MINUTES`` have passed since it was opened, instead of being refused
-    ``ci_has_reported_no_check_yet``.  A PR with any check keeps every CI rule.
+    ``no_ci_approved`` (v1.0.0; the repository is in the owner policy's ``no_ci_repos`` and shows no CI for PRs): a
+    PR on which CI reported no check at all is merged on its ``ok`` merge row and its passing sandbox gates (basis
+    ``owner_no_ci``), once ``NO_CI_GRACE_MINUTES`` have passed since its current head was pushed
+    (``minutes_since_push``), instead of being refused ``ci_has_reported_no_check_yet``.  A PR with any check keeps
+    every CI rule.
 
     A PR head that is not the recorded one is accepted only with a ``base_update_check`` that is ok for this
     very head (an "Update branch" merge that leaves the diff unchanged).  The merge review, the CI and
@@ -3181,11 +3198,7 @@ def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[
     basis = "ci"
     if ci["total"] == 0:
         if repo_has_ci and no_ci_approved:
-            opened = record.get("opened_at")
-            try:
-                age = (now - parse_utc(str(opened))).total_seconds() / 60
-            except ValueError:
-                age = -1.0
+            age = minutes_since_push(record, pr, now)
             if not gates_passed:
                 reasons.append("no_ci_and_no_passing_sandbox_record")
             elif age < NO_CI_GRACE_MINUTES:
