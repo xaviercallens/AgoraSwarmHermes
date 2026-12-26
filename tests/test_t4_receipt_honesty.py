@@ -59,7 +59,12 @@ def _dream(ctrl: Path) -> Path:
 
 
 def _paths(tmp_path: Path) -> tuple[AgoraPaths, Path]:
+    """Control root with dream datasets and an explicit QuantumComputing shard repo, so no host path is searched."""
     ctrl = tmp_path / "ctrl"
+    shards = ctrl / "qrepo" / "solvers" / "quantumlm_loop" / "shards"
+    shards.mkdir(parents=True)
+    q_row = {"chosen_code": "qc = QuantumCircuit(2)\nqc.h(0)\nqc.cx(0, 1)", "rejected_turn1_code": "qc = QuantumCircuit(2)\nqc.x(0)"}
+    (shards / "wave1_amendment_q1_2turn_cpu.jsonl").write_text(json.dumps(q_row) + "\n", encoding="utf-8")
     return AgoraPaths.resolve(control_root=ctrl), _dream(ctrl)
 
 
@@ -103,7 +108,7 @@ def test_20_dec_replay_admitted_t4_without_cuda_torch_is_not_run(tmp_path: Path)
     """The 20 Dec watcher run: nvidia-smi admits the T4, the interpreter has no CUDA torch, CUDA is required."""
     paths, dream = _paths(tmp_path)
     rep = t4.execute_free_t4_training(
-        paths=paths, dream_dir=dream, job_filter="quantumlm", steps=4, require_cuda=True, nvidia_smi_runner=lambda: FREE_T4
+        paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="quantumlm", steps=4, require_cuda=True, nvidia_smi_runner=lambda: FREE_T4
     )
     assert rep.status == "not_run" and rep.exit_code == 2
     assert rep.execution_backend == "none" and rep.jobs_executed == ()
@@ -116,7 +121,7 @@ def test_20_dec_replay_admitted_t4_without_cuda_torch_is_not_run(tmp_path: Path)
 def test_cpu_fallback_never_gives_cuda_t4_or_pass(tmp_path: Path, smi: str | None) -> None:
     paths, dream = _paths(tmp_path)
     rep = t4.execute_free_t4_training(
-        paths=paths, dream_dir=dream, job_filter="all", steps=3, require_cuda=False, nvidia_smi_runner=lambda: smi
+        paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="all", steps=3, require_cuda=False, nvidia_smi_runner=lambda: smi
     )
     assert rep.status == "not_run" and rep.exit_code == 2
     assert rep.execution_backend == "cpu_fallback"
@@ -127,7 +132,7 @@ def test_cpu_fallback_never_gives_cuda_t4_or_pass(tmp_path: Path, smi: str | Non
         assert m["initial_loss"] is None and m["final_loss"] is None, "CPU losses are null, never constants"
         assert m["leakage_frobenius_after_p0"] is None and m["adapter_frobenius_norm"] is None
         assert m["p0_selfcheck_16x16"]["scope"].startswith("synthetic 16x16")
-        assert m["peak_cuda_allocated_mib"] == 0.0 and m["checkpoint_file"] is None
+        assert m["peak_cuda_allocated_mib"] is None and m["checkpoint_file"] is None
         assert job["trained_params"] == 0 and job["model_loaded"] is None and job["quantization_applied"] == "none"
     saved = json.loads(Path(rep.receipt_path).read_text(encoding="utf-8"))
     assert saved["status"] == "not_run" and saved["execution_backend"] == "cpu_fallback"
@@ -138,14 +143,14 @@ def test_cuda_label_needs_backend_and_peak_even_when_cuda_was_preflighted(tmp_pa
     paths, dream = _paths(tmp_path)
     _fake_cuda(monkeypatch, peak=0.0)
     rep = t4.execute_free_t4_training(
-        paths=paths, dream_dir=dream, job_filter="jepa_x", steps=2, require_cuda=True, nvidia_smi_runner=lambda: FREE_T4
+        paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="jepa_x", steps=2, require_cuda=True, nvidia_smi_runner=lambda: FREE_T4
     )
     assert rep.status == "not_run" and rep.exit_code == 2 and rep.execution_backend == "cpu_fallback"
     assert "although CUDA was required" in rep.reason
 
     _fake_cuda(monkeypatch, backend="pytorch_cuda_cpu_fallback")
     rep2 = t4.execute_free_t4_training(
-        paths=paths, dream_dir=dream, job_filter="jepa_x", steps=2, require_cuda=True, nvidia_smi_runner=lambda: FREE_T4
+        paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="jepa_x", steps=2, require_cuda=True, nvidia_smi_runner=lambda: FREE_T4
     )
     assert rep2.status == "not_run" and rep2.execution_backend == "cpu_fallback"
 
@@ -162,7 +167,7 @@ def test_real_cuda_run_passes_with_honest_fields(tmp_path: Path, monkeypatch: py
     paths, dream = _paths(tmp_path)
     calls = _fake_cuda(monkeypatch)
     rep = t4.execute_free_t4_training(
-        paths=paths, dream_dir=dream, job_filter="all", steps=5, require_cuda=True, nvidia_smi_runner=lambda: FREE_T4,
+        paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="all", steps=5, require_cuda=True, nvidia_smi_runner=lambda: FREE_T4,
         vram_sample_interval_s=0.01,
     )
     assert rep.status == "pass" and rep.exit_code == 0 and rep.execution_backend == "cuda_t4"
@@ -170,7 +175,7 @@ def test_real_cuda_run_passes_with_honest_fields(tmp_path: Path, monkeypatch: py
     assert "No base model loaded; ratchet not evaluated." in rep.reason
     assert "PROMOTED" not in rep.reason and "ratchet passed" not in rep.reason.lower()
     assert rep.ratchet_status == "not_evaluated" and rep.job_kind == t4.T4_JOB_KIND
-    plan = {s.job_id: s for s in t4.build_free_t4_execution_plan(paths=paths, dream_dir=dream)}
+    plan = {s.job_id: s for s in t4.build_free_t4_execution_plan(paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo")}
     for job in rep.jobs_executed:
         assert job["model_declared"] == plan[job["job_id"]].model_declared
         assert job["model_loaded"] is None and job["quantization_applied"] == "none"
@@ -182,9 +187,11 @@ def test_real_cuda_run_passes_with_honest_fields(tmp_path: Path, monkeypatch: py
         assert job["wall_seconds"] >= 0 and job["started_utc"] <= job["ended_utc"]
         ckpt = job["metrics"]["checkpoint_file"]
         assert not ckpt.startswith("/") and ckpt.startswith("t4_checkpoints/"), "checkpoints are recorded relative to nightly/"
+        assert "grpo_advantage_max" not in job["metrics"], "no metric computed from literal rewards"
+        assert job["device_label"] == "cuda_t4"
         for data in job["training_data"]:
             if data["sha256"] is not None:
-                src = dream / data["file"]
+                src = next(p for p in (dream / data["file"], paths.control_root / "qrepo" / "solvers" / "quantumlm_loop" / "shards" / data["file"]) if p.is_file())
                 assert data["sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
                 assert "/" not in data["file"], "only the basename of a training file is recorded"
     saved = json.loads(Path(rep.receipt_path).read_text(encoding="utf-8"))
@@ -203,7 +210,7 @@ def test_cuda_run_that_breaks_its_checks_fails(tmp_path: Path, monkeypatch: pyte
     _fake_cuda(monkeypatch, leakage=leakage)
     readings = iter([FREE_T4])  # admission sees a free T4, every later sample sees `smi`
     rep = t4.execute_free_t4_training(
-        paths=paths, dream_dir=dream, job_filter="gwen", steps=2, require_cuda=True,
+        paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="gwen", steps=2, require_cuda=True,
         nvidia_smi_runner=lambda: next(readings, smi), vram_sample_interval_s=0.01,
     )
     assert rep.status == "fail" and rep.exit_code == 1 and rep.execution_backend == "cuda_t4"
@@ -216,7 +223,7 @@ def test_cuda_run_that_breaks_its_checks_fails(tmp_path: Path, monkeypatch: pyte
 def test_job_ids_and_checkpoint_dirs_carry_no_model_size(tmp_path: Path) -> None:
     paths, dream = _paths(tmp_path)
     (dream / "lora_sft_biolm.jsonl").write_text("{}\n", encoding="utf-8")
-    specs = t4.build_free_t4_execution_plan(paths=paths, dream_dir=dream, job_filter="all")
+    specs = t4.build_free_t4_execution_plan(paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="all")
     assert {s.target_family for s in specs} == {"jepa_x", "gwaya", "gwen", "quantumlm", "biolm"}
     for spec in specs:
         assert "p0-proxy" in spec.job_id
@@ -227,7 +234,8 @@ def test_job_ids_and_checkpoint_dirs_carry_no_model_size(tmp_path: Path) -> None
 
 def test_cli_plan_states_what_the_job_is(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     paths, dream = _paths(tmp_path)
-    assert cli_main(["--control-root", str(paths.control_root), "t4-exec", "--mode", "plan", "--job", "gwaya", "--dream-dir", str(dream)]) == 0
+    assert cli_main(["--control-root", str(paths.control_root), "t4-exec", "--mode", "plan", "--job", "gwaya", "--dream-dir", str(dream),
+                     "--quantum-repo", str(paths.control_root / "qrepo")]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["job_kind"] == t4.T4_JOB_KIND and "No base model is loaded" in out["job_description"]
     assert out["jobs"][0]["model_declared"] == "Qwen/Qwen2.5-Coder-3B-Instruct" and "base_model" not in out["jobs"][0]
@@ -239,7 +247,7 @@ def test_cli_plan_states_what_the_job_is(tmp_path: Path, capsys: pytest.CaptureF
 def test_no_literal_ratchet_or_constant_loss_in_t4_exec() -> None:
     src = inspect.getsource(t4)
     assert "evaluate_5gate_ratchet" not in src and "CandidateEvalMetrics" not in src
-    for literal in ("0.636", "0.818", "0.915", "rankme=86", "0.813262"):
+    for literal in ("0.636", "0.818", "0.915", "rankme=86", "0.813262", "grpo_advantage_max", "-0.5]"):
         assert literal not in src, literal
 
     launcher = Path(__file__).resolve().parents[1] / "scripts" / "launch_dream_lora_rl_training.py"
@@ -270,7 +278,7 @@ def test_launcher_dry_verify_reports_ratchet_not_evaluated(tmp_path: Path) -> No
 def test_receipts_are_new_files_and_never_overwritten(tmp_path: Path) -> None:
     paths, dream = _paths(tmp_path)
     reps = [
-        t4.execute_free_t4_training(paths=paths, dream_dir=dream, job_filter="jepa_x", steps=2, require_cuda=False, nvidia_smi_runner=lambda: None)
+        t4.execute_free_t4_training(paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="jepa_x", steps=2, require_cuda=False, nvidia_smi_runner=lambda: None)
         for _ in range(2)
     ]
     first = Path(reps[0].receipt_path)
@@ -297,7 +305,7 @@ def test_skipped_jobs_are_listed_and_not_called_all_passed(tmp_path: Path, monke
     (dream / "rl_grpo_verifier_groups.jsonl").write_text(json.dumps(only_negatives) + "\n", encoding="utf-8")
     _fake_cuda(monkeypatch)
     rep = t4.execute_free_t4_training(
-        paths=paths, dream_dir=dream, job_filter="all", steps=2, require_cuda=True, nvidia_smi_runner=lambda: FREE_T4,
+        paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="all", steps=2, require_cuda=True, nvidia_smi_runner=lambda: FREE_T4,
         vram_sample_interval_s=0.01,
     )
     saved = json.loads(Path(rep.receipt_path).read_text(encoding="utf-8"))
@@ -305,6 +313,9 @@ def test_skipped_jobs_are_listed_and_not_called_all_passed(tmp_path: Path, monke
     assert skipped["dream-job-1-jepa-x-p0-proxy-grpo"] == "0 positive examples in the rows"
     assert "dream-job-3-gwen-p0-proxy-last-resort" in skipped
     assert "Skipped:" in rep.reason and "All requested" not in rep.reason
+    # a partial `--job all` is not a pass, and the CLI report lists the skips
+    assert rep.status == "fail" and rep.exit_code == 1 and rep.reason.startswith("Partial run: 2 of 4")
+    assert {s["job_id"] for s in rep.jobs_skipped} == set(skipped)
 
 
 # 5. Building blocks --------------------------------------------------------------------------------------------
@@ -384,3 +395,135 @@ def test_quantum_stage3_cpu_pass_never_lets_a_cuda_required_run_skip_as_pass(tmp
         work_dir=work, require_cuda=True, steps=20, skip_if_unchanged=True, nvidia_smi_runner=lambda: FREE_T4
     )
     assert cuda["status"] == "not_run" and cuda["exit_code"] == 2 and not cuda.get("training_skipped")
+
+
+
+# 7. Review of PR #55: skips, crashes, stale locks, device names ---------------------------------------------------
+
+
+def _negatives_only_jepa(dream: Path) -> None:
+    (dream / "lora_sft_jepa_x.jsonl").write_text("", encoding="utf-8")
+    (dream / "rl_grpo_verifier_groups.jsonl").write_text(json.dumps({"rollouts": [{"completion": "sorry", "reward": -1.0}]}) + "\n", encoding="utf-8")
+
+
+def test_every_job_skipped_says_so_and_is_not_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths, dream = _paths(tmp_path)
+    _negatives_only_jepa(dream)
+    _fake_cuda(monkeypatch)
+    rep = t4.execute_free_t4_training(
+        paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="jepa_x", steps=2,
+        require_cuda=True, nvidia_smi_runner=lambda: FREE_T4, vram_sample_interval_s=0.01,
+    )
+    assert rep.status == "not_run" and rep.exit_code == 2 and rep.execution_backend == "none"
+    assert rep.reason.startswith("No job ran: every requested job was skipped.") and "0 positive examples" in rep.reason
+    assert "although CUDA was required" not in rep.reason
+    assert json.loads(Path(rep.receipt_path).read_text(encoding="utf-8"))["jobs_skipped"][0]["job_id"] == "dream-job-1-jepa-x-p0-proxy-grpo"
+
+
+def test_a_crashing_job_still_leaves_a_receipt_and_releases_the_lease(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths, dream = _paths(tmp_path)
+    _fake_cuda(monkeypatch)
+    good_step = t4._run_cuda_proxy_step
+
+    def crash_on_gwen(torch: Any, spec: t4.T4TrainingJobSpec, *a: Any, **k: Any) -> dict[str, Any]:
+        if spec.target_family == "gwen":
+            raise RuntimeError(f"CUDA out of memory (simulated) in {Path.home()}/x")
+        return good_step(torch, spec, *a, **k)
+
+    monkeypatch.setattr(t4, "_run_cuda_proxy_step", crash_on_gwen)
+    rep = t4.execute_free_t4_training(
+        paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="all", steps=2,
+        require_cuda=True, nvidia_smi_runner=lambda: FREE_T4, vram_sample_interval_s=0.01,
+    )
+    assert rep.status == "error" and rep.exit_code == 1 and "RuntimeError" in rep.reason
+    saved = json.loads(Path(rep.receipt_path).read_text(encoding="utf-8"))
+    assert saved["status"] == "error" and saved["job_error"]["error_type"] == "RuntimeError"
+    assert saved["job_error"]["job_id"] == "dream-job-3-gwen-p0-proxy-last-resort"
+    assert str(Path.home()) not in saved["job_error"]["error_message"]
+    assert [j["job_id"] for j in saved["jobs_executed"]] == ["dream-job-1-jepa-x-p0-proxy-grpo", "dream-job-2-gwaya-p0-proxy-repair-dpo"]
+    assert saved["jobs_skipped"] == [
+        {"job_id": "dream-job-4-jepa-quantumlm-p0-proxy-ker-v0", "reason": "not started after an error in dream-job-3-gwen-p0-proxy-last-resort"}
+    ]
+    lease_dir = Path(os.environ["AGORA_GPU_LEASE_FILE"]).parent
+    assert not any(p.name.endswith(".agora_pid.lock") for p in lease_dir.glob("*")), "the lease sidecar is released"
+
+    # KeyboardInterrupt / SIGTERM-style exits are not swallowed, and the lease is still released
+    monkeypatch.setattr(t4, "_run_cuda_proxy_step", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        t4.execute_free_t4_training(
+            paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="jepa_x", steps=2,
+            require_cuda=True, nvidia_smi_runner=lambda: FREE_T4, vram_sample_interval_s=0.01,
+        )
+    assert not any(p.name.endswith(".agora_pid.lock") for p in lease_dir.glob("*"))
+
+
+def test_stale_lease_sidecar_is_reclaimed_and_a_held_one_is_a_clean_not_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths, dream = _paths(tmp_path)
+    _fake_cuda(monkeypatch)
+    sidecar = paths.gpu_lease_file.parent / f"{paths.gpu_lease_file.stem}.agora_pid.lock"
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    dead = __import__("subprocess").run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True).stdout.strip()
+    sidecar.write_text(json.dumps({"owner": "agora-t4-exec-all", "pid": int(dead)}), encoding="utf-8")
+    run = lambda: t4.execute_free_t4_training(  # noqa: E731
+        paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="jepa_x", steps=2,
+        require_cuda=True, nvidia_smi_runner=lambda: FREE_T4, vram_sample_interval_s=0.01,
+    )
+    rep = run()
+    assert rep.status == "pass" and not sidecar.exists()
+    assert json.loads(Path(rep.receipt_path).read_text())["gpu_lease"]["reclaimed_stale_lock"] == f"holder pid {dead} is dead"
+
+    # a live holder (this process) or a fresh pid-less sidecar is respected: not_run, no exception, no receipt
+    for content in (json.dumps({"owner": "agora-t4-exec-all", "pid": os.getpid()}), "{}"):
+        sidecar.write_text(content, encoding="utf-8")
+        held = run()
+        assert held.status == "not_run" and held.exit_code == 2 and held.reason.startswith("GPU lease not acquired")
+        assert sidecar.exists() and held.receipt_path == ""
+    # an old pid-less sidecar (holder killed before writing it) is reclaimed
+    os.utime(sidecar, (1, 1))
+    assert run().status == "pass" and not sidecar.exists()
+
+
+def test_lock_without_agora_json_is_never_deleted(tmp_path: Path) -> None:
+    shared = tmp_path / "t4.lock"
+    shared.write_text("", encoding="utf-8")
+    os.utime(shared, (1, 1))
+    assert t4._reclaim_stale_agora_lock(shared, sidecar=False) is None and shared.exists()
+    shared.write_text(json.dumps({"owner": "someone-else", "pid": 999999999}), encoding="utf-8")
+    assert t4._reclaim_stale_agora_lock(shared, sidecar=False) is None and shared.exists()
+    shared.write_text("not json", encoding="utf-8")
+    assert t4._reclaim_stale_agora_lock(shared, sidecar=True) is None and shared.exists()
+    assert t4._reclaim_stale_agora_lock(tmp_path / "missing.lock", sidecar=True) is None
+    assert t4._pid_alive(os.getpid()) is True
+
+
+def test_cuda_on_another_device_is_labelled_with_its_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths, dream = _paths(tmp_path)
+    _fake_cuda(monkeypatch)
+    good_step = t4._run_cuda_proxy_step
+    monkeypatch.setattr(t4, "_run_cuda_proxy_step", lambda *a, **k: good_step(*a, **k) | {"cuda_device_name": "NVIDIA GeForce RTX 2070"})
+    rep = t4.execute_free_t4_training(
+        paths=paths, dream_dir=dream, quantum_repo=paths.control_root / "qrepo", job_filter="jepa_x", steps=2,
+        require_cuda=True, nvidia_smi_runner=lambda: "NVIDIA GeForce RTX 2070, 8192, 8000, 7.5", vram_sample_interval_s=0.01,
+    )
+    assert rep.execution_backend == "cuda:NVIDIA GeForce RTX 2070" and "cuda_t4" not in rep.reason
+    assert t4.job_device_label({"metrics": {"backend": "pytorch_cuda_fp16_t4", "peak_cuda_allocated_mib": 1.0}}) == "cuda:unknown device"
+    assert t4.job_device_label({"metrics": {"backend": "cpu_exact_p0_fallback"}}) == "cpu_fallback"
+
+
+def test_explicit_quantum_repo_is_the_only_place_searched(tmp_path: Path) -> None:
+    assert t4._discover_quantumlm_shards(tmp_path / "empty_qrepo") == ("", "")
+
+
+def test_no_metric_depends_on_literal_rewards(tmp_path: Path) -> None:
+    """Two datasets with different pairs give receipts without any reward-derived metric (review probe_adv)."""
+    for i, pairs in enumerate([[("a b c d", "e f g h")], [("x" * 40, "y" * 5), ("long chosen text here", "short")]]):
+        root = tmp_path / f"g{i}"
+        d = root / "nightly" / "dream_datasets"
+        d.mkdir(parents=True)
+        (d / "rl_dpo_cascade_pairs.jsonl").write_text("".join(json.dumps({"chosen": c, "rejected": r}) + "\n" for c, r in pairs))
+        rep = t4.execute_free_t4_training(
+            paths=AgoraPaths.resolve(control_root=root), dream_dir=d, quantum_repo=tmp_path / "none", job_filter="gwaya",
+            steps=2, require_cuda=False, nvidia_smi_runner=lambda: None,
+        )
+        m = rep.jobs_executed[0]["metrics"]
+        assert "grpo_advantage_max" not in m and m["negative_examples"] == len(pairs) and m["synthetic_negative_added"] is False

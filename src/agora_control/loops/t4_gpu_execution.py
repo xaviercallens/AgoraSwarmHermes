@@ -8,14 +8,17 @@ receipt records `model_loaded: null`.
 
 Honesty and fail-closed rules (audit of 26 Dec 2026):
   1. The device label comes from what ran: `cuda_t4` only when every job ran the torch CUDA backend with a
-     peak CUDA allocation above 0. When CUDA is required and torch CUDA is not usable, nothing runs and the
-     status is `not_run` (exit 2). A CPU fallback (`--allow-cpu-fallback`) is never a `pass`.
+     peak CUDA allocation above 0 on a device whose CUDA name is a Tesla T4 (`cuda:<name>` otherwise). When
+     CUDA is required and torch CUDA is not usable, nothing runs and the status is `not_run` (exit 2). A CPU
+     fallback (`--allow-cpu-fallback`) is never a `pass`; nor is a run with skipped jobs (`fail`, or `not_run`
+     when every job was skipped).
   2. Declared model and quantization are kept apart from `model_loaded`, `trained_params` and
      `quantization_applied`.
-  3. The ratchet is `not_evaluated`: this job measures no held-out pass rate, RankMe or AUROC. Losses are
-     measured or `null`.
-  4. Each run writes a new receipt file (opened with `"x"`, never overwritten) with start/end UTC, duration,
-     torch/CUDA versions, VRAM sampled during each job and the sha256 of every training file.
+  3. The ratchet is `not_evaluated`: this job measures no held-out pass rate, RankMe or AUROC. Every metric
+     is measured in the run or `null`; none is a literal or derived from literal rewards.
+  4. Each run that takes the lease writes a new receipt file (opened with `"x"`, never overwritten) with
+     start/end UTC, duration, torch/CUDA versions, VRAM sampled during each job and the sha256 of every
+     training file, also when a job raises (status `error`). A lockfile left by a dead holder is reclaimed.
   5. Rule R-82 path firewall, `>= 4,300 MiB` free-VRAM headroom (`T4_MIN_FREE_HEADROOM_MIB`), FP16 autocast
      with BF16 forbidden on SM 7.5, and the exclusive GPU lease released in `finally`.
 """
@@ -38,10 +41,7 @@ import time
 from typing import Any, Callable, Iterator, Literal
 
 from agora_control.config import AgoraPaths, is_protected_path
-from agora_control.loops.dream_lora_rl_pipeline import (
-    compute_grpo_group_advantages,
-    verify_p0_nullspace_lora_and_grpo_step,
-)
+from agora_control.loops.dream_lora_rl_pipeline import verify_p0_nullspace_lora_and_grpo_step
 
 T4_MIN_FREE_HEADROOM_MIB = 4300
 T4_DEFAULT_REQUIRED_FREE_MIB = 6200
@@ -61,6 +61,9 @@ T4_RATCHET_NOT_EVALUATED = {
     "status": "not_evaluated",
     "reason": "t4-exec runs no held-out evaluation: no pass rate, shuffled control, RankMe or AUROC is measured.",
 }
+# Admission threshold per job family (free MiB before the job starts); the plan and the PR watcher both use it
+T4_JOB_REQUIRED_FREE_MIB: dict[str, int] = {"jepa_x": 5800, "gwaya": 6200, "gwen": 7800, "quantumlm": 7800, "biolm": 7800}
+T4_DEVICE_NAME_MARKER = "Tesla T4"
 CUDA_BACKEND_PREFIX = "pytorch_cuda"
 CPU_FALLBACK_BACKEND = "cpu_exact_p0_fallback"
 
@@ -110,13 +113,14 @@ class T4TrainingJobSpec:
 class T4ExecutionReport:
     """Fail-closed outcome of one `t4-exec` run and the path and sha256 of its immutable receipt.
 
-    `execution_backend` is `cuda_t4` only when every job ran on torch CUDA with a peak allocation above 0,
-    `cpu_fallback` when a job ran without CUDA, and `none` when no job ran.
+    `execution_backend` is `cuda_t4` only when every job ran on torch CUDA with a peak allocation above 0 on a
+    device whose CUDA name is a Tesla T4; `cuda:<device name>` when CUDA ran on another device; `cpu_fallback`
+    when a job ran without CUDA; and `none` when no job ran. `status` is `error` when a job raised.
     """
 
-    status: Literal["pass", "fail", "not_run"]
+    status: Literal["pass", "fail", "not_run", "error"]
     exit_code: int
-    execution_backend: Literal["cuda_t4", "cpu_fallback", "none"]
+    execution_backend: str
     subjects_scanned: int
     device_snapshot: dict[str, Any]
     jobs_executed: tuple[dict[str, Any], ...]
@@ -126,6 +130,7 @@ class T4ExecutionReport:
     job_kind: str = T4_JOB_KIND
     job_description: str = T4_JOB_DESCRIPTION
     ratchet_status: str = "not_evaluated"
+    jobs_skipped: tuple[dict[str, str], ...] = ()
 
 
 def compute_t4_safe_memory_fraction(
@@ -224,6 +229,46 @@ def _assert_safe_writable_path(target: Path) -> None:
         raise PermissionError(reason)
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # alive, owned by another user
+        return True
+    return True
+
+
+def _reclaim_stale_agora_lock(path: Path, *, sidecar: bool, min_age_s: float = 60.0) -> str | None:
+    """Delete an Agora lockfile whose holder is provably gone and return why; return None when it may be held.
+
+    Reclaimed: our own lock JSON whose `pid` is dead, or an Agora sidecar with no pid that is older than
+    `min_age_s` (a holder killed between creating and writing it). Never touched: a file without our JSON (such
+    as the shared `t4.lock` managed by `gpu_lease.py`), a live pid, or a fresh pid-less sidecar.
+    """
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        age_s = time.time() - path.stat().st_mtime
+    except OSError:
+        return None
+    try:
+        meta = json.loads(raw) if raw else {}
+    except ValueError:
+        meta = None
+    pid = meta.get("pid") if isinstance(meta, dict) else None
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        ours = sidecar or str(meta.get("owner", "")).startswith("agora-")  # type: ignore[union-attr]
+        if not ours or _pid_alive(pid):
+            return None
+        why = f"holder pid {pid} is dead"
+    elif sidecar and meta is not None and age_s >= min_age_s:
+        why = f"sidecar without a holder pid, {int(age_s)} s old"
+    else:
+        return None
+    path.unlink(missing_ok=True)
+    return why
+
+
 @contextlib.contextmanager
 def acquire_t4_gpu_lease(
     *,
@@ -273,12 +318,20 @@ def acquire_t4_gpu_lease(
 
     # Preserve shared `t4.lock` managed by `gpu_lease.py` (fcntl.flock) by using an Agora sidecar PID lockfile
     pid_lock_path = lock_path.parent / f"{lock_path.stem}.agora_pid.lock" if used_script else lock_path
+    reclaimed: str | None = None
     try:
         fd = os.open(str(pid_lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError as exc:
-        if used_script and resolved_script is not None:
-            subprocess.run(["python3", str(resolved_script), "release", "--holder", owner], check=False, timeout=5)
-        raise RuntimeError(f"GPU lease lockfile already held at {pid_lock_path}") from exc
+        # A holder killed on timeout (SIGKILL skips `finally`) leaves its lockfile: reclaim it once if provably stale
+        reclaimed = _reclaim_stale_agora_lock(pid_lock_path, sidecar=used_script)
+        try:
+            if reclaimed is None:
+                raise FileExistsError(str(pid_lock_path)) from exc
+            fd = os.open(str(pid_lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError as exc2:
+            if used_script and resolved_script is not None:
+                subprocess.run(["python3", str(resolved_script), "release", "--holder", owner], check=False, timeout=5)
+            raise RuntimeError(f"GPU lease lockfile already held at {pid_lock_path}") from exc2
 
     meta = {
         "owner": owner,
@@ -286,6 +339,7 @@ def acquire_t4_gpu_lease(
         "acquired_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "used_lease_script": used_script,
         "lock_path": str(pid_lock_path),
+        "reclaimed_stale_lock": reclaimed,
     }
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -307,12 +361,15 @@ def acquire_t4_gpu_lease(
 
 
 def _discover_quantumlm_shards(quantum_repo: Path | None) -> tuple[str, str]:
-    """Locate oracle-verified 2-turn `JEPA-QuantumLM` JSONL shards if `SocrateAI-Scientific-QuantumComputing` is present."""
-    candidates: list[Path] = []
-    if quantum_repo is not None:
-        candidates.append(quantum_repo)
-    candidates.extend(
-        [
+    """Locate oracle-verified 2-turn `JEPA-QuantumLM` JSONL shards.
+
+    An explicit `quantum_repo` is the only place searched; the default host checkouts are searched only when
+    none is given.
+    """
+    candidates: list[Path] = (
+        [quantum_repo]
+        if quantum_repo is not None
+        else [
             Path("/mnt/disks/disk-socrateai-local-1/SocrateAI-Scientific-QuantumComputing"),
             Path.home() / "xdev" / "SocrateAI-Scientific-QuantumComputing",
             Path.home() / "SocrateAI-Scientific-QuantumComputing",
@@ -374,7 +431,7 @@ def build_free_t4_execution_plan(
             sft_dataset_path=str(resolved_dream / "lora_sft_jepa_x.jsonl"),
             rl_dataset_path=str(resolved_dream / "rl_grpo_verifier_groups.jsonl"),
             checkpoint_dir=str(ckpt_root / "jepa_x_p0_proxy_grpo"),
-            required_free_vram_mib=5800,
+            required_free_vram_mib=T4_JOB_REQUIRED_FREE_MIB["jepa_x"],
             fp16=True,
             bf16=False,
         ),
@@ -389,7 +446,7 @@ def build_free_t4_execution_plan(
             sft_dataset_path=str(resolved_dream / "lora_sft_gwaya.jsonl"),
             rl_dataset_path=str(resolved_dream / "rl_dpo_cascade_pairs.jsonl"),
             checkpoint_dir=str(ckpt_root / "gwaya_p0_proxy_repair_dpo"),
-            required_free_vram_mib=6200,
+            required_free_vram_mib=T4_JOB_REQUIRED_FREE_MIB["gwaya"],
             fp16=True,
             bf16=False,
         ),
@@ -404,7 +461,7 @@ def build_free_t4_execution_plan(
             sft_dataset_path=str(resolved_dream / "lora_sft_gwen.jsonl"),
             rl_dataset_path=str(resolved_dream / "rl_grpo_verifier_groups.jsonl"),
             checkpoint_dir=str(ckpt_root / "gwen_p0_proxy_last_resort"),
-            required_free_vram_mib=7800,
+            required_free_vram_mib=T4_JOB_REQUIRED_FREE_MIB["gwen"],
             fp16=True,
             bf16=False,
         ),
@@ -419,7 +476,7 @@ def build_free_t4_execution_plan(
             sft_dataset_path=q_sft,
             rl_dataset_path=q_rl,
             checkpoint_dir=str(ckpt_root / "jepa_quantumlm_p0_proxy_ker_v0"),
-            required_free_vram_mib=7800,
+            required_free_vram_mib=T4_JOB_REQUIRED_FREE_MIB["quantumlm"],
             fp16=True,
             bf16=False,
         ),
@@ -438,7 +495,7 @@ def build_free_t4_execution_plan(
                 sft_dataset_path=b_sft or str(resolved_dream / "lora_sft_biolm.jsonl"),
                 rl_dataset_path=b_rl or str(resolved_dream / "rl_dpo_biolm_pairs.jsonl"),
                 checkpoint_dir=str(ckpt_root / "jepa_biolm_p0_proxy_ker_v0"),
-                required_free_vram_mib=7800,
+                required_free_vram_mib=T4_JOB_REQUIRED_FREE_MIB["biolm"],
                 fp16=True,
                 bf16=False,
             )
@@ -492,11 +549,10 @@ def _encode_text_feature_vec(text: str, dim: int) -> list[float]:
 def _extract_training_pairs(
     sft_rows: list[dict[str, Any]],
     rl_rows: list[dict[str, Any]],
-) -> tuple[list[str], list[str], list[float], bool]:
-    """Positive texts, negative texts, rewards, and whether a synthetic negative had to be added."""
+) -> tuple[list[str], list[str], bool]:
+    """Positive texts, negative texts, and whether a synthetic negative had to be added (rollout rewards only split rows)."""
     pos_texts: list[str] = []
     neg_texts: list[str] = []
-    rewards_seen: list[float] = []
 
     for row in sft_rows:
         msgs = row.get("messages")
@@ -511,7 +567,6 @@ def _extract_training_pairs(
         if "rollouts" in r_row and isinstance(r_row["rollouts"], list):
             for ro in r_row["rollouts"]:
                 rew = float(ro.get("reward", 0.0))
-                rewards_seen.append(rew)
                 comp = str(ro.get("completion", ""))
                 if rew > 0:
                     pos_texts.append(comp)
@@ -520,17 +575,14 @@ def _extract_training_pairs(
         elif "chosen" in r_row and "rejected" in r_row:
             pos_texts.append(str(r_row["chosen"]))
             neg_texts.append(str(r_row["rejected"]))
-            rewards_seen.extend([1.0, -0.5])
         elif "chosen_code" in r_row:
             pos_texts.append(str(r_row["chosen_code"]))
             neg_texts.append(str(r_row.get("rejected_turn1_code") or r_row.get("rejected_hard_negative") or "pass"))
-            rewards_seen.extend([1.0, -1.0])
 
     synthetic_negative = not neg_texts
     if synthetic_negative:
         neg_texts.append("# elenchus_rejected_counterfactual\npass")
-        rewards_seen.extend([1.0, -1.0])
-    return pos_texts, neg_texts, rewards_seen, synthetic_negative
+    return pos_texts, neg_texts, synthetic_negative
 
 
 def _torch_cuda_probe() -> tuple[Any, dict[str, Any]]:
@@ -670,7 +722,6 @@ def _run_cuda_proxy_step(  # pragma: no cover - requires torch with CUDA on the 
 def _run_cpu_fallback_check(
     pos_vecs: list[list[float]],
     neg_vecs: list[list[float]],
-    rewards_seen: list[float],
     *,
     rank: int,
 ) -> dict[str, Any]:
@@ -684,7 +735,6 @@ def _run_cpu_fallback_check(
         d_out=16,
         rank=min(rank, 4),
         k_protected=4,
-        group_rewards=rewards_seen[:6] if rewards_seen else None,
     )
     return {
         "backend": CPU_FALLBACK_BACKEND,
@@ -698,7 +748,7 @@ def _run_cpu_fallback_check(
         "final_loss": None,
         "leakage_frobenius_after_p0": None,
         "adapter_frobenius_norm": None,
-        "peak_cuda_allocated_mib": 0.0,
+        "peak_cuda_allocated_mib": None,  # no CUDA was used, so none was measured
         "feature_margin_l2": round(margin_l2, 6),
         "p0_selfcheck_16x16": {
             "scope": "synthetic 16x16 projector self-check, not the job's adapter",
@@ -706,6 +756,14 @@ def _run_cpu_fallback_check(
             "projected_adapter_frobenius_norm": float(p0_cpu["projected_adapter_frobenius_norm"]),
         },
     }
+
+
+def job_device_label(job: dict[str, Any]) -> str:
+    """`cuda_t4` for a CUDA job on a Tesla T4, `cuda:<name>` for CUDA on another device, else `cpu_fallback`."""
+    if not job_used_cuda(job):
+        return "cpu_fallback"
+    name = str((job.get("metrics") or {}).get("cuda_device_name") or "unknown device")
+    return "cuda_t4" if T4_DEVICE_NAME_MARKER in name else f"cuda:{name}"
 
 
 def job_used_cuda(job: dict[str, Any]) -> bool:
@@ -819,43 +877,62 @@ def execute_free_t4_training(
     stamp = started.strftime("%Y%m%dT%H%M%S%fZ")
     job_results: list[dict[str, Any]] = []
     jobs_skipped: list[dict[str, str]] = []
-    with acquire_t4_gpu_lease(owner=f"agora-t4-exec-{job_filter}", lock_path=paths.gpu_lease_file) as lease_meta:
+    job_error: dict[str, Any] | None = None
+    with contextlib.ExitStack() as stack:
+        try:
+            lease_meta = stack.enter_context(
+                acquire_t4_gpu_lease(owner=f"agora-t4-exec-{job_filter}", lock_path=paths.gpu_lease_file)
+            )
+        except RuntimeError as exc:  # lease held or refused: nothing ran
+            return _not_run(f"GPU lease not acquired: {exc}", snap=snap)
         for spec, sft_rows, rl_rows in loaded_by_job:
+            if job_error is not None:
+                jobs_skipped.append({"job_id": spec.job_id, "reason": f"not started after an error in {job_error['job_id']}"})
+                continue
             if not sft_rows and not rl_rows:
                 jobs_skipped.append({"job_id": spec.job_id, "reason": "0 SFT/RL records"})
                 continue
-            pos_texts, neg_texts, rewards_seen, synthetic_negative = _extract_training_pairs(sft_rows, rl_rows)
+            pos_texts, neg_texts, synthetic_negative = _extract_training_pairs(sft_rows, rl_rows)
             if not pos_texts:
                 jobs_skipped.append({"job_id": spec.job_id, "reason": "0 positive examples in the rows"})
                 continue
-            advantages = compute_grpo_group_advantages(rewards_seen or [1.0, -1.0])
             pos_vecs = [_encode_text_feature_vec(t, T4_PROXY_D_MODEL) for t in pos_texts]
             neg_vecs = [_encode_text_feature_vec(t, T4_PROXY_D_MODEL) for t in neg_texts]
             job_start = _utc_now()
             t0 = time.monotonic()
-            with _VramSampler(_read_free_mib, interval_s=vram_sample_interval_s) as sampler:
-                if cuda_ready:
-                    metrics = _run_cuda_proxy_step(
-                        torch_mod,
-                        spec,
-                        pos_vecs,
-                        neg_vecs,
-                        steps=steps,
-                        safe_cuda_fraction=snap.safe_cuda_memory_fraction,
-                        run_ckpt_dir=Path(spec.checkpoint_dir) / stamp,
-                        sample_vram=sampler.sample,
-                    )
-                else:
-                    metrics = _run_cpu_fallback_check(
-                        pos_vecs, neg_vecs, rewards_seen, rank=min(spec.lora_rank, T4_PROXY_MAX_RANK)
-                    )
+            sampler: _VramSampler | None = None
+            try:
+                with _VramSampler(_read_free_mib, interval_s=vram_sample_interval_s) as sampler:
+                    if cuda_ready:
+                        metrics = _run_cuda_proxy_step(
+                            torch_mod,
+                            spec,
+                            pos_vecs,
+                            neg_vecs,
+                            steps=steps,
+                            safe_cuda_fraction=snap.safe_cuda_memory_fraction,
+                            run_ckpt_dir=Path(spec.checkpoint_dir) / stamp,
+                            sample_vram=sampler.sample,
+                        )
+                    else:
+                        metrics = _run_cpu_fallback_check(pos_vecs, neg_vecs, rank=min(spec.lora_rank, T4_PROXY_MAX_RANK))
+            except Exception as exc:  # a crashing job still leaves a receipt; the lease is released by the ExitStack
+                job_error = {
+                    "job_id": spec.job_id,
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc)[:300].replace(str(Path.home()), "~"),
+                    "started_utc": job_start.isoformat(timespec="milliseconds"),
+                    "wall_seconds": round(time.monotonic() - t0, 3),
+                    "vram_samples_during_job": sampler.samples if sampler is not None else [],
+                }
+                continue
             wall = round(time.monotonic() - t0, 3)
             metrics["checkpoint_file"] = _relative_to(metrics.get("checkpoint_file"), paths.nightly_root)
-            metrics["grpo_advantage_max"] = max(advantages) if advantages else 0.0
             metrics["positive_examples"] = len(pos_texts)
             metrics["negative_examples"] = len(neg_texts)
             metrics["synthetic_negative_added"] = synthetic_negative
             post_snap = probe_t4_device(required_free_mib=T4_MIN_FREE_HEADROOM_MIB, nvidia_smi_runner=nvidia_smi_runner)
+            assert sampler is not None
             observed = [s["free_vram_mib"] for s in sampler.samples]
             if post_snap.gpu_present:
                 observed.append(post_snap.free_vram_mib)
@@ -895,6 +972,7 @@ def execute_free_t4_training(
                     "wall_seconds": wall,
                     "lease_owner": lease_meta["owner"],
                     "metrics": metrics,
+                    "device_label": job_device_label({"metrics": metrics}),
                     "vram_samples_during_job": sampler.samples,
                     "post_job_free_vram_mib": post_snap.free_vram_mib if post_snap.gpu_present else None,
                     "min_free_vram_mib_observed": min_free,
@@ -904,14 +982,26 @@ def execute_free_t4_training(
             )
     ended = _utc_now()
 
-    cuda_jobs = [j for j in job_results if job_used_cuda(j)]
-    all_cuda = bool(job_results) and len(cuda_jobs) == len(job_results)
-    backend_tag: Literal["cuda_t4", "cpu_fallback", "none"] = (
-        "cuda_t4" if all_cuda else ("cpu_fallback" if job_results else "none")
-    )
+    labels = sorted({j["device_label"] for j in job_results})
+    all_cuda = bool(job_results) and all(job_used_cuda(j) for j in job_results)
+    if not job_results:
+        backend_tag = "none"
+    elif not all_cuda:
+        backend_tag = "cpu_fallback"
+    else:
+        backend_tag = labels[0] if len(labels) == 1 else "+".join(labels)
     skipped_note = f" Skipped: {'; '.join(s['job_id'] + ' (' + s['reason'] + ')' for s in jobs_skipped)}." if jobs_skipped else ""
-    status: Literal["pass", "fail", "not_run"]
-    if not all_cuda:
+    status: Literal["pass", "fail", "not_run", "error"]
+    if job_error is not None:
+        status, exit_code = "error", 1
+        reason = (
+            f"Job {job_error['job_id']} raised {job_error['error_type']}; {len(job_results)} job(s) finished before it. "
+            "Not a pass."
+        )
+    elif not job_results:
+        status, exit_code = "not_run", 2
+        reason = "No job ran: every requested job was skipped."
+    elif not all_cuda:
         status, exit_code = "not_run", 2
         no_cuda = ", ".join(j["job_id"] for j in job_results if not job_used_cuda(j))
         reason = (
@@ -924,17 +1014,23 @@ def execute_free_t4_training(
             for j in job_results
         )
         headroom_ok = all(j["headroom_4300_mib_preserved"] is True for j in job_results)
-        if p0_ok and headroom_ok:
-            status, exit_code = "pass", 0
-            reason = (
-                f"P0 null-space proxy step ran on CUDA for {len(job_results)} job(s): P0 leakage < 1e-5 and "
-                f">= {T4_MIN_FREE_HEADROOM_MIB} MiB free VRAM kept. No base model loaded; ratchet not evaluated."
-            )
-        else:
+        if not (p0_ok and headroom_ok):
             status, exit_code = "fail", 1
             reason = (
-                f"P0 null-space proxy step ran on CUDA but failed its checks (P0 leakage < 1e-5: {p0_ok}; "
+                f"P0 null-space proxy step ran on CUDA ({backend_tag}) but failed its checks (P0 leakage < 1e-5: {p0_ok}; "
                 f">= {T4_MIN_FREE_HEADROOM_MIB} MiB free VRAM measured and kept: {headroom_ok})."
+            )
+        elif jobs_skipped:
+            status, exit_code = "fail", 1
+            reason = (
+                f"Partial run: {len(job_results)} of {len(job_results) + len(jobs_skipped)} requested job(s) ran on CUDA "
+                f"({backend_tag}) and passed their checks; a partial run is not a pass."
+            )
+        else:
+            status, exit_code = "pass", 0
+            reason = (
+                f"P0 null-space proxy step ran on CUDA ({backend_tag}) for {len(job_results)} job(s): P0 leakage < 1e-5 "
+                f"and >= {T4_MIN_FREE_HEADROOM_MIB} MiB free VRAM kept. No base model loaded; ratchet not evaluated."
             )
     reason += skipped_note
 
@@ -955,8 +1051,10 @@ def execute_free_t4_training(
         "environment": torch_env,
         "subjects_scanned": total_subjects,
         "device_snapshot": asdict(snap),
+        "gpu_lease": {k: lease_meta.get(k) for k in ("owner", "used_lease_script", "reclaimed_stale_lock")},
         "jobs_executed": job_results,
         "jobs_skipped": jobs_skipped,
+        "job_error": job_error,
         "ratchet": dict(T4_RATCHET_NOT_EVALUATED),
     }
     receipt_file, digest = _write_immutable_receipt(
@@ -973,4 +1071,5 @@ def execute_free_t4_training(
         receipt_path=str(receipt_file),
         receipt_sha256=digest,
         reason=reason,
+        jobs_skipped=tuple(jobs_skipped),
     )

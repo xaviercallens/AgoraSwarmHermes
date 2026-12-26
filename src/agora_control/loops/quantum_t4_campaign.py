@@ -3276,7 +3276,12 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
     scorer_on_cuda = str(scorer_metrics.get("backend", "")).startswith("pytorch_cuda") and (
         float(scorer_metrics["peak_cuda_allocated_mib"]) > 0.0
     )
-    stage3_backend = "cuda_t4" if (t4_exec_rep.execution_backend == "cuda_t4" and scorer_on_cuda) else "cpu_fallback"
+    # cuda_t4 (or cuda:<device> off a T4) only when both the proxy step and the scorer ran on CUDA
+    stage3_backend = (
+        t4_exec_rep.execution_backend
+        if (t4_exec_rep.execution_backend.startswith("cuda") and scorer_on_cuda)
+        else "cpu_fallback"
+    )
     min_free_observed = (
         min(snap.free_vram_mib, post_snap.free_vram_mib)
         if snap.gpu_present
@@ -3313,7 +3318,7 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
         and ratchet_verdict.promoted
     )
     status_str: Literal["pass", "fail", "not_run"] = "pass" if overall_ok else "fail"
-    if require_cuda and stage3_backend != "cuda_t4":
+    if require_cuda and not stage3_backend.startswith("cuda"):
         # CUDA was required but the proxy step or the scorer did not run on it: not a T4 result
         status_str = "not_run"
 
