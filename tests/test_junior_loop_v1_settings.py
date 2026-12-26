@@ -207,7 +207,7 @@ def test_b_rerun_plan_states():
     stop = jl.kill4_rerun_plan(again, jl.ci_summary(again), state, merge_sha=MERGE, now=T_NOW)
     assert stop["action"] == "stop" and "failed too" in stop["why"] and stop["after"]["failed"] == ["ci"]
     running = as_items([check("ci", None, 21, status="in_progress"), check("lint", "success", 12)])
-    assert jl.kill4_rerun_plan(running, jl.ci_summary(running), state, merge_sha=MERGE, now=T_NOW)["action"] == "none"
+    assert jl.kill4_rerun_plan(running, jl.ci_summary(running), state, merge_sha=MERGE, now=T_NOW)["action"] == "wait"  # still running: no pass yet
     passed = as_items([check("ci", "success", 21), check("lint", "success", 12)])
     flaky = jl.kill4_rerun_plan(passed, jl.ci_summary(passed), state, merge_sha=MERGE, now=T_NOW)
     assert flaky["action"] == "none" and flaky["result"] == "flaky"
@@ -496,7 +496,8 @@ def test_e_supervisor_plans_update_branch_only_for_listed_strict_repositories(tm
     (rig.run / "STOP_MERGING").unlink()
     fk.add_merge_reviews(rig.run, ["t1"], verdict="defect", clock=rig.clock)
     assert "update-branch" not in planned(rig, cfg)[0]  # only an ok merge row is updated
-    assert sup.config_dict(sup.Config())["strict_update_repos"] == []
+    assert "strict_update_repos" not in sup.config_dict(sup.Config())  # a late key: written only when set
+    assert sup.config_dict(cfg)["strict_update_repos"] == ["own/other", "own/proj"]
     with pytest.raises(sup.ConfigError, match="owner/name"):
         sup.parse_config({"strict_update_repos": ["proj"]})
 
@@ -567,3 +568,70 @@ def test_e_runner_update_branch_carries_over_then_updates_one(runner, tmp_path, 
     runner.PAUSE_FILE.parent.mkdir(parents=True)
     runner.PAUSE_FILE.write_text("")
     assert runner.main(cli) == jl.EXIT_NEVER_STARTED
+
+
+# ------------------------------------------------------------------ review fixes: config golden, fair ticks, re-run
+
+OLD_CONFIG_SHA = "71051c2511ed7cd26b5bddce36859a19a34a9dacf49f49459c8ea83bb90d7ec6"  # config_dict(Config()) at b39870ea
+
+
+def test_config_written_at_defaults_is_the_config_of_before():
+    import hashlib
+    cfg = sup.config_dict(sup.Config())
+    assert hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest() == OLD_CONFIG_SHA
+    on = sup.config_dict(sup.parse_config({"kill4_rerun": True, "owner_policy_file": "/p"}))
+    assert on["kill4_rerun"] is True and on["owner_policy_file"] == "/p" and "kill4_preexisting" not in on
+    assert sup.parse_config(on) == sup.parse_config({"kill4_rerun": True, "owner_policy_file": "/p"})
+
+
+def run_ticks(steps, n=12):
+    """Ticks every 5 minutes; each runs the step choose_step picks and records it as the runner would."""
+    state = {"retry": {}, "steps": {}}
+    ran = []
+    for i in range(n):
+        now = fk.T0 + jl.dt.timedelta(minutes=5 * i)
+        step = sup.choose_step(sup.Plan(steps=list(steps)), state, sup.Config(), now)[0]
+        ran.append(step.command if step else None)
+        if step:
+            state["steps"][step.key] = {"last_at": jl.iso_utc(now)}
+    return ran
+
+
+def test_polling_steps_share_the_ticks_when_update_branch_is_planned():
+    merge = sup.Step("merge-reviewed", "merge-reviewed", interval_minutes=10)
+    update = sup.Step("update-branch", "update-branch", interval_minutes=10)
+    collect = sup.Step("collect", "collect", interval_minutes=10)
+    before = run_ticks([merge, collect])                       # without the setting: the order of before
+    assert before == ["merge-reviewed", "collect"] * 6
+    ran = run_ticks([merge, update, collect])
+    assert ran.count("collect") >= 3 and ran.count("update-branch") >= 3 and ran.count("merge-reviewed") >= 3
+    gaps = [b - a for a, b in zip([i for i, c in enumerate(ran) if c == "collect"],
+                                  [i for i, c in enumerate(ran) if c == "collect"][1:])]
+    assert max(gaps) <= 3                                      # collect (kill criterion 4) runs at least every 15 min
+
+
+def test_b_a_cancelled_rerun_is_no_pass():
+    fail = as_items([check("ci", "failure", 11)])
+    state = {"merge_commit": MERGE, "result": "rerun_requested", "requested_at": jl.iso_utc(T_NOW), "failed_ids": {"ci": "11"}}
+    cancelled = as_items([check("ci", "cancelled", 21)])
+    plan = jl.kill4_rerun_plan(cancelled, jl.ci_summary(cancelled), state, merge_sha=MERGE, now=T_NOW)
+    assert plan["action"] == "wait" and "result" not in plan and plan["after"]["pending"] == ["ci"]
+    gone = jl.kill4_rerun_plan([], jl.ci_summary([]), state, merge_sha=MERGE, now=T_NOW)
+    assert gone["action"] == "wait" and gone["after"]["rerun_pending"] == ["ci"]
+    late = jl.kill4_rerun_plan(cancelled, jl.ci_summary(cancelled), state, merge_sha=MERGE,
+                               now=T_NOW + jl.dt.timedelta(minutes=181))
+    assert late["action"] == "stop" and late["after"]["failed"] == ["ci"]
+    assert jl.kill4_rerun_plan(fail, jl.ci_summary(fail), None, merge_sha=MERGE, now=T_NOW)["action"] == "rerun"
+
+
+def test_b_collect_stops_when_a_rerun_never_passes(runner, tmp_path, monkeypatch):  # noqa: F811
+    gh = Kill4Gh([check("ci", "failure", 11)], [])
+    run, collect = kill4_setup(tmp_path, runner, monkeypatch, gh)
+    assert collect("--kill4-rerun") == 0
+    gh.merge = [check("ci", "cancelled", 21)]
+    assert collect("--kill4-rerun") == 0 and record(run)["kill4"]["result"] == "rerun_requested"
+    rec = record(run)
+    rec["kill4"]["requested_at"] = "2026-12-01T00:00:00+00:00"
+    (run / "prs" / "m1.json").write_text(json.dumps(rec))
+    assert collect("--kill4-rerun") == jl.EXIT_REFUSED and (run / "STOP_MERGING").exists()
+    assert record(run)["kill4"]["result"] == "failed_again"

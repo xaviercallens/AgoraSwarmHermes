@@ -14,11 +14,12 @@ a run frozen or registered before v1.0.0 keeps its behaviour on this harness (go
 ### Added
 - **Control center** (`src/agora_control/control_center/`, `scripts/control_center.py`, unit templates in
   `deploy/control_center/`, OPERATIONS.md section 11): validated append of review rows checked by the run's frozen
-  harness; the review claim; the night reviewer (headless frontier session with deny rules, time limit, budget cap,
-  tamper check, kill criterion 3 that stops merging by default); one `update-branch` at a time on strict
-  repositories with a hunk-aware carry-over of `ok` merge rows; merge rows for validated frontier patches; a hand
-  merge for no-CI repositories that refuses while `STOP_MERGING` exists; the lift of a stop caused only by failures
-  of the owner policy's allow-list (empty by default). The owner's authorisation is an option with an end date.
+  harness; the review claim; the night reviewer (headless frontier session with deny rules, time limit, budget
+  cap, tamper check; kill criterion 3 read as a rate with the merge-review findings, which stops merging by
+  default); one `update-branch` at a time on strict repositories with a carry-over of `ok` merge rows when the
+  changed lines are unchanged; merge rows for validated frontier patches; a hand merge for no-CI repositories that
+  refuses while `STOP_MERGING` exists; the lift of a stop caused only by failures of the owner policy's allow-list
+  (empty by default). The owner's authorisation is an option with an end date.
 - **Owner policy file** (`control_center.policy`): `no_ci_repos` and `known_failures`, each entry with who approved
   it and when.
 - **Runner** `update-branch` sub-command, planned by the supervisor with the setting `strict_update_repos`.
@@ -38,7 +39,9 @@ a run frozen or registered before v1.0.0 keeps its behaviour on this harness (go
 ### Fixed
 - The diff comparison of the live strict-branch updater and frontier-row tools dropped every line starting with
   `---` or `+++` (a removed Lean comment `-- x` is the diff line `--- x`) and lost the file names; the library
-  compares file by file and refuses a file without a patch. The live copies outside the repository were not changed.
+  compares the changed lines file by file, in order, and refuses a file without a patch (replayed read-only on
+  loop 1: 39 of 39 frontier PRs equal their validated patches, 6 of 6 carried-over rows equal their reviewed
+  change). The live copies outside the repository were not changed.
 
 ### Version
 - The package version is 1.0.0 everywhere it is written (`pyproject.toml`, `agora_control.__version__`,

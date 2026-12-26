@@ -137,6 +137,10 @@ class Config:
 
 
 _RUNNER_ARG_KEYS = ("common", "sandbox", "attempt", "prs")
+# Settings added in v1.0.0: written into supervisor_config.json only when they differ from their default, so that
+# a configuration written by this version is still read by a supervisor of an older checkout (it refuses unknown keys).
+LATE_KEYS = ("kill4_preexisting", "kill4_rerun", "owner_policy_file", "strict_update_repos")
+POLLING_STEPS = ("merge-reviewed", "update-branch", "collect")
 _NULLABLE = ("deadline", "gpu_window_utc", "private_names_file", "dryrun_receipt", "draft", "accept_remote_after_hours",
              "owner_policy_file")
 
@@ -204,6 +208,10 @@ def config_dict(cfg: Config) -> dict[str, Any]:
     out["runner_args"] = {k: list(v) for k, v in cfg.runner_args.items()}
     out["remote_senders"], out["frontier_senders"] = list(cfg.remote_senders), list(cfg.frontier_senders)
     out["strict_update_repos"] = list(cfg.strict_update_repos)
+    defaults = asdict(Config())
+    for key in LATE_KEYS:
+        if out[key] == defaults[key] or (key == "strict_update_repos" and not out[key]):
+            del out[key]
     return out
 
 
@@ -1165,9 +1173,19 @@ def attempt_hard_stop(cfg: Config, now: dt.datetime, *, gpu: bool) -> tuple[dt.d
 
 def choose_step(p: Plan, state: Mapping[str, Any], cfg: Config, now: dt.datetime,
                 ) -> tuple[Step | None, dt.datetime | None, list[str], str | None]:
-    """(the first due step that may run now, its hard stop, why the others wait, a harness mismatch)."""
+    """(the first due step that may run now, its hard stop, why the others wait, a harness mismatch).
+
+    With an ``update-branch`` step in the plan (v1.0.0, setting ``strict_update_repos``) three polling steps share
+    the ticks, so among due polling steps the one run least recently goes first: ``collect`` (which reads kill
+    criterion 4) is never starved.  Without it the order is the plan's, as before."""
     waits: list[str] = []
-    for step in p.steps:
+    steps = list(p.steps)
+    if any(s.command == "update-branch" for s in steps):
+        def last(step: Step) -> str:
+            return str((state["steps"].get(step.key) or {}).get("last_at") or "")
+        polling = sorted((s for s in steps if s.command in POLLING_STEPS), key=last)  # stable: ties keep plan order
+        steps = [s for s in steps if s.command not in POLLING_STEPS] + polling
+    for step in steps:
         retry = state["retry"].get(step.key)
         not_before = parse_time(retry.get("not_before")) if retry else None
         if not_before is not None and now < not_before:

@@ -32,7 +32,7 @@ the stand-alone updater made 4 branch updates and 5 carry-overs of an `ok` merge
 because the change differed. At the time of writing, 5 RS PRs showed a head moved after the loop's push.
 
 **In v1.0.0.** The supervisor plans the runner's `update-branch` (setting `strict_update_repos`): one update at a
-time and the carry-over only when the change equals the change at the reviewed head (hunk-aware). The live tool's
+time and the carry-over only when the changed lines equal those at the reviewed head, file by file. The live tool's
 diff comparison dropped lines that start with `---` or `+++`; the new one does not.
 
 **Next.** Order merges of a strict repository by the age of their `ok` row, and measure the time from `ok` to

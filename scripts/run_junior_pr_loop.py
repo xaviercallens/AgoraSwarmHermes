@@ -1989,7 +1989,7 @@ def kill4_after_merge(loop: Loop, t: jl.Task, rec: dict[str, Any], merge_sha: st
             rec["kill4"] = {"merge_commit": merge_sha, "result": "stopped", "failed_ids": plan["failed_ids"],
                             "why": plan["why"]}
         kill4_record(loop, entry)
-        return after
+        return plan["after"]  # the checks that failed (or never passed on the re-run) are in "failed": STOP
     if plan.get("result") == "flaky":
         rec["kill4"] = {**(state or {}), "result": "flaky", "passed_at": jl.iso_utc(now())}
         kill4_record(loop, {**entry, "action": "flaky", "checks": sorted((state or {}).get("failed_ids", {}))})

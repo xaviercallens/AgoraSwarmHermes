@@ -2836,6 +2836,14 @@ def kill4_split_preexisting(after: Mapping[str, Any], parent: Mapping[str, Any] 
     return out
 
 
+def _kill4_waited(state: Mapping[str, Any] | None, now: dt.datetime) -> float:
+    """Minutes since the re-run was asked for (infinite when the time cannot be read: fail closed)."""
+    try:
+        return (now - parse_utc(str((state or {}).get("requested_at")))).total_seconds() / 60
+    except ValueError:
+        return float("inf")
+
+
 def kill4_rerun_plan(checks: Sequence[Mapping[str, Any]], after: Mapping[str, Any], state: Mapping[str, Any] | None,
                      *, merge_sha: str, now: dt.datetime) -> dict[str, Any]:
     """What ``collect --kill4-rerun`` does with the failed checks of one merge commit.
@@ -2844,7 +2852,8 @@ def kill4_rerun_plan(checks: Sequence[Mapping[str, Any]], after: Mapping[str, An
     ``kill4_split_preexisting`` when that option is on); ``state``: the ``kill4`` record of the PR, if any.  Returns
     ``{"action", "why", "after", "failed_ids", "runs"}`` with ``action`` one of:
 
-    * ``none``: nothing failed (``after`` unchanged), or the re-run passed: ``flaky`` (recorded, no stop);
+    * ``none``: nothing failed (``after`` unchanged), or every check that failed passed on the re-run: ``flaky``
+      (recorded, no stop).  A re-run check that GitHub stopped, skipped or no longer lists is no pass;
     * ``wait``: failed checks are reported as ``pending`` (other checks still run, or the re-run has not reported);
     * ``rerun``: re-run ``runs`` (``gh run rerun RUN --failed``) once; the failed checks are reported as ``pending``;
     * ``stop``: kill criterion 4 as before (the re-run failed too, cannot be asked for, or did not report in time).
@@ -2863,10 +2872,23 @@ def kill4_rerun_plan(checks: Sequence[Mapping[str, Any]], after: Mapping[str, An
         return {"action": "wait", "why": why, "after": out, "failed_ids": ids, "runs": []}
 
     if not failed:
-        if result == "rerun_requested" and not after.get("pending"):
+        if result != "rerun_requested":
+            return {"action": "none", "why": "", "after": dict(after), "failed_ids": {}, "runs": []}
+        names = sorted((st or {}).get("failed_ids", {}))
+        passed = set(after.get("success") or [])
+        open_ = [n for n in names if n not in passed]  # pending, stopped by GitHub, skipped or gone: not a pass
+        if not open_:
             return {"action": "none", "why": "the re-run passed: the failure was flaky", "after": dict(after),
                     "failed_ids": {}, "runs": [], "result": "flaky"}
-        return {"action": "none", "why": "", "after": dict(after), "failed_ids": {}, "runs": []}
+        if _kill4_waited(st, now) >= KILL4_RERUN_WAIT_MINUTES:
+            out = dict(after)
+            out["failed"] = open_
+            return {"action": "stop", "why": f"the re-run of {open_} did not pass within {KILL4_RERUN_WAIT_MINUTES} "
+                    "minutes", "after": out, "failed_ids": {n: "" for n in open_}, "runs": []}
+        out = dict(after)
+        out["pending"] = [*(after.get("pending") or []), *[n for n in open_ if n not in (after.get("pending") or [])]]
+        out["rerun_pending"] = open_
+        return {"action": "wait", "why": "the re-run has not passed yet", "after": out, "failed_ids": {}, "runs": []}
     if result in KILL4_FINAL:
         return {"action": "stop", "why": f"failed after the one re-run already used (result {result})",
                 "after": dict(after), "failed_ids": ids, "runs": []}
@@ -2876,11 +2898,7 @@ def kill4_rerun_plan(checks: Sequence[Mapping[str, Any]], after: Mapping[str, An
         if fresh:
             return {"action": "stop", "why": f"the re-run failed too: {fresh}", "after": dict(after),
                     "failed_ids": ids, "runs": []}
-        try:
-            waited = (now - parse_utc(str((st or {}).get("requested_at")))).total_seconds() / 60
-        except ValueError:
-            waited = float("inf")
-        if waited >= KILL4_RERUN_WAIT_MINUTES:
+        if _kill4_waited(st, now) >= KILL4_RERUN_WAIT_MINUTES:
             return {"action": "stop", "why": f"the re-run did not report within {KILL4_RERUN_WAIT_MINUTES} minutes",
                     "after": dict(after), "failed_ids": ids, "runs": []}
         return held("re-run requested, its result not read yet", "rerun_pending")
