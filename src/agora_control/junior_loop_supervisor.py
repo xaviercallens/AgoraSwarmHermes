@@ -71,6 +71,7 @@ NO_CI_GRACE_MINUTES = 30        # a PR whose CI reported nothing for this long i
 MAX_OUTBOX = 200
 _WINDOW_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
 _SENDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._*?-]{0,63}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 class ConfigError(ValueError):
@@ -127,10 +128,21 @@ class Config:
     frontier_senders: Sequence[str] = ("agy-*", "claude-code-*")
     accept_remote_after_hours: float | None = None  # None: remote verdicts are advisory (the default)
     max_requests_per_tick: int = 25
+    # v1.0.0 (lessons of loops 1 and 2).  Off by default: a run registered before keeps the steps it had, and a
+    # launcher of an older checkout never gets a flag it does not know (the flags are passed only when on).
+    kill4_preexisting: bool = False       # collect / merge-reviewed --kill4-preexisting
+    kill4_rerun: bool = False             # collect --kill4-rerun (owner decision (e) of PREREG_LOOP2)
+    owner_policy_file: str | None = None  # merge-reviewed --owner-policy (repositories whose loop PRs get no CI)
+    strict_update_repos: Sequence[str] = ()  # plan the runner's 'update-branch' step for these repositories
 
 
 _RUNNER_ARG_KEYS = ("common", "sandbox", "attempt", "prs")
-_NULLABLE = ("deadline", "gpu_window_utc", "private_names_file", "dryrun_receipt", "draft", "accept_remote_after_hours")
+# Settings added in v1.0.0: written into supervisor_config.json only when they differ from their default, so that
+# a configuration written by this version is still read by a supervisor of an older checkout (it refuses unknown keys).
+LATE_KEYS = ("kill4_preexisting", "kill4_rerun", "owner_policy_file", "strict_update_repos")
+POLLING_STEPS = ("merge-reviewed", "update-branch", "collect")
+_NULLABLE = ("deadline", "gpu_window_utc", "private_names_file", "dryrun_receipt", "draft", "accept_remote_after_hours",
+             "owner_policy_file")
 
 
 def parse_config(obj: Any) -> Config:  # noqa: C901 - one flat list of rules
@@ -156,6 +168,10 @@ def parse_config(obj: Any) -> Config:  # noqa: C901 - one flat list of rules
             if not isinstance(value, list) or not all(isinstance(x, str) and _SENDER_RE.match(x) for x in value):
                 raise ConfigError(f"{name} must be a list of sender names or patterns such as 'agy-*'")
             out[name] = tuple(value)
+        elif name == "strict_update_repos":
+            if not isinstance(value, list) or not all(isinstance(x, str) and _REPO_RE.match(x) for x in value):
+                raise ConfigError("strict_update_repos must be a list of repositories owner/name")
+            out[name] = tuple(sorted(set(value)))
         elif isinstance(default, bool) or name == "draft":
             if not isinstance(value, bool):
                 raise ConfigError(f"{name} must be true or false")
@@ -191,6 +207,11 @@ def config_dict(cfg: Config) -> dict[str, Any]:
     out = asdict(cfg)
     out["runner_args"] = {k: list(v) for k, v in cfg.runner_args.items()}
     out["remote_senders"], out["frontier_senders"] = list(cfg.remote_senders), list(cfg.frontier_senders)
+    out["strict_update_repos"] = list(cfg.strict_update_repos)
+    defaults = asdict(Config())
+    for key in LATE_KEYS:
+        if out[key] == defaults[key] or (key == "strict_update_repos" and not out[key]):
+            del out[key]
     return out
 
 
@@ -797,7 +818,7 @@ def plan(view: RunView, cfg: Config, *, adopted_at: dt.datetime, acks: Mapping[s
             p.phase = p.phase or "seal"
 
     # a one-time step is never starved by the polling of CI: selfcheck, attempts, prs, seal, then merges, then collect
-    order = {"selfcheck": 0, "attempt": 1, "prs": 2, "seal": 3, "merge-reviewed": 4, "collect": 5}
+    order = {"selfcheck": 0, "attempt": 1, "prs": 2, "seal": 3, "merge-reviewed": 4, "update-branch": 5, "collect": 6}
     p.steps.sort(key=lambda step: order[step.command])
     # read last: reading the tasks, reviews and PR records may have found an unreadable file
     p.blockers = [*view.problems, *([blocker] if blocker else []), *p.blockers]
@@ -849,6 +870,7 @@ def _plan_ci_and_merges(view: RunView, cfg: Config, scored: Sequence[jl.Task],  
     poll_fast = poll_slow = False
     candidates: dict[str, str] = {}  # one PR per repository and call: the next one waits for the default branch
     need_review: list[str] = []
+    strict: set[str] = set()         # strict repositories with an open PR that has an ok merge row (any head)
     old_merges = 0
     for t in scored:
         rec = records[t.id]
@@ -897,6 +919,8 @@ def _plan_ci_and_merges(view: RunView, cfg: Config, scored: Sequence[jl.Task],  
             p.notes.append(f"PR of {t.id}: merging is off for this run (left to the owner)")
             continue
         review = view.merge_reviews.get(t.id)
+        if t.repo in cfg.strict_update_repos and review is not None and review.verdict == "ok":
+            strict.add(t.repo)
         if review is not None and review.head_sha == head:
             if review.verdict != "ok":
                 p.notes.append(f"PR of {t.id}: merge review 'defect', not merged (left to the owner)")
@@ -921,6 +945,12 @@ def _plan_ci_and_merges(view: RunView, cfg: Config, scored: Sequence[jl.Task],  
                                                                          else cfg.collect_idle_minutes),
                             why="read the state and CI of the loop's PRs"))
         p.waiting_ci = p.waiting_ci or poll_fast
+    if strict and reviews_ok and not view.merge_review_error and not view.stop_merging:
+        # v1.0.0: one GitHub "Update branch" at a time on repositories that require up-to-date branches, and the
+        # carry-over of an ok merge row when the change is unchanged (the runner's 'update-branch')
+        p.steps.append(Step("update-branch", "update-branch", ("--loop", str(view.loop), "--repos", ",".join(sorted(strict))),
+                            interval_minutes=float(cfg.merge_minutes),
+                            why=f"open PR(s) with an ok merge review on strict repositories {sorted(strict)}"))
     if candidates and reviews_ok and not view.merge_review_error:
         if view.stop_merging:
             p.notes.append("STOP_MERGING is present: nothing is merged until the owner removes it")
@@ -1117,6 +1147,12 @@ def step_argv(run_dir: Path, cfg: Config, step: Step, hard_stop: dt.datetime | N
         argv += ["--private-names-file", cfg.private_names_file] if cfg.private_names_file else []
     if step.command == "prs":
         argv += list(extra.get("prs", ()))
+    if step.command in ("collect", "merge-reviewed") and cfg.kill4_preexisting:
+        argv += ["--kill4-preexisting"]
+    if step.command == "collect" and cfg.kill4_rerun:
+        argv += ["--kill4-rerun"]
+    if step.command == "merge-reviewed" and cfg.owner_policy_file:
+        argv += ["--owner-policy", cfg.owner_policy_file]
     return argv
 
 
@@ -1137,9 +1173,19 @@ def attempt_hard_stop(cfg: Config, now: dt.datetime, *, gpu: bool) -> tuple[dt.d
 
 def choose_step(p: Plan, state: Mapping[str, Any], cfg: Config, now: dt.datetime,
                 ) -> tuple[Step | None, dt.datetime | None, list[str], str | None]:
-    """(the first due step that may run now, its hard stop, why the others wait, a harness mismatch)."""
+    """(the first due step that may run now, its hard stop, why the others wait, a harness mismatch).
+
+    With an ``update-branch`` step in the plan (v1.0.0, setting ``strict_update_repos``) three polling steps share
+    the ticks, so among due polling steps the one run least recently goes first: ``collect`` (which reads kill
+    criterion 4) is never starved.  Without it the order is the plan's, as before."""
     waits: list[str] = []
-    for step in p.steps:
+    steps = list(p.steps)
+    if any(s.command == "update-branch" for s in steps):
+        def last(step: Step) -> str:
+            return str((state["steps"].get(step.key) or {}).get("last_at") or "")
+        polling = sorted((s for s in steps if s.command in POLLING_STEPS), key=last)  # stable: ties keep plan order
+        steps = [s for s in steps if s.command not in POLLING_STEPS] + polling
+    for step in steps:
         retry = state["retry"].get(step.key)
         not_before = parse_time(retry.get("not_before")) if retry else None
         if not_before is not None and now < not_before:

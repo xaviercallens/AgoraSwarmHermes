@@ -78,6 +78,7 @@ DEFAULT_TEMPERATURES = (0.2, 0.7, 0.7)
 SEED_BASE = 20261224
 
 LOOP_SIZE = 100
+MIN_LOOP_SIZE = 20  # a smaller loop with shape "loop" (freeze --loop-size N): loop 2 has 50 main tasks
 DRYRUN_SIZE = 5  # the dry run before the loop: 5 tasks, one repository, one specialisation, never counted
 PILOT_SIZE = 10
 ANCHOR_SIZE = 20
@@ -542,11 +543,25 @@ def load_tasks(path: Path) -> tuple[list[Task], str]:
     return parse_tasks_text(data.decode("utf-8")), sha256_bytes(data)
 
 
-def check_task_set(tasks: Sequence[Task], *, shape: str = "loop") -> dict[str, Any]:
+def check_loop_size(loop_size: Any) -> int:
+    """The number of main tasks of a loop (``freeze --loop-size``): a whole number from ``MIN_LOOP_SIZE`` to
+    ``LOOP_SIZE``.  The pilot, anchor and reserve sets keep their sizes."""
+    _need(isinstance(loop_size, int) and not isinstance(loop_size, bool) and MIN_LOOP_SIZE <= loop_size <= LOOP_SIZE,
+          f"a loop size is a whole number from {MIN_LOOP_SIZE} to {LOOP_SIZE}, found {loop_size!r}")
+    return int(loop_size)
+
+
+def check_task_set(tasks: Sequence[Task], *, shape: str = "loop", loop_size: int | None = None) -> dict[str, Any]:
     """Set-level rules.  ``shape="loop"`` enforces the pre-registered shape of a real loop;
     ``shape="dryrun"`` the dry run that comes before it (5 tasks, one repository, one specialisation);
-    ``shape="free"`` (toy runs, tests) keeps only the rules that protect the measurement."""
+    ``shape="free"`` (toy runs, tests) keeps only the rules that protect the measurement.
+
+    ``loop_size`` (shape ``loop`` only; owner decision (a) of PREREG_LOOP2 section 13): the number of main tasks
+    when it is not ``LOOP_SIZE``.  The summary then carries ``loop_size``; without it (or with ``LOOP_SIZE``) the
+    summary is the one of loop 1, key for key."""
     _need(shape in ("loop", "free", "dryrun"), f"unknown shape {shape!r}")
+    _need(loop_size is None or shape == "loop", "a loop size is given for the shape 'loop' only")
+    main_size = LOOP_SIZE if loop_size is None else check_loop_size(loop_size)
     loops = sorted({t.loop for t in tasks})
     _need(len(loops) == 1, f"all tasks must belong to one loop, found {loops}")
     by_role = {r: [t for t in tasks if t.role == r] for r in ROLES}
@@ -580,7 +595,7 @@ def check_task_set(tasks: Sequence[Task], *, shape: str = "loop") -> dict[str, A
                        categories={c: sum(1 for t in tasks if t.category == c) for c in CATEGORIES})
     if shape == "loop":
         _need(summary["dryrun"] == 0, "a loop file holds no dry-run task: the dry run has its own file")
-        _need(summary["main"] == LOOP_SIZE, f"a loop has {LOOP_SIZE} main tasks, found {summary['main']}")
+        _need(summary["main"] == main_size, f"a loop has {main_size} main tasks, found {summary['main']}")
         _need(summary["anchor"] == ANCHOR_SIZE, f"the anchor set has {ANCHOR_SIZE} tasks, found {summary['anchor']}")
         _need(len(summary["repos"]) == N_REPOS, f"a loop runs on {N_REPOS} repositories, found {len(summary['repos'])}")
         for label, rows, size in (("pilot", summary["pilot_per_repo"], PILOT_SIZE),
@@ -588,7 +603,10 @@ def check_task_set(tasks: Sequence[Task], *, shape: str = "loop") -> dict[str, A
             per = size // N_REPOS
             _need(sorted(rows) == sorted(summary["repos"]) and all(v == per for v in rows.values()),
                   f"the {label} set must hold {per} tasks for each of the {N_REPOS} repositories, found {rows}")
+        if main_size != LOOP_SIZE:
+            summary["loop_size"] = main_size
     return summary
+
 
 
 def as_dryrun(tasks: Sequence[Task]) -> list[Task]:
@@ -722,10 +740,16 @@ class Switches:
     doc_check: str = "off"           # A3: selfcheck on a guide that asks for a doc comment the acceptance does not test
     post_edit_tools: tuple[str, ...] = ()  # D: deterministic tools after the edit, before the gates (owner, 25 Dec)
     self_repair: SelfRepair | None = None  # B: mechanical attempts 2 to 4 on the visible gates' output, then the review
+    # v1.0.0 (lesson of loop 2): a few-shot row whose guide is longer than FEWSHOT_MAX_GUIDE_CHARS is shown with its
+    # guide cut at the cap, instead of being left out (every tests and improvement row of loop 2 was left out)
+    fewshot_guide_cut: bool = False
 
 
 LOOP1_SWITCHES = Switches()
-_BOOL_SWITCHES = ("prompt_heuristics", "test_skeleton", "fewshot", "strict_blocks", "lint_new_files")
+_BOOL_SWITCHES = ("prompt_heuristics", "test_skeleton", "fewshot", "strict_blocks", "lint_new_files", "fewshot_guide_cut")
+# Switches added after loop 2 was frozen: written into a lock only when they are on, so a switch file of loop 2
+# still gives the very lock of loop 2 (same keys, same switches_sha256).
+LATE_SWITCHES = ("fewshot_guide_cut",)
 DOC_CHECK_MODES = ("off", "warn", "refuse")
 POST_EDIT_TOOLS = ("ruff_fix", "ruff_format", "cargo_fmt")
 MAX_DRAWS = 10
@@ -778,8 +802,10 @@ def parse_switches(obj: Any) -> Switches:
 
 
 def switches_dict(switches: Switches) -> dict[str, Any]:
-    """Every switch with its value, as written into the lock and into ``run_config.json``."""
-    out: dict[str, Any] = {name: getattr(switches, name) for name in sorted(Switches.__dataclass_fields__)}
+    """Every switch with its value, as written into the lock and into ``run_config.json``; a switch of
+    ``LATE_SWITCHES`` only when it is on."""
+    out: dict[str, Any] = {name: getattr(switches, name) for name in sorted(Switches.__dataclass_fields__)
+                           if name not in LATE_SWITCHES or getattr(switches, name) != getattr(LOOP1_SWITCHES, name)}
     out["draws_by_category"] = dict(switches.draws_by_category) or None
     out["think_for"] = list(switches.think_for)
     out["post_edit_tools"] = list(switches.post_edit_tools)
@@ -1236,19 +1262,23 @@ def _shared_folders(a: str, b: str) -> int:
     return n
 
 
-def choose_fewshot(task: Task, rows: Sequence[Mapping[str, Any]], excluded: Mapping[str, set[str]]) -> Mapping[str, Any] | None:
+def choose_fewshot(task: Task, rows: Sequence[Mapping[str, Any]], excluded: Mapping[str, set[str]], *,
+                   cut_guide: bool = False) -> Mapping[str, Any] | None:
     """The example of a task, by a fixed rule.  Eligible: same repository and category; not a row of the anchor or
     reserve set (by its role, or by the id, content hash or cluster of a held-out task of the run); not the task
     itself or its cluster (id, content hash, cluster); guide and answer short enough; no line of a hidden file of the
     task.  Chosen: the
-    most leading folders shared by the two first files, then the same file name, then the smallest task id."""
+    most leading folders shared by the two first files, then the same file name, then the smallest task id.
+
+    ``cut_guide`` (switch ``fewshot_guide_cut``): a guide longer than ``FEWSHOT_MAX_GUIDE_CHARS`` does not make a row
+    ineligible (``fewshot_block`` then shows it cut).  The hidden-line rule still reads the whole guide."""
     first = task.allowed_files[0]
     ok = [r for r in rows
           if r["repo"] == task.repo and r["category"] == task.category and r["role"] not in ("anchor", "reserve")
           and r["task_id"] != task.id and r["task_id"] not in excluded.get("ids", ())
           and r.get("content_sha256") not in ({task.content_sha256} | set(excluded.get("hashes", ())))
           and r.get("cluster") not in ({task.cluster} | set(excluded.get("clusters", ())))
-          and len(r["guide"]) <= FEWSHOT_MAX_GUIDE_CHARS and len(r["answer"]) <= FEWSHOT_MAX_ANSWER_CHARS
+          and (cut_guide or len(r["guide"]) <= FEWSHOT_MAX_GUIDE_CHARS) and len(r["answer"]) <= FEWSHOT_MAX_ANSWER_CHARS
           and hidden_line_quoted(task, r["guide"] + "\n" + r["answer"]) is None]
     if not ok:
         return None
@@ -1256,10 +1286,22 @@ def choose_fewshot(task: Task, rows: Sequence[Mapping[str, Any]], excluded: Mapp
                                   Path(str(r.get("first_file") or "")).name != Path(first).name, r["task_id"]))
 
 
-def fewshot_block(row: Mapping[str, Any]) -> str:
+FEWSHOT_GUIDE_CUT_MARK = "[... the rest of this guide is cut]"
+
+
+def shown_guide(guide: str, *, cut_guide: bool = False) -> str:
+    """The guide of a few-shot row as the prompt shows it: whole, or (``cut_guide``) cut at
+    ``FEWSHOT_MAX_GUIDE_CHARS`` characters with a visible mark."""
+    text = str(guide).strip()
+    if not cut_guide or len(text) <= FEWSHOT_MAX_GUIDE_CHARS:
+        return text
+    return text[:FEWSHOT_MAX_GUIDE_CHARS].rstrip() + "\n" + FEWSHOT_GUIDE_CUT_MARK
+
+
+def fewshot_block(row: Mapping[str, Any], *, cut_guide: bool = False) -> str:
     return (f"An example: an answer that was accepted for another task of this repository ({row['category']}). It shows "
             "the format and the size of a good change; your task is different.\n"
-            f"Its guide:\n-----\n{str(row['guide']).strip()}\n-----\n"
+            f"Its guide:\n-----\n{shown_guide(str(row['guide']), cut_guide=cut_guide)}\n-----\n"
             f"Its answer:\n-----\n{str(row['answer']).strip()}\n-----\n")
 
 
@@ -2765,6 +2807,192 @@ def ci_infra_reruns(rollup: Sequence[Mapping[str, Any]] | None, repo: str) -> li
     return [f"gh run rerun {run} --failed -R {repo}" for run in runs]
 
 
+# --- kill criterion 4 after a loop merge: pre-existing failures and one re-run (v1.0.0, off by default) ------
+#
+# Lessons of loops 1 and 2: a check of the default branch that failed on a loop's merge commit was read as "the
+# merged PR breaks the default branch" (STOP_MERGING) although (i) it also failed on the commit before the merge,
+# or (ii) it passed when re-run (a HiveMind concurrency soak test).  Owner decision (e) of PREREG_LOOP2 section 13:
+# one automatic re-run of the failed jobs before STOP_MERGING; STOP only if the re-run fails too.  Both rules are
+# options of ``collect`` (``--kill4-preexisting``, ``--kill4-rerun``); without them nothing below is called.
+#
+# A check is never matched by its name alone: two workflows can each have a job called "test".  On one commit a
+# check is (app, GitHub Actions run id, check name) - a re-run of the failed jobs keeps the run id and gives the job
+# a new check-run id; across two commits (the first-parent rule) it is (app, workflow file, check name).
+
+KILL4_RERUN_WAIT_MINUTES = 180  # from the FIRST failed reading: no passing re-run by then means STOP (fail closed)
+KILL4_FINAL = ("flaky", "failed_again", "stopped")
+
+
+def check_name(item: Mapping[str, Any]) -> str:
+    return str(item.get("name") or item.get("context") or "?")
+
+
+def check_key(item: Mapping[str, Any]) -> str:
+    """Identity of a check on one commit: its app, its GitHub Actions run (kept by a re-run) and its name."""
+    job = actions_job(item)
+    app = str(item.get("app") or "?")
+    return f"{app}|run:{job[0]}|{check_name(item)}" if job else f"{app}|{check_name(item)}"
+
+
+def check_workflow_key(item: Mapping[str, Any]) -> str | None:
+    """Identity of a check across commits: app, workflow file (``workflow``, read from the runs API by the runner)
+    and name.  None for a GitHub Actions check whose workflow is unknown: it is then never matched."""
+    app = str(item.get("app") or "?")
+    if actions_job(item) is None:
+        return f"{app}|{check_name(item)}"
+    return f"{app}|wf:{item['workflow']}|{check_name(item)}" if item.get("workflow") else None
+
+
+def check_bucket(item: Mapping[str, Any]) -> str:
+    """``success`` | ``skipped`` | ``pending`` | ``failed`` | ``infra``, as ``ci_summary`` sorts a check."""
+    state = check_state(item)
+    return ("success" if state in _CI_PASS else "skipped" if state in _CI_SKIP
+            else "pending" if state in _CI_PENDING else "infra" if check_is_infra(item) else "failed")
+
+
+def latest_checks(checks: Sequence[Mapping[str, Any]] | None) -> dict[str, Mapping[str, Any]]:
+    """The newest check (highest check-run id) of each identity."""
+    out: dict[str, Mapping[str, Any]] = {}
+    for item in checks or []:
+        k = check_key(item)
+        if k not in out or _check_id(item) > _check_id(out[k]):
+            out[k] = item
+    return out
+
+
+def _check_id(item: Mapping[str, Any]) -> int:
+    try:
+        return int(item.get("id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def kill4_split_preexisting(checks: Sequence[Mapping[str, Any]], parent_checks: Any,
+                            parent_sha: str) -> tuple[list[str], dict[str, Any]]:
+    """The failed checks of a merge commit that are pre-existing: the SAME check (app, workflow file, job name)
+    FAILED on the merge commit's first parent.  A parent check that is missing, pending, stopped by GitHub or
+    unreadable does not count, nor a check whose workflow is unknown.  Returns (their identities, what was read)."""
+    readable = isinstance(parent_checks, list)
+    parent_failed = {wk for item in latest_checks(parent_checks if readable else []).values()
+                     if check_bucket(item) == "failed" for wk in [check_workflow_key(item)] if wk is not None}
+    pre = sorted(k for k, item in latest_checks(checks).items() if check_bucket(item) == "failed"
+                 and check_workflow_key(item) in parent_failed)
+    seen = ({"sha": parent_sha, "failed": sorted(parent_failed)} if readable else
+            {"sha": parent_sha, "error": str((parent_checks or {}).get("error") if isinstance(parent_checks, Mapping)
+                                             else "no first parent")[:200]})
+    return pre, seen
+
+
+def kill4_summary(checks: Sequence[Mapping[str, Any]], *, preexisting: Iterable[str] = (), held: Iterable[str] = (),
+                  failing: Iterable[str] = ()) -> dict[str, Any]:
+    """``ci_summary`` of the newest check of each identity, with the kill-4 readings: ``preexisting`` failures in
+    their own list, ``held`` failures reported as pending (also in ``rerun_pending``), ``failing`` identities
+    reported as failed whatever they show (a re-run that was cancelled, skipped or is gone)."""
+    pre, hold, fail = set(preexisting), set(held), set(failing)
+    out: dict[str, list[str]] = {"success": [], "skipped": [], "pending": [], "failed": [], "infra": [],
+                                 "preexisting": [], "rerun_pending": []}
+    latest = latest_checks(checks)
+    for k, item in latest.items():
+        bucket = check_bucket(item)
+        if k in fail:
+            bucket = "failed"
+        elif k in hold:
+            out["rerun_pending"].append(check_name(item))
+            bucket = "pending"
+        elif k in pre and bucket == "failed":
+            bucket = "preexisting"
+        out[bucket].append(check_name(item))
+    out["failed"] += [k.rsplit("|", 1)[-1] for k in sorted(fail - set(latest))]  # gone after the re-run
+    out["pending"] += [k.rsplit("|", 1)[-1] for k in sorted(hold - set(latest) - fail)]
+    total = sum(len(v) for b, v in out.items() if b not in ("preexisting", "rerun_pending")) + len(out["preexisting"])
+    return {"total": total, **out}
+
+
+def _kill4_waited(state: Mapping[str, Any] | None, now: dt.datetime) -> float:
+    """Minutes since the first failed reading (infinite when the time cannot be read: fail closed)."""
+    try:
+        return (now - parse_utc(str((state or {}).get("first_failed_at")))).total_seconds() / 60
+    except ValueError:
+        return float("inf")
+
+
+def kill4_rerun_plan(checks: Sequence[Mapping[str, Any]], state: Mapping[str, Any] | None, *, merge_sha: str,
+                     now: dt.datetime, preexisting: Iterable[str] = ()) -> dict[str, Any]:
+    """What ``collect --kill4-rerun`` does with the checks of one merge commit.
+
+    ``checks``: the check runs of the merge commit (with ids, links and apps); ``state``: the ``kill4`` record of the
+    PR; ``preexisting``: identities already read as pre-existing.  Returns ``{"action", "why", "after", "state",
+    "runs", "changed"}`` with ``action``:
+
+    * ``none``: nothing failed, or every re-run check completed SUCCESS: ``state.result`` = ``flaky``;
+    * ``wait``: the failures are reported as pending (the failed check's own run still has jobs running, or the
+      re-run has not completed yet), within ``KILL4_RERUN_WAIT_MINUTES`` of the first failed reading;
+    * ``rerun``: re-run ``runs`` (``gh run rerun RUN --failed``) once; the runner then sets ``rerun_requested``;
+    * ``stop``: kill criterion 4 as before.  At once when a re-run check completes with anything but SUCCESS
+      (failure, cancelled, skipped, timed out), when a check cannot be re-run (not GitHub Actions), when a new
+      failure appears after the one re-run, or when a failure was already final; and when no passing re-run came
+      within ``KILL4_RERUN_WAIT_MINUTES`` of the first failed reading.
+    """
+    latest = latest_checks(checks)
+    pre = set(preexisting)
+    st = dict(state) if isinstance(state, Mapping) and state.get("merge_commit") == merge_sha else {}
+    result = st.get("result")
+    bucket = {k: check_bucket(item) for k, item in latest.items()}
+    failed = sorted(k for k, b in bucket.items() if b == "failed" and k not in pre)
+
+    def plan(action: str, why: str, new_state: Mapping[str, Any], *, held: Iterable[str] = (),
+             failing: Iterable[str] = (), runs: Sequence[str] = ()) -> dict[str, Any]:
+        new = dict(new_state)
+        return {"action": action, "why": why, "runs": list(runs), "state": new, "changed": new != st,
+                "after": kill4_summary(checks, preexisting=pre, held=held, failing=failing)}
+
+    if result in KILL4_FINAL:
+        if failed:
+            return plan("stop", f"failed after the one re-run already used (result {result})",
+                        {**st, "result": result if result != "flaky" else "failed_again"}, failing=failed)
+        return plan("none", "", st)
+    if result == "rerun_requested":
+        recorded = dict(st.get("failed") or {})
+        problems, waiting = [], []
+        for k, old in sorted(recorded.items()):
+            item = latest.get(k)
+            if item is None or str(item.get("id")) == str(old) or bucket[k] == "pending":
+                waiting.append(k)        # gone, the old reading, or the re-run still running: not a pass yet
+            elif bucket[k] != "success":
+                problems.append(k)       # failed, cancelled, skipped or timed out again: no pass
+        problems += [k for k in failed if k not in recorded]  # a new failure after the one re-run
+        if problems:
+            return plan("stop", f"the re-run did not pass: {[k.rsplit('|', 1)[-1] for k in problems]}",
+                        {**st, "result": "failed_again"}, failing=problems)
+        if not waiting:
+            return plan("none", "every re-run check passed: the failure was flaky",
+                        {**st, "result": "flaky", "passed_at": iso_utc(now)})
+        if _kill4_waited(st, now) >= KILL4_RERUN_WAIT_MINUTES:
+            return plan("stop", f"no passing re-run within {KILL4_RERUN_WAIT_MINUTES} minutes of the first failed "
+                        "reading", {**st, "result": "failed_again"}, failing=waiting)
+        return plan("wait", "re-run asked for, not completed yet", st, held=waiting)
+    if not failed:
+        return plan("none", "", st)
+    first = {**st, "merge_commit": merge_sha, "first_failed_at": st.get("first_failed_at") or iso_utc(now)}
+    if _kill4_waited(first, now) >= KILL4_RERUN_WAIT_MINUTES:
+        return plan("stop", f"failed for {KILL4_RERUN_WAIT_MINUTES} minutes without a re-run",
+                    {**first, "result": "stopped"}, failing=failed)
+    jobs = {k: actions_job(latest[k]) for k in failed}
+    no_job = sorted(k for k, j in jobs.items() if j is None)
+    if no_job:
+        return plan("stop", f"not a GitHub Actions job, cannot be re-run: {[k.rsplit('|', 1)[-1] for k in no_job]}",
+                    {**first, "result": "stopped"}, failing=failed)
+    runs = sorted({j[0] for j in jobs.values() if j}, key=int)
+    busy = sorted({j[0] for k, item in latest.items() if bucket[k] == "pending" for j in [actions_job(item)]
+                   if j and j[0] in runs})
+    if busy:  # GitHub refuses to re-run a workflow run that is still running
+        return plan("wait", f"the failed checks' runs {busy} still have jobs running: the re-run waits for them",
+                    first, held=failed)
+    return plan("rerun", "one automatic re-run of the failed jobs (owner decision (e) of PREREG_LOOP2)",
+                {**first, "failed": {k: str(latest[k].get("id") or "") for k in failed}, "runs": runs},
+                held=failed, runs=runs)
+
+
 def allowed_merge_methods(repo_info: Mapping[str, Any]) -> list[str]:
     return [m for m in MERGE_METHODS if repo_info.get(_REPO_METHOD_KEYS[m]) is True]
 
@@ -2804,6 +3032,7 @@ def parse_merge_reviews_text(text: str) -> dict[str, MergeReview]:
 
 
 MAX_BASE_UPDATE_MERGES = 10   # merges of the base branch accepted after the loop's own commit
+NO_CI_GRACE_MINUTES = 30      # an owner-listed no-CI repository: no merge sooner after the PR was opened
 
 
 def is_commit_id(text: Any) -> bool:
@@ -2878,13 +3107,35 @@ def base_update_check(*, recorded_head: str, pr_head: str, chain: Sequence[Mappi
             "commits": commits}
 
 
+def minutes_since_push(record: Mapping[str, Any] | None, pr: Mapping[str, Any], now: dt.datetime) -> float:
+    """Minutes since the PR's current head was pushed: from the later of its opening and its newest commit (an
+    "Update branch" makes a new head).  -1 when neither can be read, so that no grace is ever taken as over."""
+    times = []
+    try:
+        times.append(parse_utc(str((record or {}).get("opened_at"))))
+    except ValueError:
+        pass
+    for c in pr.get("commits") or []:
+        try:
+            times.append(parse_github_time(str(c["committedDate"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return (now - max(times)).total_seconds() / 60 if times else -1.0
+
+
 def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[str, Any],  # noqa: C901, PLR0912, PLR0915
                    review: MergeReview | None, repo_info: Mapping[str, Any], repo_has_ci: bool,
                    gates_passed: bool, now: dt.datetime, include_frontier: bool = False,
                    include_dryrun: bool = False, prefer_method: str = "squash",
-                   base_update: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                   base_update: Mapping[str, Any] | None = None, no_ci_approved: bool = False) -> dict[str, Any]:
     """May the frontier session merge this loop PR?  Every condition must hold; each failed one
     is named in ``reasons``.  The runner's other commands never merge: only ``merge-reviewed`` asks.
+
+    ``no_ci_approved`` (v1.0.0; the repository is in the owner policy's ``no_ci_repos`` and shows no CI for PRs): a
+    PR on which CI reported no check at all is merged on its ``ok`` merge row and its passing sandbox gates (basis
+    ``owner_no_ci``), once ``NO_CI_GRACE_MINUTES`` have passed since its current head was pushed
+    (``minutes_since_push``), instead of being refused ``ci_has_reported_no_check_yet``.  A PR with any check keeps
+    every CI rule.
 
     A PR head that is not the recorded one is accepted only with a ``base_update_check`` that is ok for this
     very head (an "Update branch" merge that leaves the diff unchanged).  The merge review, the CI and
@@ -2946,7 +3197,15 @@ def merge_decision(*, task: Task, record: Mapping[str, Any] | None, pr: Mapping[
     ci = ci_summary(pr.get("statusCheckRollup"))
     basis = "ci"
     if ci["total"] == 0:
-        if repo_has_ci:
+        if repo_has_ci and no_ci_approved:
+            age = minutes_since_push(record, pr, now)
+            if not gates_passed:
+                reasons.append("no_ci_and_no_passing_sandbox_record")
+            elif age < NO_CI_GRACE_MINUTES:
+                reasons.append("no_ci_grace_not_over")  # CI may still register its checks
+            else:
+                basis = "owner_no_ci"  # the owner listed this repository: its loop PRs get no CI
+        elif repo_has_ci:
             reasons.append("ci_has_reported_no_check_yet")
         elif gates_passed:
             basis = "sandbox_only"  # repository without CI: the recorded sandbox checks and acceptance stand in

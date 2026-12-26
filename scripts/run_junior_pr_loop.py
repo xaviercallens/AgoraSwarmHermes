@@ -79,6 +79,9 @@ sys.path.insert(0, str(_HERE))
 import run_ow_autonomy_wave as wave  # noqa: E402  (sandbox, repo cache, GPU guards of the night waves)
 from agora_control import junior_loop as jl  # noqa: E402
 from agora_control import ow_autonomy as ow  # noqa: E402
+from agora_control.control_center import policy as owner_policy  # noqa: E402
+from agora_control.control_center import strict_updates  # noqa: E402
+from agora_control.control_center.gh import Gh  # noqa: E402
 
 DISK2 = wave.DISK2
 DEFAULT_CACHE = DISK2 / "agora_control" / "cache" / "junior_loop"
@@ -421,9 +424,10 @@ class Loop:
             if skeleton:
                 extras = replace(extras, skeleton=jl.skeleton_block(target, source, skeleton), skeleton_from=source)
         if self.switches.fewshot:
-            row = jl.choose_fewshot(task, self.fewshot_rows, jl.held_out(self.tasks))
+            cut = self.switches.fewshot_guide_cut  # v1.0.0; off in every run frozen before it
+            row = jl.choose_fewshot(task, self.fewshot_rows, jl.held_out(self.tasks), cut_guide=cut)
             if row is not None:
-                extras = replace(extras, fewshot=jl.fewshot_block(row), fewshot_task=str(row["task_id"]))
+                extras = replace(extras, fewshot=jl.fewshot_block(row, cut_guide=cut), fewshot_task=str(row["task_id"]))
         return extras
 
     def build_prompt(self, task: jl.Task, correction: jl.Correction | None = None,
@@ -934,7 +938,7 @@ def load_fewshot(path: str | None, switches: dict[str, Any] | None) -> str | Non
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
         tasks, sha = jl.load_tasks(Path(args.tasks))
-        summary = jl.check_task_set(tasks, shape=args.shape)
+        summary = jl.check_task_set(tasks, shape=args.shape, loop_size=args.loop_size)
     except jl.TaskError as exc:
         raise Refused(f"{args.tasks}: {exc}") from exc
     if args.shape != "dryrun":
@@ -954,7 +958,7 @@ def cmd_draw_sets(args: argparse.Namespace) -> int:
         out = jl.assign_sets(rows, seed=args.seed, anchor_per_repo=args.anchor_per_repo,
                              reserve_per_repo=args.reserve_per_repo, pilot_per_repo=args.pilot_per_repo)
         text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in out)
-        summary = jl.check_task_set(jl.parse_tasks_text(text), shape=args.shape)
+        summary = jl.check_task_set(jl.parse_tasks_text(text), shape=args.shape, loop_size=args.loop_size)
     except jl.TaskError as exc:
         raise Refused(f"{args.inventory}: {exc}") from exc
     if Path(args.out).exists():
@@ -967,7 +971,7 @@ def cmd_draw_sets(args: argparse.Namespace) -> int:
 def cmd_freeze(args: argparse.Namespace) -> int:
     try:
         tasks, sha = jl.load_tasks(Path(args.tasks))
-        summary = jl.check_task_set(tasks, shape=args.shape)
+        summary = jl.check_task_set(tasks, shape=args.shape, loop_size=args.loop_size)
     except jl.TaskError as exc:
         raise Refused(f"{args.tasks}: {exc}") from exc
     dry = check_dryrun_receipt(args.dryrun_receipt, [t.id for t in tasks]) if args.shape != "dryrun" else None
@@ -1896,19 +1900,150 @@ def with_check_evidence(repo: str, rollup: Any) -> list[dict[str, Any]]:
     return out
 
 
-def commit_checks(repo: str, ref: str) -> dict[str, Any]:
-    """CI summary of one commit of a repository (read-only)."""
+def commit_check_items(repo: str, ref: str) -> list[dict[str, Any]] | dict[str, Any]:
+    """The check runs of one commit with their evidence (read-only), or ``{"error": ...}``."""
     data = gh_json(["api", f"repos/{repo}/commits/{ref}/check-runs?per_page=100"])
     if not isinstance(data, dict) or "check_runs" not in data:
         return {"error": str(data)[:200]}
     runs = [{"__typename": "CheckRun", "name": c.get("name"), "status": str(c.get("status", "")).upper(),
              "conclusion": str(c.get("conclusion") or "").upper(), "id": c.get("id"), "detailsUrl": c.get("details_url"),
-             "annotations_count": (c.get("output") or {}).get("annotations_count", 1)} for c in data["check_runs"]]
-    checks = with_check_evidence(repo, runs)
+             "annotations_count": (c.get("output") or {}).get("annotations_count", 1),
+             "app": str((c.get("app") or {}).get("slug") or "")} for c in data["check_runs"]]
+    return with_check_evidence(repo, runs)
+
+
+def checks_summary(repo: str, checks: list[dict[str, Any]] | dict[str, Any]) -> dict[str, Any]:
+    if isinstance(checks, dict):
+        return dict(checks)
     out = jl.ci_summary(checks)
     if out["infra"]:  # suggested only: nothing runs it
         out["infra_rerun"] = jl.ci_infra_reruns(checks, repo)
     return out
+
+
+def commit_checks(repo: str, ref: str) -> dict[str, Any]:
+    """CI summary of one commit of a repository (read-only)."""
+    return checks_summary(repo, commit_check_items(repo, ref))
+
+
+def with_workflows(repo: str, checks: list[dict[str, Any]], cache: dict[str, str]) -> list[dict[str, Any]]:
+    """v1.0.0, kill-4 options only: the workflow file of each FAILED GitHub Actions check (``workflow``, from the
+    runs API, read-only), so that a check is matched across commits by workflow and job, never by name alone.
+    A run that cannot be read leaves the check without a workflow: it is then never read as pre-existing."""
+    out = []
+    for item in checks:
+        item = dict(item)
+        job = jl.actions_job(item)
+        if job and jl.check_bucket(item) == "failed":
+            if job[0] not in cache:
+                info = gh_json(["api", f"repos/{repo}/actions/runs/{job[0]}"])
+                cache[job[0]] = str(info.get("path") or info.get("name") or "") if isinstance(info, dict) else ""
+            if cache[job[0]]:
+                item["workflow"] = cache[job[0]]
+        out.append(item)
+    return out
+
+
+def first_parent(repo: str, sha: str) -> str:
+    commit = gh_json(["api", f"repos/{repo}/commits/{sha}"])
+    if not isinstance(commit, dict) or "error" in commit:
+        return ""
+    parents = [str((p or {}).get("sha") or "") for p in (commit.get("parents") or [])]
+    return parents[0] if parents else ""
+
+
+def preexisting_of(repo: str, sha: str, items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    """``--kill4-preexisting``: (the checks with their workflows, the identities of the failed checks of ``sha``
+    that FAILED the same way on its first parent, what was read on the parent).  Nothing is read when nothing
+    failed."""
+    if not any(jl.check_bucket(i) == "failed" for i in items):
+        return items, [], {}
+    cache: dict[str, str] = {}
+    items = with_workflows(repo, items, cache)
+    parent = first_parent(repo, sha)
+    parent_items = commit_check_items(repo, parent) if parent else {"error": "no first parent"}
+    if isinstance(parent_items, list):
+        parent_items = with_workflows(repo, parent_items, cache)
+    pre, seen = jl.kill4_split_preexisting(items, parent_items, parent)
+    return items, pre, seen
+
+
+def own_merge_ci(loop: Loop, repo: str, branch: str, merges: dict[str, str]) -> dict[str, Any]:
+    """``merge-reviewed --kill4-preexisting``: the CI of the default branch, its head resolved once.  A failure is
+    read as pre-existing only when that head is a merge commit of THIS run's loop PRs, against its first parent
+    (``merges``: merge commit -> task id); any other head (another run's, a person's) blocks as before."""
+    head = gh_json(["api", f"repos/{repo}/commits/{branch}"])
+    sha = str(head.get("sha") or "") if isinstance(head, dict) and "error" not in head else ""
+    if not sha:
+        return {"error": f"cannot resolve the head of {branch}"}
+    items = commit_check_items(repo, sha)
+    if isinstance(items, dict) or sha not in merges:
+        return checks_summary(repo, items)
+    items, pre, seen = preexisting_of(repo, sha, items)
+    out = jl.kill4_summary(items, preexisting=pre)
+    out["head_sha"] = sha
+    if pre:
+        out["first_parent"] = seen
+    return out
+
+
+def kill4_record(loop: Loop, row: dict[str, Any]) -> None:
+    """Append one kill-criterion-4 decision to ``kill4.jsonl`` of the run (append only, never in a dry run)."""
+    if loop.args.dry_run:
+        return
+    with (loop.run_dir / "kill4.jsonl").open("a") as fh:
+        fh.write(json.dumps({"at": jl.iso_utc(now()), **row}, sort_keys=True) + "\n")
+
+
+def kill4_after_merge(loop: Loop, t: jl.Task, rec: dict[str, Any], merge_sha: str) -> dict[str, Any]:
+    """The CI of the default branch after a loop merge, read for kill criterion 4 with the options of v1.0.0.
+    Without ``--kill4-preexisting`` and ``--kill4-rerun`` it is ``commit_checks`` of the merge commit, as before."""
+    a = loop.args
+    items = commit_check_items(t.repo, merge_sha)
+    with_pre, with_rerun = getattr(a, "kill4_preexisting", False), getattr(a, "kill4_rerun", False)
+    if isinstance(items, dict) or not (with_pre or with_rerun):
+        return checks_summary(t.repo, items)
+    base = {"task_id": t.id, "repo": t.repo, "merge_commit": merge_sha}
+    pre: list[str] = []
+    if with_pre:
+        items, pre, seen = preexisting_of(t.repo, merge_sha, items)
+        if pre and rec.get("kill4_preexisting") != pre:  # recorded once per change, not at every collect
+            kill4_record(loop, {**base, "action": "preexisting", "checks": pre, "first_parent": seen})
+        if pre or "kill4_preexisting" in rec:
+            rec["kill4_preexisting"] = pre
+    if not with_rerun:
+        after = jl.kill4_summary(items, preexisting=pre)
+        if after["infra"]:
+            after["infra_rerun"] = jl.ci_infra_reruns(items, t.repo)
+        return after
+    state = rec.get("kill4") if isinstance(rec.get("kill4"), dict) else None
+    plan = jl.kill4_rerun_plan(items, state, merge_sha=merge_sha, now=now(), preexisting=pre)
+    entry = {**base, "action": plan["action"], "why": plan["why"], "checks": sorted((plan["state"].get("failed") or {}))}
+    if plan["action"] == "rerun":
+        if a.dry_run:
+            log(f"{t.id}: would re-run {plan['runs']} of {merge_sha[:8]} once (dry run: not asked)")
+            return plan["after"]
+        refused = []
+        for run_id in plan["runs"]:
+            cp = run(["gh", "run", "rerun", str(run_id), "--failed", "-R", t.repo], timeout=120)
+            if cp.returncode != 0:
+                refused.append(f"{run_id}: {jl.redact_public(cp.stderr.strip()[-200:], loop.roots())}")
+        if refused:
+            rec["kill4"] = {**plan["state"], "result": "stopped", "why": f"the re-run could not be asked for: {refused}"}
+            kill4_record(loop, {**entry, "action": "stop", "why": rec["kill4"]["why"]})
+            return jl.kill4_summary(items, preexisting=pre, failing=list(plan["state"].get("failed") or {}))
+        rec["kill4"] = {**plan["state"], "result": "rerun_requested", "requested_at": jl.iso_utc(now())}
+        kill4_record(loop, {**entry, "runs": plan["runs"]})
+        log(f"{t.id}: kill criterion 4 not read yet: failed checks of {merge_sha[:8]} re-run once ({plan['runs']})")
+        return plan["after"]
+    if plan["state"]:
+        rec["kill4"] = plan["state"]
+    if plan["changed"]:  # one row per change of the state, not one per collect
+        flaky = plan["state"].get("result") == "flaky"
+        kill4_record(loop, {**entry, "action": "flaky" if flaky else plan["action"]})
+        if flaky:
+            log(f"{t.id}: every re-run check of {merge_sha[:8]} passed: recorded as flaky, merging goes on")
+    return plan["after"]  # a stop puts the checks that did not pass in "failed": STOP_MERGING
 
 
 def base_update_evidence(task: jl.Task, rec: dict[str, Any], pr: dict[str, Any]) -> dict[str, Any]:
@@ -1964,7 +2099,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             merge_sha = (pr.get("mergeCommit") or {}).get("oid")
             if rec["merged"] and merge_sha:
                 rec["merge_commit"] = merge_sha
-                rec["base_ci_after_merge"] = commit_checks(t.repo, merge_sha)
+                rec["base_ci_after_merge"] = kill4_after_merge(loop, t, rec, merge_sha)
                 if rec["base_ci_after_merge"].get("failed"):  # an infra check is no failure: it is waited for
                     broke.append(t.id)
         if not args.dry_run:
@@ -1981,6 +2116,45 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- merge (frontier session only)
+
+NO_CI_EVENTS = ("schedule", "workflow_dispatch", "repository_dispatch")  # workflow runs that are not CI of a push or PR
+
+
+def repo_ci_evidence(repo: str, branch: str, pr_number: int) -> str | None:
+    """v1.0.0 (owner policy ``no_ci_repos``): evidence that the repository does run CI for PRs, or None.  Evidence: a
+    check on one of its recent PRs (other than this one), or a check on the default branch's head that comes from
+    another app or from a workflow run of a push or pull-request event.  An unreadable answer is evidence."""
+    prs = gh_json(["pr", "list", "-R", repo, "--state", "all", "--limit", "20", "--json", "number,statusCheckRollup"])
+    if not isinstance(prs, list):
+        return "its recent PRs cannot be read"
+    for p in prs:
+        if isinstance(p, dict) and int(p.get("number") or 0) != pr_number and p.get("statusCheckRollup"):
+            return f"PR #{p.get('number')} has checks"
+    items = commit_check_items(repo, branch)
+    if isinstance(items, dict):
+        return f"the checks of {branch} cannot be read"
+    for item in items:
+        job = jl.actions_job(item)
+        if job is None:
+            return f"{branch} has the check {jl.check_name(item)!r} of another app"
+        info = gh_json(["api", f"repos/{repo}/actions/runs/{job[0]}"])
+        event = info.get("event") if isinstance(info, dict) else None
+        if event not in NO_CI_EVENTS:
+            return f"{branch} has the check {jl.check_name(item)!r} of a workflow run on {event or 'an unreadable event'}"
+    return None
+
+
+def no_ci_allowed(policy: Any, t: jl.Task, rec: dict[str, Any], cache: dict[str, Any], run_name: str) -> bool:
+    """The owner policy lists the repository for this run and now, and the repository shows no CI for PRs."""
+    if not policy.allows_no_ci(t.repo, now=now(), run=run_name):
+        return False
+    key = ("no_ci_evidence", t.repo)
+    if key not in cache:
+        cache[key] = repo_ci_evidence(t.repo, t.base_branch, int(rec.get("pr_number") or 0))
+        if cache[key]:
+            log(f"{t.repo}: listed as a no-CI repository, but {cache[key]}: CI is waited for as usual")
+    return cache[key] is None
+
 
 def append_merge_row(loop: Loop, row: dict[str, Any]) -> None:
     path = loop.run_dir / "merges.jsonl"
@@ -2002,6 +2176,10 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
         return jl.EXIT_NEVER_STARTED
     if (loop.run_dir / "STOP_MERGING").exists():
         raise Refused("STOP_MERGING is present in the run directory: a merged PR broke a default branch")
+    try:  # v1.0.0: the repositories the owner listed as getting no CI (none without --owner-policy)
+        policy = owner_policy.load_policy(args.owner_policy)
+    except owner_policy.PolicyError as exc:
+        raise Refused(f"--owner-policy: {exc}") from exc
     f = loop.run_dir / "reviews_merge.jsonl"
     try:
         reviews = jl.parse_merge_reviews_text(f.read_text()) if f.exists() else {}
@@ -2028,7 +2206,12 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
                 "base": {}}
         cache = repo_cache[t.repo]
         if t.base_branch not in cache["base"]:
-            cache["base"][t.base_branch] = commit_checks(t.repo, t.base_branch)
+            if args.kill4_preexisting:  # v1.0.0: only this run's own merge commit, against its first parent
+                merges = {str(r.get("merge_commit")): x.id for x in loop.tasks if x.repo == t.repo
+                          for r in [loop.pr_record(x.id) or {}] if r.get("merge_commit")}
+                cache["base"][t.base_branch] = own_merge_ci(loop, t.repo, t.base_branch, merges)
+            else:
+                cache["base"][t.base_branch] = commit_checks(t.repo, t.base_branch)
         pr = gh_json(["pr", "view", str(rec["pr_number"]), "-R", t.repo, "--json", PR_VIEW_FIELDS])
         st = loop.state(t)
         draw = loop.winning_draw(t, st)
@@ -2043,7 +2226,8 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
                 task=t, record=rec, pr=pr, review=reviews.get(t.id), repo_info=cache["info"],
                 repo_has_ci=cache["has_ci"], gates_passed=bool(draw and draw.get("passed")), now=now(),
                 include_frontier=args.include_frontier_patches, include_dryrun=args.include_dryrun,
-                prefer_method=args.prefer_method, base_update=base_update_evidence(t, rec, pr) if moved else None)
+                prefer_method=args.prefer_method, base_update=base_update_evidence(t, rec, pr) if moved else None,
+                no_ci_approved=no_ci_allowed(policy, t, rec, cache, loop.run_dir.name))
         if st["outcome"] != rec.get("producer"):
             decision["reasons"].append("loop_outcome_differs_from_the_pr_record")
         base_ci = cache["base"][t.base_branch]
@@ -2082,10 +2266,56 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
                                if decision.get("updated_from_base") else {})})
         if decision["ci_basis"] == "sandbox_only" and decision["merge"]:
             log(f"{t.id}: {t.repo} has no CI at all; the merge rests on the recorded sandbox checks and acceptance")
+        if decision["ci_basis"] == "owner_no_ci" and decision["merge"]:
+            log(f"{t.id}: no check ran on this PR and the owner policy lists {t.repo} as a repository whose loop PRs "
+                "get no CI; the merge rests on the ok merge row and the recorded sandbox checks and acceptance")
         log(f"{t.id}: {row['decision']} {row['reasons'] or ''}")
         if not args.dry_run:
             append_merge_row(loop, row)
     log(f"merged {merged} PR(s)" + (" (dry run: nothing merged, nothing logged)" if args.dry_run else ""))
+    return jl.EXIT_OK
+
+
+def update_state_dir(args: argparse.Namespace, run_dir: Path) -> Path:
+    """The folder of the per-repository state files of the branch updates, shared with the stand-alone
+    ``control_center.py strict-branch-updater``: ``--update-state-dir``, else ``$AGORA_CONTROL_DIR``, else the control
+    root of the standard layout ``<root>/verified_runs/<run>``; ``<root>/maintenance/strict_branch_updater``."""
+    if args.update_state_dir:
+        return Path(args.update_state_dir)
+    root = os.environ.get("AGORA_CONTROL_DIR")
+    if root:
+        return Path(root) / "maintenance" / "strict_branch_updater"
+    if run_dir.resolve().parent.name == "verified_runs":
+        return run_dir.resolve().parent.parent / "maintenance" / "strict_branch_updater"
+    raise Refused("update-branch: give --update-state-dir (or AGORA_CONTROL_DIR): the run is not under verified_runs/")
+
+
+def cmd_update_branch(args: argparse.Namespace) -> int:
+    """v1.0.0 (the supervisor plans it with ``strict_update_repos``): on each repository of ``--repos`` that requires
+    up-to-date branches, one GitHub "Update branch" at a time for this run's loop PRs whose latest merge row is
+    ``ok``, and the carry-over of an ``ok`` merge row to the new head when the PR's change equals its change at the
+    reviewed head (``agora_control.control_center.strict_updates``).  The carry-over row is checked by this
+    harness and appended under the run's lock; ``merge-reviewed`` then checks the new head again
+    (``jl.base_update_check``).  Never merges, closes or edits a PR's text; never a force push."""
+    loop = Loop(args)
+    if args.loop is None:
+        raise Refused("update-branch needs --loop N")
+    if PAUSE_FILE.exists():
+        log("PAUSE file present: no branch updated")
+        return jl.EXIT_NEVER_STARTED
+    if (loop.run_dir / "STOP_MERGING").exists():
+        log("STOP_MERGING is present: no branch updated")
+        return jl.EXIT_OK
+    repos = sorted({r for r in args.repos.split(",") if r} & {t.repo for t in loop.tasks})
+    if args.dry_run:
+        log(f"dry run: would check {repos} (nothing updated, nothing written)")
+        return jl.EXIT_OK
+    gh = Gh(runner=lambda argv, **kw: run(argv, timeout=120))
+    out = strict_updates.run_tool(gh, repos, [loop.run_dir], None, now(), update_state_dir(args, loop.run_dir),
+                                  lambda m: log(jl.redact_public(m, loop.roots())), harness_src=None)
+    with (loop.run_dir / "update_branch.jsonl").open("a") as fh:
+        for repo, res in out.items():
+            fh.write(json.dumps({"at": jl.iso_utc(now()), "repo": repo, **res}, sort_keys=True) + "\n")
     return jl.EXIT_OK
 
 
@@ -2338,6 +2568,11 @@ PUBLIC_NAMES_HELP = ("public repository names (owner/name or name), one per line
                      "inside one of them, or inside the task's own repository name, is not refused (Amendment 4)")
 
 
+LOOP_SIZE_HELP = ("shape loop only: the number of main tasks when it is not 100 (owner decision (a) of PREREG_LOOP2 "
+                  "section 13: loop 2 has 50); the pilot, anchor and reserve sets keep their sizes. Frozen into the "
+                  "lock's summary as loop_size; without it the lock is the one of loop 1")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                 allow_abbrev=False)
@@ -2368,6 +2603,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--shape", choices=("loop", "dryrun", "free"), default="loop",
                         help="loop: 100 main (10 pilot), 20 anchor, 10 reserve on 5 repositories; dryrun: exactly 5 "
                              "tasks on one repository and one specialisation, never counted; free: toy runs")
+        sp.add_argument("--loop-size", type=int, default=None, help=LOOP_SIZE_HELP)
         sp.add_argument("--strict", action="store_true",
                         help="warn about every task that has neither acceptance.expect_base nor acceptance.tool_probe")
         sp.add_argument("--dryrun-receipt", default=None,
@@ -2389,6 +2625,7 @@ def build_parser() -> argparse.ArgumentParser:
     ds.add_argument("--reserve-per-repo", type=int, default=jl.RESERVE_SIZE // jl.N_REPOS)
     ds.add_argument("--pilot-per-repo", type=int, default=jl.PILOT_SIZE // jl.N_REPOS)
     ds.add_argument("--shape", choices=("loop", "free"), default="loop")
+    ds.add_argument("--loop-size", type=int, default=None, help=LOOP_SIZE_HELP)
     ds.add_argument("--dryrun-receipt", default=None,
                     help="sealed receipt of the dry run: refuse an inventory that holds one of its task ids")
     for name in ("prepare", "selfcheck"):
@@ -2434,6 +2671,14 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("collect", "report", "seal", "export-training", "merge-reviewed"):
         sp = sub.add_parser(name)
         common(sp)
+        if name in ("collect", "merge-reviewed"):
+            sp.add_argument("--kill4-preexisting", action="store_true",
+                            help="v1.0.0, off by default: a failed check of the default branch that also failed on the "
+                                 "commit's first parent is recorded as pre-existing, not as a break")
+        if name == "collect":
+            sp.add_argument("--kill4-rerun", action="store_true",
+                            help="v1.0.0, off by default (owner decision (e) of PREREG_LOOP2): re-run the failed jobs of "
+                                 "a loop's merge commit once before STOP_MERGING; STOP only if the re-run fails too")
         if name in ("seal", "report"):
             sp.add_argument("--dryrun-receipt", default=None,
                             help="sealed receipt of the dry run: the receipt then says what changed in the harness "
@@ -2452,6 +2697,17 @@ def build_parser() -> argparse.ArgumentParser:
                             help="also merge PRs of a dry run (by default none is merged)")
             sp.add_argument("--delete-merged-branch", action="store_true",
                             help="delete the loop's own branch after its PR is merged")
+            sp.add_argument("--owner-policy", default=None,
+                            help="v1.0.0: owner policy file (JSON, agora_control.control_center.policy); a PR of a "
+                                 "repository in its no_ci_repos with no check at all is merged on its ok merge row and "
+                                 "passing sandbox gates after a 30-minute grace. Default: no such repository")
+    ub = sub.add_parser("update-branch")
+    common(ub)
+    ub.add_argument("--repos", required=True,
+                    help="v1.0.0: comma-separated owner/name of the repositories that require up-to-date branches")
+    ub.add_argument("--update-state-dir", default=None,
+                    help="folder of the per-repository state files, shared with control_center.py "
+                         "strict-branch-updater (default: <control root>/maintenance/strict_branch_updater)")
     g = sub.add_parser("gain")
     g.add_argument("--previous", required=True, help="sealed receipt of the earlier loop")
     g.add_argument("--current", required=True, help="sealed receipt of the later loop")
@@ -2462,7 +2718,7 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {"validate": cmd_validate, "draw-sets": cmd_draw_sets, "freeze": cmd_freeze, "prepare": cmd_prepare, "selfcheck": cmd_selfcheck,
             "attempt": cmd_attempt, "frontier": cmd_frontier, "prs": cmd_prs, "collect": cmd_collect,
             "merge-reviewed": cmd_merge_reviewed, "report": cmd_report, "seal": cmd_seal,
-            "export-training": cmd_export_training, "gain": cmd_gain}
+            "export-training": cmd_export_training, "gain": cmd_gain, "update-branch": cmd_update_branch}
 
 
 def kill_scope_leftovers() -> list[int]:

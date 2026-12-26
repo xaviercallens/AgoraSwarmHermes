@@ -51,6 +51,7 @@ from agora_control import junior_loop_review_queue as rq  # noqa: E402
 from agora_control import junior_loop_supervisor as sup  # noqa: E402
 from agora_control import ow_autonomy as ow  # noqa: E402
 from agora_control.config import AgoraPaths  # noqa: E402
+from agora_control.control_center import policy as owner_policy  # noqa: E402
 
 DEFAULT_LAUNCHER = _HERE / "run_junior_pr_loop.sh"
 PAUSE_FILE = Path.home() / "ops" / "PAUSE"
@@ -389,18 +390,24 @@ def cmd_register(args: argparse.Namespace) -> int:
             raise sup.ConfigError(f"--set {key}: the value must be JSON ({exc})") from exc
     if not new.get("launcher"):
         new["launcher"] = str(DEFAULT_LAUNCHER)
-    for key in ("launcher", "private_names_file", "dryrun_receipt"):
+    for key in ("launcher", "private_names_file", "dryrun_receipt", "owner_policy_file"):
         if new.get(key):
             new[key] = str(Path(new[key]).expanduser().resolve())
     cfg = sup.parse_config(new)
-    for key in ("launcher", "private_names_file", "dryrun_receipt"):
+    for key in ("launcher", "private_names_file", "dryrun_receipt", "owner_policy_file"):
         if getattr(cfg, key) and not Path(getattr(cfg, key)).is_file():
             raise sup.ConfigError(f"{key}: no such file")
+    if cfg.owner_policy_file:  # v1.0.0: a policy the runner would refuse is refused here, before any merge step
+        try:
+            owner_policy.load_policy(cfg.owner_policy_file)
+        except owner_policy.PolicyError as exc:
+            raise sup.ConfigError(f"owner_policy_file: {exc}") from exc
     with run_lock(run_dir, wait=True):
         sup.write_json_atomic(path, sup.config_dict(cfg))
         changed = sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k))
         sup.record(run_dir, "config", now(), changed=changed, by="register",
-                   values={k: new.get(k) for k in changed if k not in ("launcher", "private_names_file", "dryrun_receipt")})
+                   values={k: new.get(k) for k in changed
+                           if k not in ("launcher", "private_names_file", "dryrun_receipt", "owner_policy_file")})
     entry = sup.register(registry_path(args.registry), run_dir, active=not args.inactive, now=now())
     print(json.dumps({"run": run_dir.name, "active": entry["active"], "changed": changed, "prs": cfg.prs,
                       "remote_reviews": cfg.remote_reviews, "accept_remote_after_hours": cfg.accept_remote_after_hours,

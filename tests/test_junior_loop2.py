@@ -102,7 +102,8 @@ def test_switches_parse_refuse_unknown_keys_and_bad_values():
     with pytest.raises(jl.SwitchError, match="JSON object"):
         jl.parse_switches(["prompt_heuristics"])
     full = jl.switches_dict(jl.parse_switches({"prompt_heuristics": True}))
-    assert full["prompt_heuristics"] is True and set(full) == set(jl.Switches.__dataclass_fields__)
+    # every switch of loop 2 written out; a switch added after loop 2 (LATE_SWITCHES) only when it is on
+    assert full["prompt_heuristics"] is True and set(full) == set(jl.Switches.__dataclass_fields__) - set(jl.LATE_SWITCHES)
     assert jl.switches_sha256(full) == jl.switches_sha256(dict(reversed(list(full.items()))))
 
 

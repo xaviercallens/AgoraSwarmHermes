@@ -1,0 +1,10 @@
+# Template (v1.0.0): see README.md here.
+[Unit]
+Description=Every 10 minutes: one branch update at a time for strict repositories
+
+[Timer]
+OnCalendar=*:4/10
+Persistent=false
+
+[Install]
+WantedBy=timers.target

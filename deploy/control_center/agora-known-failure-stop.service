@@ -1,0 +1,15 @@
+# Template (v1.0.0): replace every @NAME@ before installing as a user unit; see README.md here.
+[Unit]
+Description=Lift a STOP_MERGING caused only by failures listed in the owner policy (known_failures)
+Documentation=https://github.com/xaviercallens/AgoraSwarmHermes/blob/main/docs/junior_pr_loops/OPERATIONS.md
+
+[Service]
+Type=oneshot
+Environment=AGORA_CONTROL_DIR=@CONTROL_DIR@
+ExecStart=@PYTHON@ @CHECKOUT@/scripts/control_center.py known-failure-stop \
+  --run-dir @RUN_DIR@ --owner-policy @OWNER_POLICY@ \
+  --supervisor @SUPERVISOR_CHECKOUT@/scripts/junior_loop_supervisor.sh \
+  --authorised-by @AUTHORISED_BY@ --authorised-until @AUTHORISED_UNTIL@
+MemoryMax=512M
+TasksMax=32
+TimeoutStartSec=5min
