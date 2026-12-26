@@ -130,6 +130,8 @@ def test_both_measures_and_the_report_block():
     assert block["by_tool"]["ruff_format"]["not_available"] == 1 and block["unsafe_fixes"] is False
     line = jl.tools_line(fixed["post_edit_tools"] + [{"tool": "cargo_fmt", "status": "no_file"}], raw_ok=False)
     assert "`ruff_fix` (changed the diff), `cargo_fmt` (no file)" in line and "did not pass the gates" in line
+    quiet = jl.tools_line([{"tool": "ruff_fix", "status": "no_file"}, {"tool": "cargo_fmt", "status": "no_file"}], raw_ok=True)
+    assert "No tool changed the diff" in quiet and "includes their changes" not in quiet
     task = jl.parse_task(fk.task("m1"))
     body = jl.pr_body(task, producer="direct", model="m", model_digest="d", k=3, candidate=0, junior_title="t",
                       junior_rationale="r", stats=ow.DiffStats(["README.md"], 1, 1), commands=[],
@@ -302,3 +304,38 @@ def test_the_anchor_block_reports_junior_alone(tmp_path, runner, monkeypatch):  
     assert toy.cli("report") == 0
     anchor = json.loads((toy.run_dir / "report.json").read_text())["anchor"]
     assert anchor["direct"]["k"] == 1 and anchor["direct_junior_alone"]["k"] == 1
+
+
+LOGGING_RUFF = FAKE_RUFF.replace('cmd, rest = args[0], args[1:]', """cmd, rest = args[0], args[1:]
+import json as _json, os as _os
+if cmd == "format":
+    with open({log!r}, "a") as _fh:
+        _fh.write(_json.dumps(sorted(n for n in _os.listdir(".") if n.endswith(".py"))) + chr(10))
+    if _os.path.exists({fail!r}):
+        sys.exit(3)""")
+
+
+def test_the_base_check_runs_on_the_base_tree_and_a_failing_tool_is_not_clean(tmp_path, runner, monkeypatch):  # noqa: F811
+    log, fail = tmp_path / "format.log", tmp_path / "FAIL_FORMAT"
+    toy = Toy(tmp_path, runner, ["docstring"], monkeypatch)
+    ruff = tmp_path / "logging_ruff"
+    ruff.write_text(LOGGING_RUFF.replace("{log!r}", repr(str(log))).replace("{fail!r}", repr(str(fail)))
+                    .format(python=sys.executable))
+    ruff.chmod(0o755)
+    toy.rows["docstring"].update(tools={"ruff": str(ruff)}, allowed_files=["calc.py", "extra.py"])
+    toy.write_tasks(["docstring"])
+    switches = tmp_path / "switches.json"
+    switches.write_text(json.dumps({"post_edit_tools": ["ruff_format"]}))
+    assert toy.freeze("--switches", str(switches)) == 0 and toy.cli("selfcheck", *PY) == 0
+    answer = (DOC_CLEAN + "\n" + ans("x", "y", "extra.py", "", "JUNIOR_MARK = 1").split("\n", 2)[2])
+    fail.write_text("x")  # the tool fails: the base of calc.py is not taken as clean, and that is not remembered
+    assert toy.attempt(1, [answer, answer], "--k", "2") == 0
+    first, second = toy.draw("docstring", 1, 0), toy.draw("docstring", 1, 1)
+    for draw in (first, second):
+        rec = draw["post_edit_tools"][0]
+        assert rec["skipped"] == {"calc.py": "the base version of the file is not clean for this tool"}
+        assert rec["rc"] == 3 and rec["files"] == ["calc.py", "extra.py"]
+    runs = [json.loads(x) for x in log.read_text().splitlines()]
+    base_checks = [r for r in runs if "extra.py" not in r]
+    assert len(base_checks) == 2  # one per draw: a failing check is never memoised; extra.py is not in the base tree
+    assert all("extra.py" in r for r in runs if r not in base_checks)

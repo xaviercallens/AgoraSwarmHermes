@@ -681,12 +681,15 @@ class Loop:
                 hits = jl.new_file_diagnostics(r.pop("output"), new_files)
                 if hits:
                     r["tail"] = jl.redact_public("\n\n".join(hits), roots)[-1500:]
+                ended = r["rc"] == 0  # a pass that did not run to its end (timeout, cargo error) is never a pass
                 commands.append({"name": f"{c.name} (new files, without the allow-list)", "kind": "check",
-                                 "status": "failed" if hits else "passed", **r})
-                if hits:
+                                 "status": "failed" if hits or not ended else "passed", **r})
+                if hits or not ended:
                     failed = c.name
                     why = (f"check '{c.name}' failed on the new file(s) {', '.join(new_files)}: {len(hits)} finding(s) "
-                           "of a lint that its allow-list allows on the files of the base tree only")
+                           "of a lint that its allow-list allows on the files of the base tree only") if hits else (
+                        f"check '{c.name}': its second pass on the new file(s), without the allow-list, did not end "
+                        f"normally (rc={r['rc']})")
                     repair_text = r["tail"] if keep else ""
                     break
             if task.checks:
@@ -754,20 +757,31 @@ class Loop:
                 crates.setdefault(manifest, []).append(f)
         return [jl.tool_argv(tool, task, fs, py, manifest=m) for m, fs in sorted(crates.items())], skipped
 
-    def base_clean(self, task: jl.Task, tool: str, rel: str, tree: Path, home: Path, roots: list[str]) -> bool:
-        """Is the base version of an existing file clean for a tool (the tool leaves it as it is)?  Run once per
-        task, tool and file, in a copy of the tree with the base version of that file."""
+    def base_clean(self, task: jl.Task, tool: str, rel: str, tree: Path, home: Path, roots: list[str],
+                   changed: list[str], created: set[str]) -> bool:
+        """Is the base version of an existing file clean for a tool (the tool ends normally and leaves it as it is)?
+        Run on the base tree itself: a copy of ``tree`` with every file of the edit put back as it is at the base.
+        A tool that does not end normally makes the file not clean, and that answer is not kept for later draws."""
         key = (task.repo, task.base_sha, tool, rel, task.tools)
-        if key not in self._tool_memo:
-            base = self.file_at_base(task, rel)
-            check = tree.parent / f"base-{len(self._tool_memo)}"
-            self.copy_tree(tree, check, task)
-            (check / rel).write_text(base or "")
-            for argv in self.tool_commands(task, tool, [rel], check)[0]:
-                self.sandboxed(task, tuple(argv), check, home, jl.TOOL_TIMEOUT_S, roots)
-            self._tool_memo[key] = (check / rel).read_text() == (base or "")
-            shutil.rmtree(check, ignore_errors=True)
-        return bool(self._tool_memo[key])
+        if key in self._tool_memo:
+            return bool(self._tool_memo[key])
+        base = self.file_at_base(task, rel)
+        check = tree.parent / f"base-{len(self._tool_memo)}-{tool}"
+        self.copy_tree(tree, check, task)
+        for f in changed:  # the pristine base: the junior's other edits out, its new files away
+            if f in created:
+                (check / f).unlink(missing_ok=True)
+            else:
+                (check / f).write_text(self.file_at_base(task, f) or "")
+        ok = True
+        for argv in self.tool_commands(task, tool, [rel], check)[0]:
+            r = self.sandboxed(task, tuple(argv), check, home, jl.TOOL_TIMEOUT_S, roots)
+            ok = ok and r["rc"] in ((0, 1) if tool == "ruff_fix" else (0,))  # ruff check exits 1 on what it leaves
+        clean = ok and (check / rel).read_text() == (base or "")
+        shutil.rmtree(check, ignore_errors=True)
+        if ok:
+            self._tool_memo[key] = clean
+        return clean
 
     def run_post_edit_tools(self, task: jl.Task, wt: Path, tools: tuple[str, ...]) -> list[dict[str, Any]]:
         """Run the tools on the files the staged edit changed, in a throw-away copy with no network; copy back the
@@ -795,7 +809,7 @@ class Loop:
                     continue
                 todo = []
                 for f in files:
-                    if f in created or self.base_clean(task, tool, f, tree, home, roots):
+                    if f in created or self.base_clean(task, tool, f, tree, home, roots, changed, created):
                         todo.append(f)
                     else:
                         rec["skipped"][f] = "the base version of the file is not clean for this tool"
@@ -2133,6 +2147,7 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
         # the create rule of Amendment 4 (a): reported, so that its effect can be read apart from the rest
         "create_rule": jl.create_rule_block(all_draws),
         **({"switches": jl.switches_dict(loop.switches)} if loop.lock.get("switches") is not None else {}),
+        **({"fewshot": loop.lock["fewshot"]} if loop.lock.get("fewshot") is not None else {}),
         # loop 2: "junior alone" and "junior + tools", side by side (success counts on the tool-fixed edit)
         **({"post_edit_tools": jl.tools_block(all_draws, [*counted_rows, *dry_rows])}
            if loop.switches.post_edit_tools else {}),

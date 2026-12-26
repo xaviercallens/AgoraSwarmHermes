@@ -1591,6 +1591,9 @@ def tools_line(records: Sequence[Mapping[str, Any]], *, raw_ok: bool) -> str:
         state = ("changed the diff" if rec.get("changed") else "no change") if rec.get("status") == "ran" else \
             str(rec.get("status", "")).replace("_", " ")
         said.append(f"`{rec.get('tool')}` ({state})")
+    if not any(rec.get("changed") for rec in records):
+        return ("- Deterministic tools after the model's edit, before the checks: " + ", ".join(said) + ". No tool "
+                "changed the diff: it is the model's own edit.")
     return ("- Deterministic tools after the model's edit, before the checks: " + ", ".join(said) + ". The diff includes "
             f"their changes; the model's own edit, without them, {'also passed' if raw_ok else 'did not pass'} the gates.")
 

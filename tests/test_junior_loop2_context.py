@@ -198,5 +198,7 @@ def test_runner_adds_the_skeleton_and_the_example(tmp_path, runner, monkeypatch,
     assert "A skeleton" not in readme and "Its answer:\n-----\nTITLE: Fix a typo" in readme
     assert toy.draw("subtest", 1, 0)["prompt_extras"]["fewshot_task"] == "old-test"
 
+    assert toy.cli("report") == 0
+    assert json.loads((toy.run_dir / "report.json").read_text())["fewshot"] == lock["fewshot"]
     (toy.run_dir / "fewshot.frozen.jsonl").write_text("")
     assert toy.cli("report") == 2 and "changed after the freeze" in capsys.readouterr().err

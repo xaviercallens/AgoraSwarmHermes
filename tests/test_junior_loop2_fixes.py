@@ -230,3 +230,30 @@ def test_loop_1_draw_texts_with_a_dropped_block_are_counted_read_only():
     texts = [TWO_BLOCKS, ans("T", "R", "a.py", "x", "y"), TWO_BLOCKS.replace("Hello teh world\n=======", "cut")]
     assert [ow.dropped_blocks(t) for t in texts] == [1, 0, 1]
     assert subprocess.run([sys.executable, "-c", "print(1)"], capture_output=True).returncode == 0
+
+
+FAILING_JSON_CARGO = """#!{python}
+import sys
+sys.exit(101 if "--message-format=json" in sys.argv else 0)
+"""
+
+
+def test_a_second_pass_that_does_not_end_normally_fails_the_check(tmp_path, runner, monkeypatch):  # noqa: F811
+    toy = Toy(tmp_path, runner, ["readme"], monkeypatch)
+    cargo = tmp_path / "failing_cargo"
+    cargo.write_text(FAILING_JSON_CARGO.format(python=sys.executable))
+    cargo.chmod(0o755)
+    row = {"id": "rs1", "loop": 1, "repo": "own/proj", "base_sha": toy.sha, "category": "improvement",
+           "specialisation": "rust", "allowed_files": ["tests/units.rs"], "tools": {"cargo": str(cargo)},
+           "guide": "Add tests/units.rs with one test.",
+           "checks": [{"name": "clippy", "cmd": ["{cargo}", "clippy", "-q", "--", "-D", "warnings", "-A", "clippy::x"]}],
+           "acceptance": {"cmd": ["{python}", "-c", "import os, sys; sys.exit(0 if os.path.exists('tests/units.rs') else 1)"]},
+           "pr_title": "Add a test", "pr_body": "Adds a test."}
+    toy.tasks_file.write_text(json.dumps(row) + "\n")
+    switches = tmp_path / "switches.json"
+    switches.write_text(json.dumps({"lint_new_files": True}))
+    assert toy.freeze("--switches", str(switches)) == 0 and toy.cli("selfcheck", *PY) == 0
+    assert toy.attempt(1, [ans("Add a test", "Adds it.", "tests/units.rs", "", NEW_TEST_OK)], "--k", "1") == 0
+    draw = toy.draw("rs1", 1, 0)
+    checks = next(g for g in draw["gates"] if g["gate"] == "checks")
+    assert (draw["passed"], draw["failed_gate"]) == (False, "checks") and "did not end normally (rc=101)" in checks["detail"]
