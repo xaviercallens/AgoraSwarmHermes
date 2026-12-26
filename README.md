@@ -123,10 +123,12 @@ When nocturnal jobs leave the Tesla T4 free (admission threshold per job, `>= 4,
 
 **What a receipt guarantees** (audit of 26 Dec 2026):
 
-- `execution_backend: cuda_t4` only when every job ran on torch CUDA with a peak CUDA allocation above 0. Without CUDA torch the run is `not_run` (exit 2) and nothing runs. `--allow-cpu-fallback` runs a CPU check that trains nothing; it is reported `not_run`, never `pass`.
-- Losses are measured on CUDA, or `null`. There are no constant or literal metrics.
+- `execution_backend: cuda_t4` only when every job ran on torch CUDA with a peak CUDA allocation above 0 on a device whose CUDA name is a Tesla T4 (another GPU is labelled `cuda:<its name>`). Without CUDA torch the run is `not_run` (exit 2) and nothing runs. `--allow-cpu-fallback` runs a CPU check that trains nothing; it is reported `not_run`, never `pass`.
+- Every metric in a receipt is measured in that run or `null`: losses, P0 leakage, adapter norm and peak CUDA on CUDA; example counts and the feature margin from the job's rows. No metric is a literal or is derived from literal rewards. The CPU fallback's 16×16 P0 check is a synthetic self-check and is labelled as such.
+- A run is `pass` only when every requested job ran and passed its checks. Skipped jobs are listed (`jobs_skipped`); a partial `--job all` is `fail`, and a run where every job was skipped is `not_run`. A job that raises ends the run with status `error`, and the receipt is still written.
+- The P0 check uses an absolute bound (`||B A P0 V_0^T||_F < 1e-5`). It can give a false `fail` when the adapter norm grows (about ≥ 32 steps on ≥ 500 rows); a bound relative to the adapter norm is proposed for later.
 - Each run writes a **new** receipt, `nightly/receipts/t4_exec/t4_exec_<job>_<UTC stamp>_<sha8>.json`, which is never overwritten. It holds start and end UTC, duration, torch and CUDA versions, VRAM sampled during each job, and the sha256 of every training file.
-- The T4 PR watcher ([`scripts/t4_pr_watcher.py`](scripts/t4_pr_watcher.py)) checks that torch CUDA is available in its interpreter before any GPU job. If it is not, the job is `not_run`, the PR keeps its attempt, and the watcher comments once. It posts its own verdict and a short summary, and never posts `pass` when a job used a fallback.
+- The T4 PR watcher ([`scripts/t4_pr_watcher.py`](scripts/t4_pr_watcher.py)) admits each job with its own VRAM need (7,800 MiB for `gwen`, `quantumlm`, `biolm` and EGM) and checks that torch CUDA is available in its interpreter before any GPU job. If either fails, or the preflight times out, the job is `not_run` or waits, and the PR keeps its attempt; the watcher comments once per head. A job that times out is marked `error` and the pass goes on. The watcher posts its own verdict and a short summary, and never posts `pass` when a job used a fallback or ran off a Tesla T4. A lease lockfile left by a killed run (dead pid) is reclaimed.
 
 ```bash
 # 1. Check free VRAM and the safe PyTorch memory cap (nvidia-smi only, no CUDA context):

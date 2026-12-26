@@ -14,7 +14,8 @@ hardware_and_finops_guards:
   min_free_vram_mib: 4300
   admission_min_free_vram_mib: 7800
   coexistence_cap_mib: 4800
-  precision_policy: "nf4_4bit_plus_fp16_no_bf16"
+  # Corrected 26 Dec 2026: this workflow applies no NF4; the verifier runs whatever quantization its Ollama model ships with.
+  precision_policy: "set by the Ollama verifier model (GGUF); no NF4 applied here; BF16 not used on SM 7.5"
   ollama_keep_alive: 0
   cpu_affinity: "2-7"
   protected_core_0: "AutoevolveAI SandierSerfatyL1"
