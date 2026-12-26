@@ -1,7 +1,7 @@
 name: "oncology_nbi_cpu_bench_workflow"
 version: "1.0"
 goal_ids: ["G0", "G2", "G3", "G4"]
-description: "CPU-only (0 MiB VRAM) NBI-1 JEPA-LeanLM benchmark on 41 held-out deduplicated Oncology Lean 4 theorems, paired with T4 dream-job-5-jepa-biolm-7b-ker-v0."
+description: "CPU-only (0 MiB VRAM) NBI-1 JEPA-LeanLM benchmark on 41 held-out deduplicated Oncology Lean 4 theorems, paired with T4 dream-job-5-jepa-biolm-p0-proxy-ker-v0 (a P0 null-space proxy step: no base model loaded)."
 
 nbi_contract:
   schema_version: "socrate.nbi.architecture.v1"

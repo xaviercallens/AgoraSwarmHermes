@@ -138,7 +138,8 @@ workloads:
     schedule_window_utc: "01:00-06:00"
     disk_gb_estimate: 8
     goal_ids: ["G0", "G4", "G5"]
-    entrypoint: "workflows/gcp_t4_gpu_execution_workflow.yaml#dream-job-5-jepa-biolm-7b-ker-v0"
+    entrypoint: "workflows/gcp_t4_gpu_execution_workflow.yaml#dream-job-5-jepa-biolm-p0-proxy-ker-v0"
+    entrypoint_note: "As of 26 Dec 2026 this entrypoint is the P0 null-space proxy step (2,048-parameter adapter, no base model loaded, no quantization, ratchet not evaluated; about 20 MiB of CUDA). The precision, VRAM and wall-time figures above are budgets for a 7B QLoRA job that is not implemented."
     writes_to:
       - "/mnt/disks/disk-socrateai-local-1/agora_control/dream/"
     dependencies:

@@ -115,23 +115,31 @@ During evaluation, a concurrent nocturnal Lean 4 proving job (**Leech M4**) held
 - **Progressive Ramp Transitions:** Automatically promoted `10% -> 20% -> 30% -> 40%` across curriculum checkpoints.
 - **Redis STM & Dream LoRA/RL Consolidation:** Scrubbed turns & RL traces recorded to `agora:stm:conversations` and `agora:stm:cascade_traces`; compiled **10 Tier-A/B Wiki pages**, **`P0` Null-Space QLoRA SFT datasets** (`||B A_proj V_0^T||_F = 1.03e-15`), **10 `Kernel-GRPO` rollout groups**, and **8 `Cascade-DPO` preference pairs** (`agora-ctl dream-verify`, [`scripts/launch_dream_lora_rl_training.py`](scripts/launch_dream_lora_rl_training.py)).
 
-### 4. Live GPU Execution When GCP Tesla T4 Is Free (`agora-ctl t4-exec`)
+### 4. P0 Null-Space Proxy Step on a Free Tesla T4 (`agora-ctl t4-exec`)
 
-Once nocturnal proving jobs release the GCP Tesla T4 (`free_vram_mib >= 6,200 MiB`, preserving the `>= 4,300 MiB` VRAM headroom invariant of [`AgoraSpec/HardwareFinOpsNightly.lean`](lean4/AgoraSpec/HardwareFinOpsNightly.lean)), [`src/agora_control/loops/t4_gpu_execution.py`](src/agora_control/loops/t4_gpu_execution.py) and [`scripts/run_gcp_t4_gpu_execution.sh`](scripts/run_gcp_t4_gpu_execution.sh) execute the Disk-2-offloaded `P0 = I - V_0^T V_0` Null-Space QLoRA + `Kernel-GRPO` / `Cascade-DPO` training across **`JEPA-X` (1.5B)**, **`GWAYA` (3B)**, **`Gwen` (7B NF4+FP16)**, and **`JEPA-QuantumLM` (7B `ker(V_0)` quantum shards from `SocrateAI-Scientific-QuantumComputing`)** under exclusive `gpu_lease`:
+When nocturnal jobs leave the Tesla T4 free (admission threshold per job, `>= 4,300 MiB` free VRAM kept, see [`AgoraSpec/HardwareFinOpsNightly.lean`](lean4/AgoraSpec/HardwareFinOpsNightly.lean)), [`src/agora_control/loops/t4_gpu_execution.py`](src/agora_control/loops/t4_gpu_execution.py) and [`scripts/run_gcp_t4_gpu_execution.sh`](scripts/run_gcp_t4_gpu_execution.sh) run a **P0 null-space proxy step** for each job family (`jepa_x`, `gwaya`, `gwen`, `quantumlm`, `biolm`) under an exclusive `gpu_lease`.
+
+**What the job is:** a 2,048-parameter adapter (`B` 64×16, `A` 16×64, projected by `P0 = I - V_0^T V_0`) trained for `--steps` steps on 64-dim hashed character-trigram features of the job's SFT/RL rows. **No base model is loaded, no quantization is applied, and no ratchet is evaluated.** The model names in the plan (`model_declared`, e.g. Qwen2.5-Coder 1.5B/3B/7B) only say which family the data was prepared for; every receipt records `model_loaded: null`, `trained_params`, `quantization_applied: "none"` and `ratchet: not_evaluated`. A run takes about a second and some 20 MiB of CUDA.
+
+**What a receipt guarantees** (audit of 26 Dec 2026):
+
+- `execution_backend: cuda_t4` only when every job ran on torch CUDA with a peak CUDA allocation above 0. Without CUDA torch the run is `not_run` (exit 2) and nothing runs. `--allow-cpu-fallback` runs a CPU check that trains nothing; it is reported `not_run`, never `pass`.
+- Losses are measured on CUDA, or `null`. There are no constant or literal metrics.
+- Each run writes a **new** receipt, `nightly/receipts/t4_exec/t4_exec_<job>_<UTC stamp>_<sha8>.json`, which is never overwritten. It holds start and end UTC, duration, torch and CUDA versions, VRAM sampled during each job, and the sha256 of every training file.
+- The T4 PR watcher ([`scripts/t4_pr_watcher.py`](scripts/t4_pr_watcher.py)) checks that torch CUDA is available in its interpreter before any GPU job. If it is not, the job is `not_run`, the PR keeps its attempt, and the watcher comments once. It posts its own verdict and a short summary, and never posts `pass` when a job used a fallback.
 
 ```bash
-# 1. Verify live Tesla T4 free VRAM, Turing SM 7.5 FP16 policy, and safe PyTorch memory cap:
+# 1. Check free VRAM and the safe PyTorch memory cap (nvidia-smi only, no CUDA context):
 agora-ctl t4-exec --mode check
 
-# 2. Inspect the Disk-2 execution plan across all 4 open-weight families:
+# 2. Show the plan: declared families, datasets and checkpoint directories:
 agora-ctl t4-exec --mode plan --job all
 
-# 3. Execute all 4 P0 Null-Space GPU jobs under exclusive gpu_lease + 5-Gate Monotone Ratchet:
+# 3. Run the proxy step for every family (CUDA required; exit 0 pass, 1 fail, 2 not_run):
 ./scripts/run_gcp_t4_gpu_execution.sh --job all --steps 32
-
-# 4. (Optional) Chain full 7B NF4+FP16 JEPA-QuantumLM ker(V_0) training + honest AUROC gate:
-./scripts/run_gcp_t4_gpu_execution.sh --job quantumlm --with-full-quantumlm-7b
 ```
+
+The former `--with-full-quantumlm-7b` flag was removed: it trained no LLM at all, because the chained QuantumComputing script ran without `--with-hf-nf4`. For an LLM run, call that repository's `scripts/run_agora_t4_quantum_pr.sh --with-hf-nf4` directly.
 
 ---
 
