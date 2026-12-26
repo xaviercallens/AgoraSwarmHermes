@@ -53,9 +53,9 @@ T4_PROXY_D_MODEL = 64
 T4_PROXY_MAX_RANK = 16
 T4_JOB_KIND = "p0_nullspace_proxy_step"
 T4_JOB_DESCRIPTION = (
-    "P0 null-space proxy step: a 2,048-parameter adapter (B 64x16, A 16x64) trained on 64-dim hashed "
-    "character-trigram features of the job's rows. No base model is loaded, no quantization is applied, "
-    "and no ratchet is evaluated."
+    "P0 null-space proxy step: on CUDA it trains a 2,048-parameter adapter (B 64x16, A 16x64) on 64-dim "
+    "hashed character-trigram features of the job's rows; without CUDA it trains nothing. No base model is "
+    "loaded, no quantization is applied, and no ratchet is evaluated."
 )
 T4_RATCHET_NOT_EVALUATED = {
     "status": "not_evaluated",

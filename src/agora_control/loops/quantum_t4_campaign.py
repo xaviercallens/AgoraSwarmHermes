@@ -3160,6 +3160,8 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
         [sft_file, dpo_file],
         settings={
             "steps": int(steps),
+            # a CPU dry-run pass must never let a later CUDA-required run skip as "pass"
+            "require_cuda": bool(require_cuda),
             "held_out_count": len(held_out_pairs),
             **({"seed": int(seed)} if seed is not None else {}),
             **({"extra_held_out_pairs": len(extra_held_out_pairs)} if extra_held_out_pairs else {}),
@@ -3173,6 +3175,7 @@ def run_quantum_t4_ker_v0_training_and_ratchet(
             "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "status": "pass",
             "training_skipped": True,
+            "execution_backend": "none",
             "dataset_fingerprint": current_fingerprint,
             "run_dir": str(immutable_run_dir),
             "reason": "Skipped redundant retraining: datasets, settings, and code fingerprint unchanged.",

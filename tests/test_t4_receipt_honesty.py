@@ -365,3 +365,22 @@ def test_quantum_stage3_requiring_cuda_is_not_run_when_its_scorer_ran_on_cpu(tmp
     assert res["execution_backend"] == "cpu_fallback" and res["precision_policy"]["fp16_autocast"] is False
     assert res["t4_job_report"]["upstream_execution_backend"] == "cuda_t4"
     assert res["ker_v0_honest_auroc_evaluation"]["backend"] == "cpu_exact_ker_v0"
+
+
+def test_quantum_stage3_cpu_pass_never_lets_a_cuda_required_run_skip_as_pass(tmp_path: Path) -> None:
+    from agora_control.loops import quantum_t4_campaign as qc
+
+    work = tmp_path / "s3_skip"
+    qc.stage_quantum_dream_v22_datasets(work_dir=work, quantum_repo_dir=tmp_path / "no_qrepo", sync_redis=False)
+    dry = qc.run_quantum_t4_ker_v0_training_and_ratchet(
+        work_dir=work, require_cuda=False, steps=20, skip_if_unchanged=True, nvidia_smi_runner=lambda: None
+    )
+    assert dry["status"] == "pass" and dry["execution_backend"] == "cpu_fallback", "an explicit CPU dry run may pass, labelled CPU"
+    again = qc.run_quantum_t4_ker_v0_training_and_ratchet(
+        work_dir=work, require_cuda=False, steps=20, skip_if_unchanged=True, nvidia_smi_runner=lambda: None
+    )
+    assert again["training_skipped"] is True and again["execution_backend"] == "none"
+    cuda = qc.run_quantum_t4_ker_v0_training_and_ratchet(
+        work_dir=work, require_cuda=True, steps=20, skip_if_unchanged=True, nvidia_smi_runner=lambda: FREE_T4
+    )
+    assert cuda["status"] == "not_run" and cuda["exit_code"] == 2 and not cuda.get("training_skipped")
