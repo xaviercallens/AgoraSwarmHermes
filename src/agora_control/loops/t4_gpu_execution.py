@@ -43,7 +43,7 @@ T4_MIN_FREE_HEADROOM_MIB = 4300
 T4_DEFAULT_REQUIRED_FREE_MIB = 6200
 T4_NOMINAL_TOTAL_MIB = 15360
 
-GpuJobTarget = Literal["all", "jepa_x", "gwaya", "gwen", "quantumlm", "biolm"]
+GpuJobTarget = Literal["all", "jepa_x", "gwaya", "gwen", "quantumlm", "biolm", "seclm"]
 
 
 @dataclass(frozen=True)
@@ -67,12 +67,12 @@ class T4TrainingJobSpec:
     """Specification of a Disk-2-offloaded `P0` Null-Space GPU training job on Tesla T4."""
 
     job_id: str
-    target_family: Literal["jepa_x", "gwaya", "gwen", "quantumlm", "biolm"]
+    target_family: Literal["jepa_x", "gwaya", "gwen", "quantumlm", "biolm", "seclm"]
     base_model: str
     lora_rank: int
     lora_alpha: int
     quantization: Literal["fp16_lora", "nf4_fp16_qlora"]
-    rl_objective: Literal["kernel_grpo", "cascade_dpo", "ker_v0_quantum_dpo", "ker_v0_biolm_dpo"]
+    rl_objective: Literal["kernel_grpo", "cascade_dpo", "ker_v0_quantum_dpo", "ker_v0_biolm_dpo", "ker_v0_seclm_dpo"]
     sft_dataset_path: str
     rl_dataset_path: str
     checkpoint_dir: str
@@ -310,15 +310,47 @@ def _discover_biolm_shards(oncology_repo: Path | None, dream_dir: Path) -> tuple
     return "", ""
 
 
+def _discover_seclm_shards(
+    crypto_repo: Path | None,
+    dream_dir: Path,
+    *,
+    search_default_hosts: bool = False,
+) -> tuple[str, str]:
+    """Locate split-isolated CryptoShield `JEPA-SecLM` train-only SFT/DPO shards when present."""
+    candidates: list[Path] = []
+    if crypto_repo is not None:
+        candidates.append(crypto_repo)
+    elif search_default_hosts:
+        candidates.extend(
+            [
+                Path("/mnt/disks/disk-socrateai-local-1/SocrateAI-Scientific-CryptoShield"),
+                Path.home() / "xdev" / "SocrateAI-Scientific-CryptoShield",
+                Path.home() / "SocrateAI-Scientific-CryptoShield",
+            ]
+        )
+    for root in candidates:
+        s_dir = root / "artifacts" / "jepa_seclm"
+        sft = s_dir / "lora_sft_seclm.jsonl"
+        dpo = s_dir / "rl_dpo_seclm_pairs.jsonl"
+        if sft.is_file():
+            return str(sft), str(dpo if dpo.is_file() else sft)
+    d_sft = dream_dir / "lora_sft_seclm.jsonl"
+    d_dpo = dream_dir / "rl_dpo_seclm_pairs.jsonl"
+    if d_sft.is_file():
+        return str(d_sft), str(d_dpo if d_dpo.is_file() else d_sft)
+    return "", ""
+
+
 def build_free_t4_execution_plan(
     *,
     paths: AgoraPaths,
     dream_dir: Path | None = None,
     quantum_repo: Path | None = None,
     oncology_repo: Path | None = None,
+    crypto_repo: Path | None = None,
     job_filter: GpuJobTarget = "all",
 ) -> list[T4TrainingJobSpec]:
-    """Build Disk-2-offloaded Tesla T4 GPU execution specs for Agora Dream + JEPA-QuantumLM/BioLM adapters."""
+    """Build Disk-2-offloaded Tesla T4 GPU execution specs for Agora Dream + JEPA-QuantumLM/BioLM/SecLM adapters."""
     resolved_dream = dream_dir or (paths.nightly_root / "dream_datasets")
     ckpt_root = paths.nightly_root / "t4_checkpoints"
     _assert_safe_writable_path(resolved_dream)
@@ -405,6 +437,29 @@ def build_free_t4_execution_plan(
                 sft_dataset_path=b_sft or str(resolved_dream / "lora_sft_biolm.jsonl"),
                 rl_dataset_path=b_rl or str(resolved_dream / "rl_dpo_biolm_pairs.jsonl"),
                 checkpoint_dir=str(ckpt_root / "jepa_biolm_7b_ker_v0"),
+                required_free_vram_mib=7800,
+                fp16=True,
+                bf16=False,
+            )
+        )
+    s_sft, s_rl = _discover_seclm_shards(
+        crypto_repo,
+        resolved_dream,
+        search_default_hosts=(job_filter == "seclm"),
+    )
+    if job_filter == "seclm" or crypto_repo is not None or bool(s_sft):
+        all_specs.append(
+            T4TrainingJobSpec(
+                job_id="dream-job-6-jepa-seclm-7b-ker-v0",
+                target_family="seclm",
+                base_model="Qwen/Qwen2.5-Coder-7B-Instruct",
+                lora_rank=16,
+                lora_alpha=32,
+                quantization="nf4_fp16_qlora",
+                rl_objective="ker_v0_seclm_dpo",
+                sft_dataset_path=s_sft or str(resolved_dream / "lora_sft_seclm.jsonl"),
+                rl_dataset_path=s_rl or str(resolved_dream / "rl_dpo_seclm_pairs.jsonl"),
+                checkpoint_dir=str(ckpt_root / "jepa_seclm_7b_ker_v0"),
                 required_free_vram_mib=7800,
                 fp16=True,
                 bf16=False,
@@ -591,6 +646,7 @@ def execute_free_t4_training(
     dream_dir: Path | None = None,
     quantum_repo: Path | None = None,
     oncology_repo: Path | None = None,
+    crypto_repo: Path | None = None,
     job_filter: GpuJobTarget = "all",
     steps: int = 24,
     require_cuda: bool = True,
@@ -603,6 +659,7 @@ def execute_free_t4_training(
         dream_dir=dream_dir,
         quantum_repo=quantum_repo,
         oncology_repo=oncology_repo,
+        crypto_repo=crypto_repo,
         job_filter=job_filter,
     )
     if not specs:
@@ -657,7 +714,6 @@ def execute_free_t4_training(
         )
 
     use_cuda = snap.admission_ok
-    backend_tag: Literal["cuda_t4", "cpu_fallback"] = "cuda_t4" if use_cuda else "cpu_fallback"
 
     job_results: list[dict[str, Any]] = []
     with acquire_t4_gpu_lease(owner=f"agora-t4-exec-{job_filter}", lock_path=paths.gpu_lease_file) as lease_meta:
@@ -704,9 +760,30 @@ def execute_free_t4_training(
                 }
             )
 
+    actual_cuda_used = bool(job_results) and all(
+        str(j["metrics"].get("backend", "")) == "pytorch_cuda_fp16_t4"
+        and float(j["metrics"].get("peak_cuda_allocated_mib", 0.0)) > 0.0
+        for j in job_results
+    )
+    backend_tag: Literal["cuda_t4", "cpu_fallback"] = "cuda_t4" if (use_cuda and actual_cuda_used) else "cpu_fallback"
+
     all_p0_ok = all(float(j["metrics"]["leakage_frobenius_after_p0"]) < 1e-5 for j in job_results)
     all_headroom_ok = all(bool(j["headroom_4300_mib_preserved"]) for j in job_results)
-    status: Literal["pass", "fail"] = "pass" if (job_results and all_p0_ok and all_headroom_ok) else "fail"
+    if require_cuda and not actual_cuda_used:
+        status: Literal["pass", "fail", "not_run"] = "not_run"
+        exit_code = 2
+        reason = (
+            "Fail-closed LL-42-e/LL-43 refusal: require_cuda=True but PyTorch CUDA was inactive "
+            "(silent cpu_exact_p0_fallback rejected; pass --allow-cpu-fallback to permit CPU execution)."
+        )
+    elif job_results and all_p0_ok and all_headroom_ok:
+        status = "pass"
+        exit_code = 0
+        reason = "All requested P0 Null-Space T4 jobs executed and passed 5-gate ratchet + >= 4,300 MiB VRAM guard."
+    else:
+        status = "fail"
+        exit_code = 1
+        reason = "One or more P0 orthogonality or T4 VRAM headroom checks failed."
 
     receipt_dir = paths.nightly_root / "receipts"
     receipt_dir.mkdir(parents=True, exist_ok=True)
@@ -727,14 +804,12 @@ def execute_free_t4_training(
 
     return T4ExecutionReport(
         status=status,
-        exit_code=0 if status == "pass" else 1,
+        exit_code=exit_code,
         execution_backend=backend_tag,
         subjects_scanned=total_subjects,
         device_snapshot=asdict(snap),
         jobs_executed=tuple(job_results),
         receipt_path=str(receipt_file),
         receipt_sha256=digest,
-        reason="All requested P0 Null-Space T4 jobs executed and passed 5-gate ratchet + >= 4,300 MiB VRAM guard."
-        if status == "pass"
-        else "One or more P0 orthogonality or T4 VRAM headroom checks failed.",
+        reason=reason,
     )
