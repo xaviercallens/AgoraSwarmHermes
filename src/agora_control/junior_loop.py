@@ -78,6 +78,7 @@ DEFAULT_TEMPERATURES = (0.2, 0.7, 0.7)
 SEED_BASE = 20261224
 
 LOOP_SIZE = 100
+MIN_LOOP_SIZE = 20  # a smaller loop with shape "loop" (freeze --loop-size N): loop 2 has 50 main tasks
 DRYRUN_SIZE = 5  # the dry run before the loop: 5 tasks, one repository, one specialisation, never counted
 PILOT_SIZE = 10
 ANCHOR_SIZE = 20
@@ -542,11 +543,25 @@ def load_tasks(path: Path) -> tuple[list[Task], str]:
     return parse_tasks_text(data.decode("utf-8")), sha256_bytes(data)
 
 
-def check_task_set(tasks: Sequence[Task], *, shape: str = "loop") -> dict[str, Any]:
+def check_loop_size(loop_size: Any) -> int:
+    """The number of main tasks of a loop (``freeze --loop-size``): a whole number from ``MIN_LOOP_SIZE`` to
+    ``LOOP_SIZE``.  The pilot, anchor and reserve sets keep their sizes."""
+    _need(isinstance(loop_size, int) and not isinstance(loop_size, bool) and MIN_LOOP_SIZE <= loop_size <= LOOP_SIZE,
+          f"a loop size is a whole number from {MIN_LOOP_SIZE} to {LOOP_SIZE}, found {loop_size!r}")
+    return int(loop_size)
+
+
+def check_task_set(tasks: Sequence[Task], *, shape: str = "loop", loop_size: int | None = None) -> dict[str, Any]:
     """Set-level rules.  ``shape="loop"`` enforces the pre-registered shape of a real loop;
     ``shape="dryrun"`` the dry run that comes before it (5 tasks, one repository, one specialisation);
-    ``shape="free"`` (toy runs, tests) keeps only the rules that protect the measurement."""
+    ``shape="free"`` (toy runs, tests) keeps only the rules that protect the measurement.
+
+    ``loop_size`` (shape ``loop`` only; owner decision (a) of PREREG_LOOP2 section 13): the number of main tasks
+    when it is not ``LOOP_SIZE``.  The summary then carries ``loop_size``; without it (or with ``LOOP_SIZE``) the
+    summary is the one of loop 1, key for key."""
     _need(shape in ("loop", "free", "dryrun"), f"unknown shape {shape!r}")
+    _need(loop_size is None or shape == "loop", "a loop size is given for the shape 'loop' only")
+    main_size = LOOP_SIZE if loop_size is None else check_loop_size(loop_size)
     loops = sorted({t.loop for t in tasks})
     _need(len(loops) == 1, f"all tasks must belong to one loop, found {loops}")
     by_role = {r: [t for t in tasks if t.role == r] for r in ROLES}
@@ -580,7 +595,7 @@ def check_task_set(tasks: Sequence[Task], *, shape: str = "loop") -> dict[str, A
                        categories={c: sum(1 for t in tasks if t.category == c) for c in CATEGORIES})
     if shape == "loop":
         _need(summary["dryrun"] == 0, "a loop file holds no dry-run task: the dry run has its own file")
-        _need(summary["main"] == LOOP_SIZE, f"a loop has {LOOP_SIZE} main tasks, found {summary['main']}")
+        _need(summary["main"] == main_size, f"a loop has {main_size} main tasks, found {summary['main']}")
         _need(summary["anchor"] == ANCHOR_SIZE, f"the anchor set has {ANCHOR_SIZE} tasks, found {summary['anchor']}")
         _need(len(summary["repos"]) == N_REPOS, f"a loop runs on {N_REPOS} repositories, found {len(summary['repos'])}")
         for label, rows, size in (("pilot", summary["pilot_per_repo"], PILOT_SIZE),
@@ -588,7 +603,10 @@ def check_task_set(tasks: Sequence[Task], *, shape: str = "loop") -> dict[str, A
             per = size // N_REPOS
             _need(sorted(rows) == sorted(summary["repos"]) and all(v == per for v in rows.values()),
                   f"the {label} set must hold {per} tasks for each of the {N_REPOS} repositories, found {rows}")
+        if main_size != LOOP_SIZE:
+            summary["loop_size"] = main_size
     return summary
+
 
 
 def as_dryrun(tasks: Sequence[Task]) -> list[Task]:

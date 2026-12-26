@@ -934,7 +934,7 @@ def load_fewshot(path: str | None, switches: dict[str, Any] | None) -> str | Non
 def cmd_validate(args: argparse.Namespace) -> int:
     try:
         tasks, sha = jl.load_tasks(Path(args.tasks))
-        summary = jl.check_task_set(tasks, shape=args.shape)
+        summary = jl.check_task_set(tasks, shape=args.shape, loop_size=args.loop_size)
     except jl.TaskError as exc:
         raise Refused(f"{args.tasks}: {exc}") from exc
     if args.shape != "dryrun":
@@ -954,7 +954,7 @@ def cmd_draw_sets(args: argparse.Namespace) -> int:
         out = jl.assign_sets(rows, seed=args.seed, anchor_per_repo=args.anchor_per_repo,
                              reserve_per_repo=args.reserve_per_repo, pilot_per_repo=args.pilot_per_repo)
         text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in out)
-        summary = jl.check_task_set(jl.parse_tasks_text(text), shape=args.shape)
+        summary = jl.check_task_set(jl.parse_tasks_text(text), shape=args.shape, loop_size=args.loop_size)
     except jl.TaskError as exc:
         raise Refused(f"{args.inventory}: {exc}") from exc
     if Path(args.out).exists():
@@ -967,7 +967,7 @@ def cmd_draw_sets(args: argparse.Namespace) -> int:
 def cmd_freeze(args: argparse.Namespace) -> int:
     try:
         tasks, sha = jl.load_tasks(Path(args.tasks))
-        summary = jl.check_task_set(tasks, shape=args.shape)
+        summary = jl.check_task_set(tasks, shape=args.shape, loop_size=args.loop_size)
     except jl.TaskError as exc:
         raise Refused(f"{args.tasks}: {exc}") from exc
     dry = check_dryrun_receipt(args.dryrun_receipt, [t.id for t in tasks]) if args.shape != "dryrun" else None
@@ -2338,6 +2338,11 @@ PUBLIC_NAMES_HELP = ("public repository names (owner/name or name), one per line
                      "inside one of them, or inside the task's own repository name, is not refused (Amendment 4)")
 
 
+LOOP_SIZE_HELP = ("shape loop only: the number of main tasks when it is not 100 (owner decision (a) of PREREG_LOOP2 "
+                  "section 13: loop 2 has 50); the pilot, anchor and reserve sets keep their sizes. Frozen into the "
+                  "lock's summary as loop_size; without it the lock is the one of loop 1")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                 allow_abbrev=False)
@@ -2368,6 +2373,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--shape", choices=("loop", "dryrun", "free"), default="loop",
                         help="loop: 100 main (10 pilot), 20 anchor, 10 reserve on 5 repositories; dryrun: exactly 5 "
                              "tasks on one repository and one specialisation, never counted; free: toy runs")
+        sp.add_argument("--loop-size", type=int, default=None, help=LOOP_SIZE_HELP)
         sp.add_argument("--strict", action="store_true",
                         help="warn about every task that has neither acceptance.expect_base nor acceptance.tool_probe")
         sp.add_argument("--dryrun-receipt", default=None,
@@ -2389,6 +2395,7 @@ def build_parser() -> argparse.ArgumentParser:
     ds.add_argument("--reserve-per-repo", type=int, default=jl.RESERVE_SIZE // jl.N_REPOS)
     ds.add_argument("--pilot-per-repo", type=int, default=jl.PILOT_SIZE // jl.N_REPOS)
     ds.add_argument("--shape", choices=("loop", "free"), default="loop")
+    ds.add_argument("--loop-size", type=int, default=None, help=LOOP_SIZE_HELP)
     ds.add_argument("--dryrun-receipt", default=None,
                     help="sealed receipt of the dry run: refuse an inventory that holds one of its task ids")
     for name in ("prepare", "selfcheck"):
