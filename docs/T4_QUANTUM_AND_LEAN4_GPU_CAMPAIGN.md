@@ -59,7 +59,7 @@ python3 scripts/run_t4_quantum_and_lean4_gpu_campaign.py \
 | **Campaign VRAM Cap** | `compute_quantum_t4_memory_fraction` (`<= 0.3125`) | **`<= 4,800 MiB` used** |
 | **Mandatory Free Headroom** | `T4_MIN_FREE_HEADROOM_MIB` checked pre/mid/post run | **`>= 4,300 MiB` free preserved** |
 | **Admission Free Floor** | Pre-flight `probe_t4_device` (`4,300 + 3,500 MiB`) | `>= 7,800 MiB` free at admission |
-| **Turing Precision** | Native `BF16` forbidden on `SM 7.5`; `NF4` 4-bit + `FP16` | `fp16=True`, `bf16=False` (`GradScaler`) |
+| **Turing Precision** | Native `BF16` forbidden on `SM 7.5`; fp32 parameters with `FP16` autocast on CUDA, no quantization (no `NF4` is applied: the stage-3 scorer is a 64-dim rank-8 adapter, no base model) | `fp16` autocast + `GradScaler` on CUDA, `bf16=False`; the receipt's `precision_policy` and `execution_backend` record what ran |
 | **Ollama Residency** | Immediate unload between cascade turns | `"keep_alive": 0` |
 | **CPU Affinity** | Coexistence pinning (never touches CPU core `0`) | `taskset -c 2-7` |
 | **Exclusive GPU Lease** | Shared `gpu_lease.py` + Disk-2 atomic sidecar lockfile | Acquired & released in `finally` |

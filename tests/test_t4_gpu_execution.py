@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import sys
+
 import pytest
 
 from agora_control.cli import main as cli_main
@@ -18,6 +21,23 @@ from agora_control.loops.t4_gpu_execution import (
     execute_free_t4_training,
     probe_t4_device,
 )
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_t4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No GPU, no torch, no shared lease: nvidia-smi is a stub that fails and the lease script a stub that succeeds."""
+    bin_dir = tmp_path / "stub_bin"
+    bin_dir.mkdir()
+    smi = bin_dir / "nvidia-smi"
+    smi.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    smi.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    lease_stub = tmp_path / "gpu_lease_stub.py"
+    lease_stub.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    monkeypatch.setenv("AGORA_GPU_LEASE_SCRIPT", str(lease_stub))
+    monkeypatch.setenv("AGORA_GPU_LEASE_FILE", str(tmp_path / "stub_lease" / "t4.lock"))
+    monkeypatch.setitem(sys.modules, "torch", None)
 
 
 def _write_dream_and_quantum_fixtures(ctrl_root: Path, quantum_root: Path) -> Path:
@@ -143,8 +163,8 @@ def test_gpu_lease_lock_contention_and_rule_r82_firewall(tmp_path: Path) -> None
         with acquire_t4_gpu_lease(owner="worker-denied", lock_path=good_lock, lease_script=deny_script):
             raise AssertionError("Denied lease must raise RuntimeError")
 
-    # CLI check mode returns 2 on CPU-only host
-    assert cli_main(["--control-root", str(tmp_path / "c"), "t4-exec", "--mode", "check"]) in (0, 2)
+    # CLI check mode returns 2 on a host without a usable nvidia-smi
+    assert cli_main(["--control-root", str(tmp_path / "c"), "t4-exec", "--mode", "check"]) == 2
 
 
 def test_fail_closed_e5_and_full_execution_plan_plus_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,7 +200,8 @@ def test_fail_closed_e5_and_full_execution_plan_plus_receipt(tmp_path: Path, mon
     assert all(s.fp16 is True and s.bf16 is False for s in specs)
     assert "wave1_amendment_q1_2turn_cpu.jsonl" in specs[3].sft_dataset_path
 
-    rep_ok = execute_free_t4_training(
+    # CPU fallback allowed: all 4 jobs run their CPU check, which trains nothing -> not_run (exit 2), never pass
+    rep_cpu = execute_free_t4_training(
         paths=paths,
         dream_dir=dream_dir,
         quantum_repo=q_repo,
@@ -189,16 +210,18 @@ def test_fail_closed_e5_and_full_execution_plan_plus_receipt(tmp_path: Path, mon
         require_cuda=False,
         nvidia_smi_runner=lambda: None,
     )
-    assert rep_ok.status == "pass"
-    assert rep_ok.exit_code == 0
-    assert len(rep_ok.jobs_executed) == 4
-    assert all(j["ratchet_decision"]["promoted"] is True for j in rep_ok.jobs_executed)
+    assert rep_cpu.status == "not_run"
+    assert rep_cpu.exit_code == 2
+    assert rep_cpu.execution_backend == "cpu_fallback"
+    assert len(rep_cpu.jobs_executed) == 4
+    assert all(j["ratchet_decision"]["status"] == "not_evaluated" for j in rep_cpu.jobs_executed)
+    assert all(j["model_loaded"] is None and j["trained_params"] == 0 for j in rep_cpu.jobs_executed)
 
     # Verify canonical SHA-256 of written receipt
-    saved = json.loads(Path(rep_ok.receipt_path).read_text(encoding="utf-8"))
+    saved = json.loads(Path(rep_cpu.receipt_path).read_text(encoding="utf-8"))
     saved_sha = saved.pop("receipt_sha256")
     recomputed = hashlib.sha256(json.dumps(saved, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-    assert saved_sha == recomputed == rep_ok.receipt_sha256
+    assert saved_sha == recomputed == rep_cpu.receipt_sha256
 
     # Exercise CLI `t4-exec` modes (`plan` and `execute --allow-cpu-fallback`) and launcher script `--mode execute-t4`
     assert cli_main(["--control-root", str(ctrl), "t4-exec", "--mode", "plan", "--job", "quantumlm", "--quantum-repo", str(q_repo)]) == 0
@@ -219,7 +242,7 @@ def test_fail_closed_e5_and_full_execution_plan_plus_receipt(tmp_path: Path, mon
                 "--allow-cpu-fallback",
             ]
         )
-        == 0
+        == 2
     )
 
     launcher_path = Path(__file__).resolve().parents[1] / "scripts" / "launch_dream_lora_rl_training.py"
@@ -244,4 +267,4 @@ def test_fail_closed_e5_and_full_execution_plan_plus_receipt(tmp_path: Path, mon
             "--allow-cpu-fallback",
         ]
     )
-    assert rc_launch == 0
+    assert rc_launch == 2

@@ -6,7 +6,8 @@ Coexistence & Safety Guarantees on the Shared GCP NVIDIA Tesla T4 (`SM 7.5`):
   - Supports `--allow-cpu-dry-run` for zero-GPU CI and devbox verification.
   - Enforces Rule R-82 path firewall (refuses `/opt/hivemind/t4`, `.claude/settings.json`, `agora-wiki/raw`, `corpus/manifest.json`).
   - Pins execution away from CPU core 0 (`taskset -c 2-7`), sets `keep_alive: 0` on Ollama, caps VRAM `<= 4,800 MiB`
-    preserving `>= 4,300 MiB` free headroom, uses `NF4 + FP16 GradScaler` (`bf16=False`), and acquires/releases `gpu_lease.py`.
+    preserving `>= 4,300 MiB` free headroom, runs fp32 parameters with FP16 autocast + GradScaler on CUDA (no quantization,
+    no NF4, `bf16=False`), and acquires/releases `gpu_lease.py`.
 """
 
 from __future__ import annotations
