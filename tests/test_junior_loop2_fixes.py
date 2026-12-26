@@ -9,8 +9,11 @@ A3: a guide asked for a doc comment that the acceptance check did not test; self
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -91,9 +94,10 @@ CLIPPY = ["{cargo}", "clippy", "-q", "--manifest-path", "c/Cargo.toml", "--all-t
 def test_second_pass_command_and_created_files():
     assert jl.lint_new_files_cmd(CLIPPY) == [
         "{cargo}", "clippy", "-q", "--manifest-path", "c/Cargo.toml", "--all-targets", "--message-format=json", "--",
-        "-W", "clippy::needless_range_loop", "-W", "clippy::new_without_default", "-Wclippy::too_many_arguments"]
+        "-W", "clippy::needless_range_loop", "-W", "clippy::new_without_default", "-Wclippy::too_many_arguments",
+        "--cap-lints", "warn"]
     assert jl.lint_new_files_cmd(["{cargo}", "clippy", "--", "-Dwarnings", "-A", "x"]) == [
-        "{cargo}", "clippy", "--message-format=json", "--", "-W", "x"]
+        "{cargo}", "clippy", "--message-format=json", "--", "-W", "x", "--cap-lints", "warn"]
     assert jl.lint_new_files_cmd(["{cargo}", "clippy", "--", "-D", "warnings"]) is None  # no allow-list
     assert jl.lint_new_files_cmd(["{cargo}", "clippy", "-q"]) is None
     assert jl.lint_new_files_cmd(["{python}", "-m", "ruff", "check", "--ignore", "E501", "x.py"]) is None
@@ -102,8 +106,9 @@ def test_second_pass_command_and_created_files():
     assert jl.created_files(diff) == ["tests/new.rs"]
 
 
-def diag(path, text, primary=True, reason="compiler-message"):
-    return json.dumps({"reason": reason, "message": {"rendered": text, "message": text,
+def diag(path, text, primary=True, reason="compiler-message", level="warning", code="clippy::needless_range_loop"):
+    return json.dumps({"reason": reason, "message": {"rendered": text, "message": text, "level": level,
+                                                      "code": None if code is None else {"code": code},
                                                       "spans": [{"file_name": path, "is_primary": primary}]}})
 
 
@@ -160,6 +165,7 @@ for root, _, names in os.walk("."):
         if path.endswith(".rs") and "for i in 0.." in open(path).read():
             msg = "warning: the loop variable `i` is only used to index `v` (" + path + ")"
             print(json.dumps({{"reason": "compiler-message", "message": {{"rendered": msg, "message": msg,
+                  "level": "warning", "code": {{"code": "clippy::needless_range_loop"}},
                   "spans": [{{"file_name": path, "is_primary": True}}]}}}}))
 print(json.dumps({{"reason": "build-finished", "success": True}}))
 """
@@ -256,4 +262,55 @@ def test_a_second_pass_that_does_not_end_normally_fails_the_check(tmp_path, runn
     assert toy.attempt(1, [ans("Add a test", "Adds it.", "tests/units.rs", "", NEW_TEST_OK)], "--k", "1") == 0
     draw = toy.draw("rs1", 1, 0)
     checks = next(g for g in draw["gates"] if g["gate"] == "checks")
-    assert (draw["passed"], draw["failed_gate"]) == (False, "checks") and "did not end normally (rc=101)" in checks["detail"]
+    assert (draw["passed"], draw["failed_gate"]) == (False, "checks")
+    assert "did not end normally (it ended with rc=101 and no diagnostic)" in checks["detail"]
+
+
+def test_the_second_pass_is_decided_on_its_diagnostics():
+    """A crate that denies warnings (#![deny(warnings)]) turns the allowed lints of its base files into errors: a
+    non-zero exit caused only by them is no failure of the new file.  The command caps the lint levels anyway."""
+    created = ["tests/new.rs"]
+    base_lint = diag("src/lib.rs", "error: the loop variable `i`", level="error")
+    assert jl.second_pass_verdict(101, base_lint, created) == (False, [], "")
+    assert jl.second_pass_verdict(0, base_lint, created) == (False, [], "")
+    new_lint = diag("tests/new.rs", "warning: the loop variable `j`")
+    assert jl.second_pass_verdict(0, new_lint, created)[:2] == (True, ["warning: the loop variable `j`"])
+    new_error = diag("tests/new.rs", "error[E0425]: cannot find function", level="error", code="E0425")
+    assert jl.second_pass_verdict(101, new_error, created)[0]
+    note = diag("tests/new.rs", "note: here", level="note")
+    assert jl.second_pass_verdict(0, note, created) == (False, [], "")
+    assert jl.second_pass_verdict(None, "", created) == (True, [], "it timed out")
+    assert jl.second_pass_verdict(101, "", created) == (True, [], "it ended with rc=101 and no diagnostic")
+    base_error = diag("src/lib.rs", "error[E0308]: mismatched types", level="error", code="E0308")
+    assert jl.second_pass_verdict(101, base_error, created) == (True, [], "it ended with rc=101 and a compile error")
+    no_code = diag("src/lib.rs", "error: could not compile", level="error", code=None)
+    assert jl.second_pass_verdict(101, no_code, created)[0]
+
+
+DENY_LIB = ("#![deny(warnings)]\npub fn sum(v: &[i32]) -> i32 {\n    let mut s = 0;\n    for i in 0..v.len() {\n"
+            "        s += v[i];\n    }\n    s\n}\n")
+
+
+@pytest.mark.skipif(shutil.which("cargo", path=os.environ.get("PATH", "") + ":" + str(Path.home() / ".cargo" / "bin"))
+                    is None, reason="no cargo on this machine")
+def test_real_clippy_on_a_crate_that_denies_warnings(tmp_path):
+    """The review's case (a2crate): with #![deny(warnings)] in lib.rs, the second pass without the cap ends with 101
+    on lib.rs alone and never lints the new file; capped, it ends with 0 and a new file's finding is reported."""
+    cargo = shutil.which("cargo", path=os.environ.get("PATH", "") + ":" + str(Path.home() / ".cargo" / "bin"))
+    crate = tmp_path / "crate"
+    (crate / "src").mkdir(parents=True)
+    (crate / "tests").mkdir()
+    (crate / "Cargo.toml").write_text('[package]\nname = "a2crate"\nversion = "0.1.0"\nedition = "2021"\n')
+    (crate / "src" / "lib.rs").write_text(DENY_LIB)
+    (crate / "tests" / "new_test.rs").write_text("#[test]\nfn adds() {\n    let v = [1, 2];\n    let mut n = 0;\n"
+                                                 "    for i in 0..2 {\n        n += v[i];\n    }\n"
+                                                 "    assert_eq!(a2crate::sum(&v), n);\n}\n")
+    check = ["{cargo}", "clippy", "-q", "--all-targets", "--", "-D", "warnings", "-A", "clippy::needless_range_loop"]
+    second = [cargo if c == "{cargo}" else c for c in jl.lint_new_files_cmd(check)]
+    env = {**os.environ, "CARGO_TARGET_DIR": str(tmp_path / "target"), "CARGO_NET_OFFLINE": "true"}
+    cp = subprocess.run(second, cwd=crate, env=env, capture_output=True, text=True, timeout=600)
+    fails, hits, _ = jl.second_pass_verdict(cp.returncode, cp.stdout, ["tests/new_test.rs"])
+    assert cp.returncode == 0 and fails and len(hits) == 1 and "tests/new_test.rs" in hits[0]
+    (crate / "tests" / "new_test.rs").write_text("#[test]\nfn adds() {\n    assert_eq!(a2crate::sum(&[1, 2]), 3);\n}\n")
+    cp = subprocess.run(second, cwd=crate, env=env, capture_output=True, text=True, timeout=600)
+    assert jl.second_pass_verdict(cp.returncode, cp.stdout, ["tests/new_test.rs"]) == (False, [], "")

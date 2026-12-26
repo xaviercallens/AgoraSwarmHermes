@@ -126,7 +126,7 @@ def test_both_measures_and_the_report_block():
     assert block["draws"] == 3 and block["changed_by_tools"] == 2
     assert (block["passed_junior_alone"], block["passed_junior_plus_tools"]) == (1, 2)
     assert (block["direct_junior_alone"], block["direct_junior_plus_tools"]) == (1, 2)
-    assert block["by_tool"]["ruff_fix"] == {"ran": 2, "changed": 1, "skipped_files": 1, "not_available": 0}
+    assert block["by_tool"]["ruff_fix"] == {"ran": 2, "changed": 1, "skipped_files": 1, "not_available": 0, "errors": 0}
     assert block["by_tool"]["ruff_format"]["not_available"] == 1 and block["unsafe_fixes"] is False
     line = jl.tools_line(fixed["post_edit_tools"] + [{"tool": "cargo_fmt", "status": "no_file"}], raw_ok=False)
     assert "`ruff_fix` (changed the diff), `cargo_fmt` (no file)" in line and "did not pass the gates" in line
@@ -257,16 +257,14 @@ def test_cargo_fmt_formats_the_changed_file_only_and_a_missing_tool_is_said(tmp_
     assert "+pub fn z()->u8 { 0 }" in draw["diff"]
     assert next(r for r in draw["post_edit_tools"] if r["tool"] == "ruff_fix")["status"] == "no_file"
     assert draw["passed"] and draw["raw"]["passed"]
-    # without a cargo tool of its own, the task gets no cargo fmt: said, not guessed
+    # without a cargo of its own, selfcheck refuses the task: a switched-on tool must exist, never a silent no-op
     row.pop("tools")
     toy.tasks_file.write_text(json.dumps(row) + "\n")
     assert toy.freeze("--switches", str(switches), "--refreeze") == 2  # a model call was made: frozen for good
     toy.run_dir = tmp_path / "run2"
-    assert toy.freeze("--switches", str(switches)) == 0 and toy.cli("selfcheck", *PY) == 0
-    assert toy.attempt(1, [answer], "--k", "1") == 0
-    draw = toy.draw("rs1", 1, 0)
-    assert next(r for r in draw["post_edit_tools"] if r["tool"] == "cargo_fmt")["status"] == "not_available"
-    assert draw["raw"] == {"same_as_fixed": True} and "pub fn c()->i32" in draw["diff"]
+    assert toy.freeze("--switches", str(switches)) == 0 and toy.cli("selfcheck", *PY) == 2
+    problems = json.loads((toy.run_dir / "selfcheck.json").read_text())["results"]["rs1"]["problems"]
+    assert problems == ["post-edit tool cargo_fmt: the task names no cargo (tools.cargo, or a CARGO_ variable in env)"]
 
 
 def test_cargo_fmt_never_copies_back_a_skipped_file_of_the_same_crate(tmp_path, runner, monkeypatch):  # noqa: F811
@@ -315,7 +313,7 @@ if cmd == "format":
         sys.exit(3)""")
 
 
-def test_the_base_check_runs_on_the_base_tree_and_a_failing_tool_is_not_clean(tmp_path, runner, monkeypatch):  # noqa: F811
+def test_the_base_check_runs_on_the_base_tree_and_a_failing_tool_is_an_error(tmp_path, runner, monkeypatch):  # noqa: F811
     log, fail = tmp_path / "format.log", tmp_path / "FAIL_FORMAT"
     toy = Toy(tmp_path, runner, ["docstring"], monkeypatch)
     ruff = tmp_path / "logging_ruff"
@@ -328,13 +326,13 @@ def test_the_base_check_runs_on_the_base_tree_and_a_failing_tool_is_not_clean(tm
     switches.write_text(json.dumps({"post_edit_tools": ["ruff_format"]}))
     assert toy.freeze("--switches", str(switches)) == 0 and toy.cli("selfcheck", *PY) == 0
     answer = (DOC_CLEAN + "\n" + ans("x", "y", "extra.py", "", "JUNIOR_MARK = 1").split("\n", 2)[2])
-    fail.write_text("x")  # the tool fails: the base of calc.py is not taken as clean, and that is not remembered
+    fail.write_text("x")  # the tool fails: an error on the base of calc.py (not 'not clean'), never remembered
     assert toy.attempt(1, [answer, answer], "--k", "2") == 0
     first, second = toy.draw("docstring", 1, 0), toy.draw("docstring", 1, 1)
     for draw in (first, second):
         rec = draw["post_edit_tools"][0]
-        assert rec["skipped"] == {"calc.py": "the base version of the file is not clean for this tool"}
-        assert rec["rc"] == 3 and rec["files"] == ["calc.py", "extra.py"]
+        assert rec["skipped"] == {"calc.py": "the tool did not end normally on the base version of the file (rc=3)"}
+        assert rec["status"] == "error" and rec["rc"] == 3 and rec["files"] == ["calc.py", "extra.py"]
     runs = [json.loads(x) for x in log.read_text().splitlines()]
     base_checks = [r for r in runs if "extra.py" not in r]
     assert len(base_checks) == 2  # one per draw: a failing check is never memoised; extra.py is not in the base tree

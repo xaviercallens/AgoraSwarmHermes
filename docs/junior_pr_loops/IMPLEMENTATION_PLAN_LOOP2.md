@@ -91,7 +91,13 @@ No code.
   line when nothing but blank lines or code fences stands between the two blocks; otherwise the draw is refused at the
   gate `parse` with the reason. Invariant in strict mode: as many edits as SEARCH markers, or a refusal. A run frozen
   without the switch keeps the old parser (the night waves keep it too). A block that is not closed before the next
-  one starts, or that is cut at the end of the answer, is refused too.
+  one starts, or that is cut at the end of the answer, is refused too. A `FILE:` line is found as the default parser
+  finds it (anywhere in the line), with markdown around it removed (`### FILE: a.py`, `1. FILE: a.py`,
+  `**FILE:** a.py`), so strict parsing never refuses a block the default parser reads with its own `FILE:` line; a
+  divider is a whole `=======` line; a code fence between two blocks whose info string names another file makes the
+  second block ambiguous. On loop 1's 548 stored draw texts (26 Dec, 08:59 UTC): 519 parse with the default parser,
+  3 of them fail strict parsing (the 3 unclosed blocks below), and 1 is read differently (LM-M10 a1-c0, where the
+  default parser took the end of a 25-character `=====` docstring underline for the divider).
   **Read on loop 1's stored draws** (read only, 26 Dec 2026, 07:50 UTC, after its attempt 2): of 468 junior draws
   (300 at attempt 1, 168 at attempt 2), 10 had a block ignored without a word (25 blocks). In 7 of them (22 blocks)
   the block had no `FILE:` line of its own: strict parsing attaches it. In 3 (3 blocks) a block was not closed (cut
@@ -99,9 +105,13 @@ No code.
   every gate (8 stopped at `acceptance`, 2 at `apply`). Apart from them, 8 draws with a block the parser could not
   read were already refused at `parse`, with the reason. The dry run had 1 silent draw, the cross-repository run none.
 - **A2, `lint_new_files`.** A check whose command carries a lint allow-list (`-A <lint>` after `--` for clippy) is run a
-  second time when the edit creates a file: the allowed lints become warnings (`-W`), `-D warnings` is dropped and the
-  output is JSON; a diagnostic whose primary span lies in a created file fails the gate `checks`. Findings in files of
-  the base tree stay allowed. Tested with a fake `cargo` on a toy crate whose library carries the allowed lint, and
+  second time when the edit creates a file: the allowed lints become warnings (`-W`), `-D warnings` is dropped, the
+  lint levels are capped at warnings (`--cap-lints warn`, so a crate that denies warnings still compiles its library and
+  lints the new file) and the output is JSON. The pass is decided on the parsed diagnostics: a warning or an error
+  whose primary span lies in a created file fails the gate `checks`; a non-zero exit caused only by lints of base
+  files does not; a timeout, or a non-zero exit with no diagnostic or with a compile error, checked nothing and fails.
+  Findings in files of the base tree stay allowed. (Loop 2's Rust tasks carry no clippy allow-list, and no crate root
+  of their repository denies warnings at their base commit.) Tested with a fake `cargo` on a toy crate whose library carries the allowed lint, and
   once with the real `cargo clippy` (see stage 5, "Real tools, once").
 - **A3, `doc_check`.** `selfcheck` warns (`warn`) or refuses (`refuse`) a task whose guide asks for a doc comment or a
   docstring while its acceptance check tests none (a heuristic on the texts; configurable). An anchor or a reserve
@@ -113,7 +123,15 @@ No code.
   task's own environment (`{python} -m ruff`, the task's `{cargo}`); a time limit; no network (the sandbox).
 - A tool runs on an existing file only when the base version of that file is already clean for that tool (a new file
   always qualifies); otherwise it is skipped with the reason, so that a tool never rewrites code the junior did not
-  touch. The tools run in a throw-away copy and only the changed files are copied back (`cargo fmt` also formats
+  touch.
+- `selfcheck` refuses a task when a switched-on tool that would run on one of its files is not in its environment
+  (`{python} -m ruff` or `tools.ruff`; `tools.cargo`, or `cargo` on the sandbox's PATH when the task's `env` names a
+  `CARGO_` variable): a tool must never do nothing in silence. A probe that fails during a run is tried again for the
+  next draw. A tool that does not end normally (ruff check: an exit other than 0 or 1; ruff format and cargo fmt: not
+  0; a timeout) is recorded as `error` with every run's exit code (one per crate for cargo fmt), and what that run
+  changed is dropped; the PR line says "error". On loop 2's five task files (read only, 26 Dec): every task with a
+  Python file finds ruff 0.17.8 in its own environment (HM 21, LM 11, ONC 22, QC 22, RS 7 tasks) and every task with a
+  Rust file finds `cargo fmt` (RS 15 tasks, `tools.cargo`). The tools run in a throw-away copy and only the changed files are copied back (`cargo fmt` also formats
   other modules).
 - Two measures per draw: the gates on the raw edit (under `raw`) and on the tool-fixed edit (the draw's own fields:
   success counts on it). The receipt reports "junior alone" and "junior + tools" side by side (also for the anchor

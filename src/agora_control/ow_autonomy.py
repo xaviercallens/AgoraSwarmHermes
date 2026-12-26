@@ -371,26 +371,50 @@ def parse_proposal(text: str, *, strict: bool = False) -> Proposal:
                     rationale=(rationale.group(1).strip() if rationale else "")[:1500], edits=edits, attached=attached)
 
 
+_FILE_ANYWHERE_RE = re.compile(r"FILE:(?P<rest>.*)$")
+
+
+def file_line_path(line: str) -> str | None:
+    """The path of a ``FILE:`` line, or None.  Read as the default parser reads it (``FILE:`` anywhere in the line),
+    with the markdown around it taken away: ``### FILE: a.py``, ``1. FILE: a.py``, ``- FILE: a.py``,
+    ``**FILE:** a.py``, ``FILE: `a.py```."""
+    m = _FILE_ANYWHERE_RE.search(line.rstrip("\r"))
+    if m is None:
+        return None
+    rest = m.group("rest").strip().strip("*").strip().strip("`").strip().strip("*").strip()
+    return rest or None
+
+
+def _fence_names_another_file(line: str, path: str | None) -> bool:
+    """A code fence whose info string names a file (``python b.py``) other than ``path``."""
+    info = line.strip()[3:].strip()
+    named = [t.strip("`'\":") for t in info.split() if "." in t or "/" in t]
+    return any(t and t != path for t in named)
+
+
 def strict_edits(text: str) -> tuple[list[Edit], int]:
     """(edits, blocks attached to an earlier ``FILE:`` line).  Every ``<<<<<<< SEARCH`` line gives an edit or a
     refusal (:class:`PolicyViolation` with the reason), never nothing.
 
-    A block takes the path of the last ``FILE:`` line before it.  When that line was already used by an earlier
-    block, the block is attached to it only if nothing but blank lines and code fences stands between the end of
-    the earlier block and this one; otherwise the answer is ambiguous and refused.  A block whose divider or end
-    marker is missing (an answer cut by the token limit) is refused too."""
-    lines = text.split("\n")
+    A block takes the path of the last ``FILE:`` line before it (found as the default parser finds it, see
+    :func:`file_line_path`), so a block the default parser reads with its own ``FILE:`` line is read the same way.
+    When that line was already used by an earlier block, the block is attached to it only if nothing but blank
+    lines and code fences stands between the end of the earlier block and this one, and no such fence names
+    another file; otherwise the answer is ambiguous and refused.  A block whose divider or end marker is missing (an
+    answer cut by the token limit), or that is not closed before the next one starts, is refused too."""
+    lines = text.replace("\r\n", "\n").split("\n")
     edits: list[Edit] = []
     attached = 0
     path: str | None = None
-    fresh = False  # a FILE: line stands between the previous block (or the start) and here
-    clean = True   # only blank lines and fences since the previous block or the FILE: line
+    fresh = False   # a FILE: line stands between the previous block (or the start) and here
+    clean = True    # only blank lines and fences since the previous block or the FILE: line
+    other = False   # a fence since the previous block names another file
     i, n = 0, 0
     while i < len(lines):
         line = lines[i]
-        m = _FILE_LINE_RE.match(line)
-        if m:
-            path, fresh, clean = m.group("path").strip(), True, True
+        found = file_line_path(line) if not _SEARCH_LINE_RE.match(line) else None
+        if found is not None:
+            path, fresh, clean, other = found, True, True, False
         elif _SEARCH_LINE_RE.match(line):
             n += 1
             divider = next((j for j in range(i + 1, len(lines)) if _DIVIDER_LINE_RE.match(lines[j])), None)
@@ -403,15 +427,20 @@ def strict_edits(text: str) -> tuple[list[Edit], int]:
                 raise PolicyViolation(f"edit block {n} has no '>>>>>>> REPLACE' line before the next block starts")
             if path is None:
                 raise PolicyViolation(f"edit block {n} has no FILE: line before it")
-            if not clean:
+            if not fresh and (not clean or other):
                 raise PolicyViolation(f"edit block {n}: text stands between the FILE: line of {path} (or the block "
                                       "before) and this block, so the file it is for is not clear: put one FILE: line "
                                       "right before EACH block")
+            if fresh and not clean:
+                raise PolicyViolation(f"edit block {n}: text stands between the FILE: line of {path} and this block: "
+                                      "put the FILE: line right before the block")
             attached += 0 if fresh else 1
             edits.append(Edit(path, "\n".join(lines[i + 1:divider]), "\n".join(lines[divider + 1:end])))
-            fresh, clean, i = False, True, end + 1
+            fresh, clean, other, i = False, True, False, end + 1
             continue
-        elif line.strip() and not _FENCE_LINE_RE.match(line):
+        elif _FENCE_LINE_RE.match(line):
+            other = other or _fence_names_another_file(line, path)
+        elif line.strip():
             clean = False
         i += 1
     return edits, attached

@@ -1451,7 +1451,9 @@ def lint_new_files_cmd(cmd: Sequence[str]) -> list[str] | None:
         i += 1
     if not allowed:
         return None
-    return [*head, "--message-format=json", "--", *out]
+    # --cap-lints warn: a crate that denies warnings (#![deny(warnings)]) would make the allowed lints of its base
+    # files errors and stop the build before the new files are linted; capped, they stay warnings
+    return [*head, "--message-format=json", "--", *out, "--cap-lints", "warn"]
 
 
 def _same_file(reported: str, created: str) -> bool:
@@ -1459,8 +1461,49 @@ def _same_file(reported: str, created: str) -> bool:
     return a == b or b.endswith("/" + a) or a.endswith("/" + b)
 
 
+def compiler_messages(output: str) -> list[dict[str, Any]]:
+    """The ``compiler-message`` diagnostics of a ``--message-format=json`` output."""
+    rows = []
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        message = row.get("message") if isinstance(row, dict) and row.get("reason") == "compiler-message" else None
+        if isinstance(message, dict):
+            rows.append(message)
+    return rows
+
+
+def second_pass_verdict(rc: int | None, output: str, created: Sequence[str]) -> tuple[bool, list[str], str]:
+    """(fails, findings, why) of the second clippy pass, decided on its parsed diagnostics: a warning or an error
+    whose primary place is in a created file fails (a lint or a compile error of the new file).  A non-zero exit
+    caused only by lints of base files does not.  A pass that timed out, or that ended non-zero with no diagnostic or
+    with a compile error that is not a lint, checked nothing and fails."""
+    hits = new_file_diagnostics(output, created)
+    if hits:
+        return True, hits, f"{len(hits)} finding(s)"
+    if rc is None:
+        return True, [], "it timed out"
+    if rc != 0:
+        errors = [m for m in compiler_messages(output) if m.get("level") == "error"]
+        lint_only = bool(errors) and all(_is_lint(m) for m in errors)
+        if not lint_only:
+            return True, [], f"it ended with rc={rc} and {'no diagnostic' if not errors else 'a compile error'}"
+    return False, [], ""
+
+
+def _is_lint(message: Mapping[str, Any]) -> bool:
+    """A diagnostic of a lint (``clippy::x``, ``unused_variables``), not a compile error (``E0425``, no code)."""
+    code = str((message.get("code") or {}).get("code") or "")
+    return bool(code) and re.fullmatch(r"E\d{4}", code) is None
+
+
 def new_file_diagnostics(output: str, created: Sequence[str]) -> list[str]:
-    """The rendered diagnostics of a ``--message-format=json`` output whose primary span is in a created file."""
+    """The rendered warnings and errors of a ``--message-format=json`` output whose primary span is in a created
+    file."""
     hits = []
     for line in output.splitlines():
         if not line.startswith("{"):
@@ -1470,7 +1513,7 @@ def new_file_diagnostics(output: str, created: Sequence[str]) -> list[str]:
         except json.JSONDecodeError:
             continue
         message = row.get("message") if isinstance(row, dict) and row.get("reason") == "compiler-message" else None
-        if not isinstance(message, dict):
+        if not isinstance(message, dict) or message.get("level") not in ("warning", "error"):
             continue
         spans = [sp for sp in message.get("spans") or [] if isinstance(sp, dict) and sp.get("is_primary")]
         if any(_same_file(str(sp.get("file_name", "")), f) for sp in spans for f in created):
@@ -1521,6 +1564,28 @@ def ruff_argv(task: Task, default_python: str) -> list[str]:
     return [tools["ruff"]] if "ruff" in tools else [*resolve_argv(task, ("{python}",), default_python), "-m", "ruff"]
 
 
+def cargo_program(task: Task) -> str | None:
+    """The cargo of a task: its own ``cargo`` tool, else ``cargo`` on the sandbox's PATH when the task's environment
+    names a ``CARGO_`` variable (a Rust task that relies on the cargo of the machine); else none."""
+    tools = dict(task.tools)
+    if "cargo" in tools:
+        return tools["cargo"]
+    return "cargo" if any(name.startswith("CARGO_") for name, _ in task.env) else None
+
+
+def tools_needed(task: Task, switches: Switches) -> list[str]:
+    """The switched-on tools that would run on a file the task allows (by suffix)."""
+    return [tool for tool in switches.post_edit_tools if tool_files(tool, task.allowed_files)]
+
+
+TOOL_OK_RC = {"ruff_fix": (0, 1), "ruff_format": (0,), "cargo_fmt": (0,)}  # ruff check exits 1 on what it leaves
+
+
+def tool_failed(tool: str, rc: int | None) -> bool:
+    """A tool that did not end normally (a timeout, or an exit code it uses for an error)."""
+    return rc is None or rc not in TOOL_OK_RC[tool]
+
+
 def tool_argv(tool: str, task: Task, files: Sequence[str], default_python: str, *, manifest: str = "") -> list[str]:
     """The command of one tool on some files (``cargo_fmt``: on the crate of ``manifest``)."""
     if tool == "ruff_fix":
@@ -1528,14 +1593,14 @@ def tool_argv(tool: str, task: Task, files: Sequence[str], default_python: str, 
     if tool == "ruff_format":
         return [*ruff_argv(task, default_python), "format", "--no-cache", *files]
     if tool == "cargo_fmt":
-        return [dict(task.tools)["cargo"], "fmt", "--manifest-path", manifest]
+        return [cargo_program(task) or "cargo", "fmt", "--manifest-path", manifest]
     raise ValueError(f"unknown tool {tool!r}")
 
 
 def tool_probe_argv(tool: str, task: Task, default_python: str) -> list[str] | None:
     """A command that succeeds when the tool is in the task's environment; None when it cannot be (no cargo)."""
     if tool == "cargo_fmt":
-        cargo = dict(task.tools).get("cargo")
+        cargo = cargo_program(task)
         return None if cargo is None else [cargo, "fmt", "--version"]
     return [*ruff_argv(task, default_python), "--version"]
 
@@ -1570,8 +1635,10 @@ def tools_block(draws: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, 
     by_tool: dict[str, dict[str, int]] = {}
     for d in gated:
         for rec in d.get("post_edit_tools") or []:
-            cell = by_tool.setdefault(str(rec.get("tool")), {"ran": 0, "changed": 0, "skipped_files": 0, "not_available": 0})
+            cell = by_tool.setdefault(str(rec.get("tool")), {"ran": 0, "changed": 0, "skipped_files": 0, "not_available": 0,
+                                                             "errors": 0})
             cell["ran"] += 1 if rec.get("status") == "ran" else 0
+            cell["errors"] += 1 if rec.get("status") in ("error", "timeout") else 0
             cell["changed"] += 1 if rec.get("changed") else 0
             cell["skipped_files"] += len(rec.get("skipped") or {})
             cell["not_available"] += 1 if rec.get("status") == "not_available" else 0
@@ -1584,18 +1651,24 @@ def tools_block(draws: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, 
             "by_tool": dict(sorted(by_tool.items())), "fix_select": RUFF_FIX_SELECT, "unsafe_fixes": False}
 
 
-def tools_line(records: Sequence[Mapping[str, Any]], *, raw_ok: bool) -> str:
-    """One line of a PR body on the tools that ran after the model's edit."""
+def tools_line(records: Sequence[Mapping[str, Any]], *, raw_ok: bool, author: str = "model") -> str:
+    """One line of a PR body on the tools that ran after the edit of the model (or of the frontier)."""
     said = []
     for rec in records:
-        state = ("changed the diff" if rec.get("changed") else "no change") if rec.get("status") == "ran" else \
-            str(rec.get("status", "")).replace("_", " ")
+        status = str(rec.get("status", ""))
+        if status == "ran":
+            state = "changed the diff" if rec.get("changed") else "no change"
+        elif status in ("error", "timeout"):
+            codes = ", ".join(str(r.get("rc")) for r in rec.get("runs") or []) or str(rec.get("rc"))
+            state = f"error: exit {codes}; its changes were dropped" if status == "error" else "error: timed out"
+        else:
+            state = status.replace("_", " ")
         said.append(f"`{rec.get('tool')}` ({state})")
+    head = f"- Deterministic tools after the {author}'s edit, before the checks: " + ", ".join(said) + "."
     if not any(rec.get("changed") for rec in records):
-        return ("- Deterministic tools after the model's edit, before the checks: " + ", ".join(said) + ". No tool "
-                "changed the diff: it is the model's own edit.")
-    return ("- Deterministic tools after the model's edit, before the checks: " + ", ".join(said) + ". The diff includes "
-            f"their changes; the model's own edit, without them, {'also passed' if raw_ok else 'did not pass'} the gates.")
+        return head + f" No tool changed the diff: it is the {author}'s own edit."
+    return (head + f" The diff includes their changes; the {author}'s own edit, without them, "
+            f"{'also passed' if raw_ok else 'did not pass'} the gates.")
 
 
 # --- gates -------------------------------------------------------------------------------
@@ -2548,7 +2621,8 @@ def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int,
             commands: Sequence[Mapping[str, Any]], roots: Iterable[str] = (),
             remote_reviewers: Sequence[str] = (), agreement: Mapping[str, Any] | None = None,
             tools: Sequence[Mapping[str, Any]] | None = None, raw_ok: bool = True,
-            corrected_by: str | None = None, attempt_number: int | None = None, self_repair: bool = False) -> str:
+            corrected_by: str | None = None, attempt_number: int | None = None, self_repair: bool = False,
+            tools_author: str = "model") -> str:
     """PR description.  Tool output is redacted first; the caller still runs
     :func:`public_text_violations` on the result and refuses to publish on any hit.
     ``remote_reviewers``: see :func:`producer_statement` (a remote review is always said).
@@ -2594,7 +2668,7 @@ def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int,
     if agreement and producer != "frontier":
         parts.append(agreement_line(agreement))
     if tools:
-        parts.append(tools_line(tools, raw_ok=raw_ok))
+        parts.append(tools_line(tools, raw_ok=raw_ok, author=tools_author))
     if tails:
         parts += ["", *tails]
     return "\n".join(parts).rstrip() + "\n"

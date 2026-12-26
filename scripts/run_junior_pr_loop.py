@@ -678,18 +678,19 @@ class Loop:
                 if second is None:
                     continue
                 r = self.sandboxed(task, tuple(second), tree, home, c.timeout_s, roots, keep_output=True)
-                hits = jl.new_file_diagnostics(r.pop("output"), new_files)
+                # decided on the parsed diagnostics: a finding in a new file fails; a non-zero exit caused only by
+                # lints of base files does not; a pass that checked nothing (timeout, no diagnostic) fails
+                bad, hits, reason = jl.second_pass_verdict(r["rc"], r.pop("output"), new_files)
                 if hits:
                     r["tail"] = jl.redact_public("\n\n".join(hits), roots)[-1500:]
-                ended = r["rc"] == 0  # a pass that did not run to its end (timeout, cargo error) is never a pass
                 commands.append({"name": f"{c.name} (new files, without the allow-list)", "kind": "check",
-                                 "status": "failed" if hits or not ended else "passed", **r})
-                if hits or not ended:
+                                 "status": "failed" if bad else "passed", **r})
+                if bad:
                     failed = c.name
                     why = (f"check '{c.name}' failed on the new file(s) {', '.join(new_files)}: {len(hits)} finding(s) "
                            "of a lint that its allow-list allows on the files of the base tree only") if hits else (
                         f"check '{c.name}': its second pass on the new file(s), without the allow-list, did not end "
-                        f"normally (rc={r['rc']})")
+                        f"normally ({reason})")
                     repair_text = r["tail"] if keep else ""
                     break
             if task.checks:
@@ -738,15 +739,20 @@ class Loop:
         if argv is None:
             return False
         key = ("probe", tuple(argv))
-        if key not in self._tool_memo:
-            self._tool_memo[key] = self.sandboxed(task, tuple(argv), tree, home, jl.TOOL_TIMEOUT_S, roots)["rc"] == 0
-        return bool(self._tool_memo[key])
+        if key in self._tool_memo:
+            return True  # only a success is remembered: a probe that failed is run again for the next draw
+        ok = self.sandboxed(task, tuple(argv), tree, home, jl.TOOL_TIMEOUT_S, roots)["rc"] == 0
+        if ok:
+            self._tool_memo[key] = True
+        return ok
 
-    def tool_commands(self, task: jl.Task, tool: str, files: list[str], tree: Path) -> tuple[list[list[str]], dict[str, str]]:
-        """(commands, files skipped with the reason).  ``cargo_fmt`` runs once per crate of the files."""
+    def tool_commands(self, task: jl.Task, tool: str, files: list[str], tree: Path,
+                      ) -> tuple[list[tuple[list[str], list[str]]], dict[str, str]]:
+        """((command, the files it is for) for each command, files skipped with the reason).  ``cargo_fmt`` runs once
+        per crate of the files."""
         py = str(self.args.test_python)
         if tool != "cargo_fmt":
-            return [jl.tool_argv(tool, task, files, py)], {}
+            return [(jl.tool_argv(tool, task, files, py), list(files))], {}
         crates: dict[str, list[str]] = {}
         skipped = {}
         for f in files:
@@ -755,13 +761,14 @@ class Loop:
                 skipped[f] = "no Cargo.toml above the file"
             else:
                 crates.setdefault(manifest, []).append(f)
-        return [jl.tool_argv(tool, task, fs, py, manifest=m) for m, fs in sorted(crates.items())], skipped
+        return [(jl.tool_argv(tool, task, fs, py, manifest=m), fs) for m, fs in sorted(crates.items())], skipped
 
     def base_clean(self, task: jl.Task, tool: str, rel: str, tree: Path, home: Path, roots: list[str],
-                   changed: list[str], created: set[str]) -> bool:
+                   changed: list[str], created: set[str]) -> bool | int | None:
         """Is the base version of an existing file clean for a tool (the tool ends normally and leaves it as it is)?
         Run on the base tree itself: a copy of ``tree`` with every file of the edit put back as it is at the base.
-        A tool that does not end normally makes the file not clean, and that answer is not kept for later draws."""
+        Returns True (clean) or False (the tool changes it), or the exit code (None: a timeout) of a tool that did not
+        end normally: an error, never kept for later draws."""
         key = (task.repo, task.base_sha, tool, rel, task.tools)
         if key in self._tool_memo:
             return bool(self._tool_memo[key])
@@ -773,14 +780,16 @@ class Loop:
                 (check / f).unlink(missing_ok=True)
             else:
                 (check / f).write_text(self.file_at_base(task, f) or "")
-        ok = True
-        for argv in self.tool_commands(task, tool, [rel], check)[0]:
+        error: list[int | None] = []
+        for argv, _ in self.tool_commands(task, tool, [rel], check)[0]:
             r = self.sandboxed(task, tuple(argv), check, home, jl.TOOL_TIMEOUT_S, roots)
-            ok = ok and r["rc"] in ((0, 1) if tool == "ruff_fix" else (0,))  # ruff check exits 1 on what it leaves
-        clean = ok and (check / rel).read_text() == (base or "")
+            if jl.tool_failed(tool, r["rc"]):
+                error.append(r["rc"])
+        clean = not error and (check / rel).read_text() == (base or "")
         shutil.rmtree(check, ignore_errors=True)
-        if ok:
-            self._tool_memo[key] = clean
+        if error:
+            return error[0]
+        self._tool_memo[key] = clean
         return clean
 
     def run_post_edit_tools(self, task: jl.Task, wt: Path, tools: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -799,7 +808,7 @@ class Loop:
             for tool in tools:
                 files = jl.tool_files(tool, changed)
                 rec: dict[str, Any] = {"tool": tool, "files": files, "skipped": {}, "status": "ran", "changed": False,
-                                       "changed_files": [], "rc": None, "seconds": 0.0}
+                                       "changed_files": [], "rc": None, "seconds": 0.0, "runs": []}
                 records.append(rec)
                 if not files:
                     rec["status"] = "no_file"
@@ -809,21 +818,35 @@ class Loop:
                     continue
                 todo = []
                 for f in files:
-                    if f in created or self.base_clean(task, tool, f, tree, home, roots, changed, created):
+                    clean = True if f in created else self.base_clean(task, tool, f, tree, home, roots, changed, created)
+                    if clean is True:
                         todo.append(f)
-                    else:
+                    elif clean is False:
                         rec["skipped"][f] = "the base version of the file is not clean for this tool"
+                    else:  # the tool itself failed on the base version: an error, not "not clean"
+                        rec["skipped"][f] = f"the tool did not end normally on the base version of the file (rc={clean})"
+                        rec["runs"].append({"files": [f], "rc": clean, "seconds": 0.0, "base": True})
+                        rec["status"], rec["rc"] = "error", clean
                 commands, skipped = self.tool_commands(task, tool, todo, tree) if todo else ([], {})
                 rec["skipped"].update(skipped)
                 if not commands:
-                    rec["status"] = "skipped"
+                    rec["status"] = "error" if rec["status"] == "error" else "skipped"
                     continue
                 before = {f: (tree / f).read_bytes() for f in todo}
-                for argv in commands:
+                for argv, its_files in commands:
                     r = self.sandboxed(task, tuple(argv), tree, home, jl.TOOL_TIMEOUT_S, roots)
-                    rec["rc"], rec["seconds"] = r["rc"], round(rec["seconds"] + r["seconds"], 1)
-                    if r["rc"] is None:
-                        rec["status"] = "timeout"
+                    failed = jl.tool_failed(tool, r["rc"])
+                    rec["runs"].append({"files": its_files, "rc": r["rc"], "seconds": r["seconds"],
+                                        **({"tail": r["tail"][-400:]} if failed else {})})
+                    rec["seconds"] = round(rec["seconds"] + r["seconds"], 1)
+                    if failed:  # an error is never "no change": recorded, and what the command did is dropped
+                        rec["status"] = "timeout" if r["rc"] is None else "error"
+                        for f in its_files:
+                            (tree / f).write_bytes(before[f])
+                bad = [x["rc"] for x in rec["runs"] if jl.tool_failed(tool, x["rc"])]
+                rec["rc"] = bad[0] if bad else rec["runs"][-1]["rc"]
+                if bad and rec["status"] == "ran":
+                    rec["status"] = "error"
                 rec["changed_files"] = [f for f in todo if (tree / f).is_file() and (tree / f).read_bytes() != before[f]]
                 rec["changed"] = bool(rec["changed_files"])
             # only the files a tool was allowed to change and did change: cargo fmt formats a whole crate, so a
@@ -1059,6 +1082,24 @@ def tool_problems(loop: Loop, task: jl.Task, tree: Path, path_env: str) -> tuple
     return problems, tools
 
 
+def post_edit_tool_problems(loop: Loop, task: jl.Task, tree: Path, home: Path, roots: list[str]) -> list[str]:
+    """Loop 2, switch ``post_edit_tools``: every switched-on tool that would run on a file of the task must be in
+    the task's own environment (``{python} -m ruff`` or ``tools.ruff``; ``tools.cargo``, or ``cargo`` on the
+    sandbox's PATH when the task's environment names a ``CARGO_`` variable).  Otherwise the tool would do nothing,
+    draw after draw, and "junior + tools" would measure the junior alone."""
+    problems = []
+    for tool in jl.tools_needed(task, loop.switches):
+        argv = jl.tool_probe_argv(tool, task, str(loop.args.test_python))
+        if argv is None:
+            problems.append(f"post-edit tool {tool}: the task names no cargo (tools.cargo, or a CARGO_ variable in env)")
+            continue
+        r = loop.sandboxed(task, tuple(argv), tree, home, jl.PROBE_TIMEOUT_S, roots)
+        if r["rc"] != 0:
+            problems.append(f"post-edit tool {tool}: '{' '.join(argv[-3:])}' does not run in the task's environment "
+                            f"(rc={r['rc']})")
+    return problems
+
+
 def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:  # noqa: C901 - one flat list of rules
     problems: list[str] = []
     files = loop.prompt_files(task)
@@ -1092,6 +1133,8 @@ def selfcheck_task(loop: Loop, task: jl.Task) -> dict[str, Any]:  # noqa: C901 -
         home.mkdir()
         loop.copy_tree(wt, tree, task)
         missing_tools, extra["tools"] = tool_problems(loop, task, tree, loop.sandbox_env(task, tree, home)["PATH"])
+        if loop.switches.post_edit_tools:
+            missing_tools += post_edit_tool_problems(loop, task, tree, home, roots)
         if missing_tools:  # nothing is run: every command would fail for the wrong reason
             return {"ok": False, "problems": problems + missing_tools, "commands": commands,
                     "estimated_prompt_tokens": built["estimated_tokens"], **extra}
@@ -1495,8 +1538,11 @@ def select_and_prepare_reviews(loop: Loop, tasks: list[jl.Task], attempt: int, k
             continue
         draws, rnd, decision = found
         if t.id not in reviewed:  # a reviewed selection is never changed
-            task_scores = {int(d["candidate"]): scores[(t.id, attempt, int(d["candidate"]))] for d in draws
-                           if (t.id, attempt, int(d["candidate"])) in scores}
+            # a judge row names the attempt; with self-repair (loop 2) the physical attempt (1 to 5), so that the
+            # draws of two rounds of attempt 1 never share a key
+            task_scores = {int(d["candidate"]): scores[key] for d in draws
+                           for key in [(t.id, int(d.get("physical_attempt") or attempt), int(d["candidate"]))]
+                           if key in scores}
             for d in draws:
                 score = task_scores.get(int(d["candidate"]))
                 if score is not None and d.get("judge_score") != score:
@@ -1544,7 +1590,7 @@ def cmd_attempt(args: argparse.Namespace) -> int:
         corrections = corrections_for(loop, tasks)
         tasks = [t for t in tasks if t.id in corrections]
     repairing = attempt == 1 and loop.switches.self_repair is not None  # loop 2: mechanical attempts after attempt 1
-    plan = planned_rounds(loop, tasks)[0] if repairing else planned_draws(loop, tasks, attempt)
+    plan, dry_rounds, _ = planned_rounds(loop, tasks) if repairing else (planned_draws(loop, tasks, attempt), {}, {})
     if args.dry_run:
         temps = [float(x) for x in args.temperatures.split(",")]
         per = "".join(f", {c}: {n}" for c, n in loop.switches.draws_by_category)
@@ -1555,8 +1601,8 @@ def cmd_attempt(args: argparse.Namespace) -> int:
               f"by '{HOLDER}', no other Ollama model resident, free VRAM >= {jl.VRAM_FLOOR_MIB} MiB (also after load)")
         for t in tasks:
             todo = [i for tt, i in plan if tt.id == t.id]
-            physical = attempt if loop.switches.self_repair is None or attempt == 1 else \
-                jl.feedback_attempt_number(loop.selection(t.id, 1))
+            physical = attempt if loop.switches.self_repair is None else dry_rounds.get(t.id, 0) + 1 \
+                if attempt == 1 else jl.feedback_attempt_number(loop.selection(t.id, 1))
             seeds = [jl.draw_params(physical, i, seed_base=args.seed_base, temperatures=temps) for i in todo]
             print(f"  {t.id} [{t.role}{', pilot' if t.pilot else ''}] {t.repo}@{t.base_sha[:12]} {t.category}/"
                   f"{t.specialisation}: draws {todo} {[(s['seed'], s['temperature']) for s in seeds]}; then gates: "
@@ -1572,6 +1618,7 @@ def cmd_attempt(args: argparse.Namespace) -> int:
     require_selfcheck(loop, tasks)
     loop.lock_cache()
     rc = jl.EXIT_OK
+    made = 0  # draws made by the earlier passes of this command
     for _ in range(jl.MAX_ATTEMPTS):  # one pass without self-repair; with it, one pass per mechanical attempt
         rounds: dict[str, int] = {}
         repairs: dict[str, jl.Repair] = {}
@@ -1581,7 +1628,14 @@ def cmd_attempt(args: argparse.Namespace) -> int:
             rc, summary = generate(loop, attempt, plan, corrections, hard_stop, k, rounds=rounds, repairs=repairs)
             log(f"generation: {json.dumps({k_: v for k_, v in summary.items() if k_ != 'started'})}")
             if rc == jl.EXIT_NEVER_STARTED:
-                return rc
+                if not made:
+                    return rc
+                # a later pass (a mechanical attempt) could not start, after this command made draws: that is a
+                # start and an early stop (exit 3), never "never started" (exit 75)
+                log(f"a mechanical attempt could not start ({summary.get('never_started')}): stopped early after "
+                    f"{made} draw(s). Run the same command again to resume.")
+                return jl.EXIT_PARTIAL
+            made += int(summary.get("draws_made", 0))
         stopped = gate_draws(loop, tasks, attempt, hard_stop)
         ready = select_and_prepare_reviews(loop, tasks, attempt, k)
         if not repairing or stopped or rc == jl.EXIT_PARTIAL or not planned_rounds(loop, tasks)[0]:
@@ -1680,7 +1734,8 @@ def open_pr(loop: Loop, task: jl.Task, st: dict[str, Any], draw: dict[str, Any],
                       candidate=draw.get("candidate"), junior_title=draw.get("title", ""),
                       junior_rationale=draw.get("rationale", ""), stats=stats, commands=draw.get("commands", []),
                       roots=loop.roots(), remote_reviewers=remote, agreement=agreement,
-                      tools=None if producer == "frontier" else draw.get("post_edit_tools"), raw_ok=jl.raw_passed(draw),
+                      tools=draw.get("post_edit_tools"), raw_ok=jl.raw_passed(draw),
+                      tools_author="frontier" if producer == "frontier" else "model",
                       corrected_by=st.get("corrected_by"),
                       attempt_number=draw.get("physical_attempt") if producer == "corrected" else None)
     message = jl.commit_message(task, producer=producer, model=model, model_digest=digest,
