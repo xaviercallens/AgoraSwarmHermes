@@ -515,3 +515,18 @@ def test_c_register_resolves_and_checks_the_owner_policy_file(cli, tmp_path, mon
     assert cli.main([*reg, "--set", 'owner_policy_file="bad.json"']) == 2 and "owner_policy_file" in capsys.readouterr().err
     assert cli.main([*reg, "--set", 'owner_policy_file="missing.json"']) == 2
     assert "owner_policy_file: no such file" in capsys.readouterr().err
+
+
+SAMPLE_CONFIG = {"launcher": "/x/scripts/run_junior_pr_loop.sh", "merge_reviewed": True, "include_frontier_patches": True,
+                 "deadline": "2027-01-10T00:00:00+00:00", "gpu_window_utc": "20:00-04:30", "prs": "open",
+                 "private_names_file": "/x/names.txt", "runner_args": {"common": ["--a"]}}
+SAMPLE_CONFIG_SHA = "f8fbf2806fccc828229c95a7224c10785b77c3cb8162ee26ff12eea5d7ad40a4"  # written by b39870ea
+
+
+def test_probe_p1_a_typical_config_is_written_as_before_and_explicit_defaults_add_no_key():
+    import hashlib
+    for extra in ({}, {"kill4_rerun": False}, {"kill4_preexisting": False}, {"strict_update_repos": []},
+                  {"owner_policy_file": None}):
+        out = sup.config_dict(sup.parse_config({**SAMPLE_CONFIG, **extra}))
+        text = json.dumps(out, indent=1, sort_keys=True)
+        assert hashlib.sha256(text.encode()).hexdigest() == SAMPLE_CONFIG_SHA, extra
