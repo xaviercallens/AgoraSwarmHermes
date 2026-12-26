@@ -2,7 +2,7 @@
 """One pass of the T4 PR watcher (run from cron): execute the allow-listed T4 job of labelled owner PRs.
 
 A PR is picked up when it is open, authored by ``--author``, carries the label ``agora:t4`` and its body holds an accepted
-``agora_task`` contract with ``t4_job: <jepa_x|gwaya|gwen|quantumlm|biolm>``.
+``agora_task`` contract with ``t4_job: <jepa_x|gwaya|gwen|quantumlm|biolm|seclm>``.
 
 Safety: nothing from the PR is executed. The job runs this checkout's ``agora-ctl t4-exec`` (not the PR head's code) with the
 enum value only. The watcher comments the receipt and never merges or pushes. ``~/ops/PAUSE`` stops it.
@@ -46,6 +46,7 @@ REPOS = (
     "xaviercallens/AgoraSwarmHermes",
     "xaviercallens/HiveMind",
     "xaviercallens/SocrateAI-Scientific-QuantumComputing",
+    "xaviercallens/SocrateAI-Scientific-CryptoShield",
 )
 # UTC hours left free by the night queue (17:00-04:30) and the dream post-training crons (04:45-07:00)
 WINDOW_UTC = (7, 16)
