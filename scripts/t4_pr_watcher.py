@@ -5,7 +5,14 @@ A PR is picked up when it is open, authored by ``--author``, carries the label `
 ``agora_task`` contract with ``t4_job: <jepa_x|gwaya|gwen|quantumlm|biolm>``.
 
 Safety: nothing from the PR is executed. The job runs this checkout's ``agora-ctl t4-exec`` (not the PR head's code) with the
-enum value only. The watcher comments the receipt and never merges or pushes. ``~/ops/PAUSE`` stops it.
+enum value only. The watcher never merges or pushes. ``~/ops/PAUSE`` stops it.
+
+Honesty (audit of 26 Dec 2026):
+- CUDA preflight: before any GPU job, ``import torch; torch.cuda.is_available()`` must succeed in the interpreter that runs
+  ``agora-ctl``. Otherwise the job is ``not_run`` with the reason, the PR keeps its one attempt per head commit, and the PR
+  gets one comment per head saying so.
+- The watcher reads the job's JSON report and posts its own verdict with a short whitelisted summary, never the raw receipt.
+  It never posts ``pass`` when a job used a fallback, showed no CUDA peak, or printed output it cannot parse.
 """
 
 from __future__ import annotations
@@ -25,7 +32,7 @@ import yaml
 from agora_control.config import AgoraPaths
 from agora_control.goals import load_goal_register
 from agora_control.loops.pr_swarm_loop import parse_pr_task_contract, plan_pr_dispatch
-from agora_control.loops.t4_gpu_execution import GpuJobTarget, probe_t4_device
+from agora_control.loops.t4_gpu_execution import GpuJobTarget, job_used_cuda, probe_t4_device
 
 LABEL = "agora:t4"
 EGM_JOBS: dict[str, tuple[str, ...]] = {
@@ -50,6 +57,11 @@ REPOS = (
 # UTC hours left free by the night queue (17:00-04:30) and the dream post-training crons (04:45-07:00)
 WINDOW_UTC = (7, 16)
 LEASE_SCRIPT = Path("/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py")
+# Runs in the interpreter that runs agora-ctl; is_available() does not allocate VRAM
+CUDA_PREFLIGHT_CODE = (
+    "import sys, torch; ok = torch.cuda.is_available(); "
+    "print(f'torch {torch.__version__} cuda {torch.version.cuda} available {ok}'); sys.exit(0 if ok else 3)"
+)
 
 
 def t4_job_of(body: str) -> str:
@@ -80,8 +92,73 @@ def gpu_is_free(runner: Callable = run) -> tuple[bool, str]:
     return (True, "free") if snap.admission_ok else (False, snap.note)
 
 
-def one_pass(args: argparse.Namespace, *, runner: Callable = run, gpu: Callable = gpu_is_free, now: dt.datetime | None = None) -> list[dict]:
+def cuda_preflight(runner: Callable = run) -> tuple[bool, str]:
+    """True when torch with CUDA is usable in this interpreter (the one that runs ``agora-ctl``)."""
+    res = runner([sys.executable, "-c", CUDA_PREFLIGHT_CODE], timeout=120)
+    out = (res.stdout or "").strip()
+    if res.returncode == 0:
+        return True, out[:120] or "torch CUDA available"
+    last = ((res.stderr or "").strip().splitlines() or [out or "no output"])[-1].replace(str(Path.home()), "~")
+    return False, f"no CUDA torch in the watcher's interpreter (preflight exit {res.returncode}: {last[:160]})"
+
+
+def _parse_report(stdout: str) -> dict | None:
+    try:
+        rep = json.loads(stdout)
+    except (TypeError, ValueError):
+        return None
+    return rep if isinstance(rep, dict) and rep.get("status") in ("pass", "fail", "not_run") else None
+
+
+def verdict_of(job: str, returncode: int, stdout: str) -> tuple[str, list[str]]:
+    """The watcher's own verdict (pass, fail, not_run or unverified) and the summary lines it may post."""
+    rep = _parse_report(stdout)
+    if rep is None:
+        return "unverified", [f"- the job printed no readable JSON report (exit {returncode}); no result is claimed"]
+    status = str(rep["status"])
+    backend = str(rep.get("execution_backend", "none"))
+    lines: list[str] = []
+    if job in EGM_JOBS:
+        if status == "pass" and (returncode != 0 or backend != "cuda_t4"):
+            status = "not_run"
+            lines.append(f"- not a T4 result: backend `{backend}`, exit {returncode}")
+        lines += [
+            f"- device label: `{backend}` (nvidia-smi admission only; the verifier's GPU use through Ollama is not measured)",
+            f"- subjects scanned: {rep.get('subjects_scanned')}",
+            f"- verdict line: {str(rep.get('verdict', ''))[:200]}",
+        ]
+        return status, lines
+    jobs = rep.get("jobs_executed") or []
+    real_cuda = bool(jobs) and backend == "cuda_t4" and all(job_used_cuda(j) for j in jobs)
+    if status == "pass" and (returncode != 0 or not real_cuda):
+        status = "not_run"
+        lines.append("- not a T4 result: a job used a fallback or showed no CUDA peak, so the watcher does not post pass")
+    lines.append(f"- job: {str(rep.get('job_description') or 'the report does not describe the job')[:300]}")
+    lines.append(f"- execution backend: `{backend}`; ratchet: `{rep.get('ratchet_status', 'not reported')}`")
+    for j in jobs[:6]:
+        m = j.get("metrics") or {}
+        lines.append(
+            f"- `{j.get('job_id')}`: backend `{m.get('backend')}`, peak CUDA {m.get('peak_cuda_allocated_mib')} MiB, "
+            f"trained params {j.get('trained_params')}, model loaded {j.get('model_loaded') or 'none'} "
+            f"(declared {j.get('model_declared')}), loss {m.get('initial_loss')} -> {m.get('final_loss')}, "
+            f"{j.get('wall_seconds')} s, min free VRAM {j.get('min_free_vram_mib_observed')} MiB"
+        )
+    if rep.get("receipt_path"):
+        lines.append(f"- receipt: `{Path(str(rep['receipt_path'])).name}` sha256 `{rep.get('receipt_sha256')}`")
+    lines.append(f"- reason: {str(rep.get('reason', ''))[:400]}")
+    return status, lines
+
+
+def one_pass(
+    args: argparse.Namespace,
+    *,
+    runner: Callable = run,
+    gpu: Callable = gpu_is_free,
+    now: dt.datetime | None = None,
+    preflight: Callable[[], tuple[bool, str]] | None = None,
+) -> list[dict]:
     paths = AgoraPaths.resolve()
+    preflight_result: list[tuple[bool, str]] = []  # one preflight per pass, run only when a job is about to start
     reg, errs = load_goal_register(Path(__file__).resolve().parents[1] / "goals" / "goals.yaml")
     if errs:
         return [{"status": "error", "reason": f"goal register: {errs}"}]
@@ -117,6 +194,21 @@ def one_pass(args: argparse.Namespace, *, runner: Callable = run, gpu: Callable 
             if not free:
                 events.append(ev | {"status": "waiting", "reason": why})
                 continue
+            if not preflight_result:
+                preflight_result.append((preflight or (lambda: cuda_preflight(runner)))())
+            cuda_ok, cuda_why = preflight_result[0]
+            if not cuda_ok:
+                # the PR keeps its attempt: `key` is not recorded; the notice is posted once per head commit
+                notice_key = f"preflight:{key}"
+                commented = False
+                if not args.dry_run and notice_key not in state:
+                    note = (f"T4 watcher: `t4_job: {job}` **not run**: {cuda_why}. This head commit keeps its attempt; "
+                            "the job runs once the watcher's interpreter has CUDA torch.")
+                    commented = runner(["gh", "pr", "comment", str(pr["number"]), "-R", repo, "--body", note]).returncode == 0
+                    state[notice_key] = {"job": job, "utc": now.isoformat(timespec="seconds"), "reason": cuda_why}
+                    state_file.write_text(json.dumps(state, indent=1))
+                events.append(ev | {"status": "not_run", "job": job, "reason": cuda_why, "commented": commented})
+                continue
             if args.dry_run:
                 events.append(ev | {"status": "would-run", "job": job})
                 continue
@@ -131,12 +223,22 @@ def one_pass(args: argparse.Namespace, *, runner: Callable = run, gpu: Callable 
                 cmd = [agora_ctl, "t4-exec", "--mode", "execute", "--job", job]
                 label_cmd = f"t4-exec --job {job}"
             res = runner(cmd, timeout=args.timeout)
-            state[key] |= {"status": "done", "exit_code": res.returncode}
+            verdict, lines = verdict_of(job, res.returncode, res.stdout or "")
+            state[key] |= {"status": "done", "exit_code": res.returncode, "verdict": verdict}
             state_file.write_text(json.dumps(state, indent=1))
-            body = (f"T4 watcher: `{label_cmd}` on the watcher's checkout (not this PR's head) exited **{res.returncode}** "
-                    f"(0 pass, 2 not_run).\n\n```json\n{res.stdout[-4000:]}\n```\n\nMerge stays with a human.")
+            body = "\n".join(
+                [
+                    f"T4 watcher: `{label_cmd}` on the watcher's checkout (not this PR's head): verdict **{verdict}** "
+                    f"(exit {res.returncode}; 0 pass, 1 fail, 2 not_run).",
+                    "",
+                    *lines,
+                    "",
+                    "Merge stays with a human.",
+                ]
+            ).replace(str(Path.home()), "~")
             posted = runner(["gh", "pr", "comment", str(pr["number"]), "-R", repo, "--body", body])
-            events.append(ev | {"status": "ran", "job": job, "exit_code": res.returncode, "commented": posted.returncode == 0})
+            events.append(ev | {"status": "ran", "job": job, "exit_code": res.returncode, "verdict": verdict,
+                                "commented": posted.returncode == 0})
     return events
 
 
