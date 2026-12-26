@@ -465,3 +465,105 @@ def test_c_runner_merges_a_listed_repository_without_checks(toy4, tmp_path, caps
     row = merge_log(toy)[-1]
     assert row["decision"] == "merged" and row["ci_basis"] == "owner_no_ci"
     assert "the owner policy lists own/proj" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ (e) update-branch planned by the supervisor
+
+from agora_control import junior_loop_supervisor as sup  # noqa: E402
+from test_junior_loop_supervisor import reviewed_rig  # noqa: E402
+
+
+def planned(rig, cfg):
+    p = sup.plan(sup.RunView(rig.run), cfg, adopted_at=fk.T0, acks={}, now=rig.clock())
+    return {s.command: s for s in p.steps}, p
+
+
+def test_e_supervisor_plans_update_branch_only_for_listed_strict_repositories(tmp_path):
+    rig = reviewed_rig(tmp_path, prs="open")
+    for _ in range(3):
+        rig.tick()                                      # prs, collect, seal
+    fk.add_merge_reviews(rig.run, ["t1"], head="e" * 40, clock=rig.clock)  # ok, for an older head of t1
+    before, p_before = planned(rig, rig.cfg)
+    assert "update-branch" not in before                # without the setting: the plan of before
+    cfg = sup.parse_config({**sup.config_dict(rig.cfg), "strict_update_repos": ["own/proj", "own/other"]})
+    after, p_after = planned(rig, cfg)
+    step = after["update-branch"]
+    assert step.args == ("--loop", "1", "--repos", "own/proj") and step.interval_minutes == cfg.merge_minutes
+    assert set(after) - {"update-branch"} == set(before) and p_after.items == p_before.items
+    assert [s.command for s in p_after.steps][-2:] == ["update-branch", "collect"]
+    (rig.run / "STOP_MERGING").write_text("stop\n")
+    assert "update-branch" not in planned(rig, cfg)[0]
+    (rig.run / "STOP_MERGING").unlink()
+    fk.add_merge_reviews(rig.run, ["t1"], verdict="defect", clock=rig.clock)
+    assert "update-branch" not in planned(rig, cfg)[0]  # only an ok merge row is updated
+    assert sup.config_dict(sup.Config())["strict_update_repos"] == []
+    with pytest.raises(sup.ConfigError, match="owner/name"):
+        sup.parse_config({"strict_update_repos": ["proj"]})
+
+
+class UpdateGh:
+    """Fake ``gh`` for the runner's update-branch: a strict repository with PRs 5 (m1) and 6 (m2)."""
+
+    def __init__(self, same=True):
+        self.same, self.calls = same, []
+
+    def __call__(self, cmd, **kw):
+        from types import SimpleNamespace
+        assert cmd[0] == "gh", cmd
+        self.calls.append(cmd)
+
+        def out(obj, rc=0):
+            return SimpleNamespace(returncode=rc, stdout=json.dumps(obj), stderr="")
+        if cmd[1:3] == ["api", "repos/own/proj"]:
+            return out({"default_branch": "main"})
+        if cmd[1:3] == ["api", "repos/own/proj/branches/main/protection"]:
+            return out({"required_status_checks": {"strict": True, "contexts": ["ci"]}})
+        if cmd[1:3] == ["pr", "list"]:
+            green = [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+            return out([{"number": 5, "headRefName": "agora/junior/L1-m1", "headRefOid": "2" * 40,
+                         "mergeStateStatus": "CLEAN", "statusCheckRollup": green},
+                        {"number": 6, "headRefName": "agora/junior/L1-m2", "headRefOid": "1" * 40,
+                         "mergeStateStatus": "BEHIND", "statusCheckRollup": green}])
+        if "/compare/" in cmd[2]:
+            head = cmd[2].rsplit("...", 1)[1]
+            body = "-a\n+b" if self.same or head == "1" * 40 else "-a\n+c"
+            return out({"files": [{"filename": "README.md", "status": "modified", "patch": "@@ -1 +1 @@\n" + body}]})
+        if cmd[1:3] == ["pr", "update-branch"]:
+            return out("")
+        raise AssertionError(cmd)
+
+
+def update_run(tmp_path):
+    run = fk.make_run(tmp_path, [fk.task("m1"), fk.task("m2")])
+    (run / "prs").mkdir()
+    for tid, n in (("m1", 5), ("m2", 6)):
+        (run / "prs" / f"{tid}.json").write_text(json.dumps({"task_id": tid, "repo": "own/proj", "pr_number": n}))
+    fk.add_merge_reviews(run, ["m1", "m2"], head="1" * 40)
+    return run
+
+
+def test_e_runner_update_branch_carries_over_then_updates_one(runner, tmp_path, monkeypatch):  # noqa: F811
+    run = update_run(tmp_path)
+    gh = UpdateGh()
+    monkeypatch.setattr(runner, "run", gh)
+    cli = ["update-branch", "--run-dir", str(run), "--cache", str(tmp_path / "cache"), "--loop", "1",
+           "--repos", "own/proj,own/elsewhere"]
+    assert runner.main(cli) == 0
+    rows = jl.parse_merge_reviews_text((run / "reviews_merge.jsonl").read_text())
+    assert rows["m1"].head_sha == "2" * 40 and rows["m1"].reviewer == "update-branch-carry-over"
+    assert json.loads((run / "update_branch.jsonl").read_text().splitlines()[-1])["action"] == "carried"
+    assert runner.main(cli) == 0  # m1 now waits for its merge; nothing else is done
+    assert json.loads((run / "update_branch.jsonl").read_text().splitlines()[-1])["action"] == "wait"
+    fk.add_merge_reviews(run, ["m1"], head="1" * 40)  # the change differs from the reviewed one: no carry-over
+    gh.same = False
+    assert runner.main(cli) == 0
+    assert ["gh", "pr", "update-branch", "6", "-R", "own/proj"] in gh.calls
+    assert json.loads((run / "update_branch_state.json").read_text())["own/proj"]["pr"] == 6
+    calls = len(gh.calls)
+    assert runner.main([*cli, "--dry-run"]) == 0 and len(gh.calls) == calls
+    (run / "STOP_MERGING").write_text("stop\n")
+    assert runner.main(cli) == 0 and len(gh.calls) == calls
+    assert runner.main([c for c in cli if c not in ("--loop", "1")]) == jl.EXIT_REFUSED
+    runner.PAUSE_FILE.parent.mkdir(parents=True)
+    runner.PAUSE_FILE.write_text("")
+    assert runner.main(cli) == jl.EXIT_NEVER_STARTED

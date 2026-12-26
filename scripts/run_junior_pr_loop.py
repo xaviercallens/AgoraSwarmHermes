@@ -80,6 +80,8 @@ import run_ow_autonomy_wave as wave  # noqa: E402  (sandbox, repo cache, GPU gua
 from agora_control import junior_loop as jl  # noqa: E402
 from agora_control import ow_autonomy as ow  # noqa: E402
 from agora_control.control_center import policy as owner_policy  # noqa: E402
+from agora_control.control_center import strict_updates  # noqa: E402
+from agora_control.control_center.gh import Gh  # noqa: E402
 
 DISK2 = wave.DISK2
 DEFAULT_CACHE = DISK2 / "agora_control" / "cache" / "junior_loop"
@@ -2183,6 +2185,35 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
     return jl.EXIT_OK
 
 
+def cmd_update_branch(args: argparse.Namespace) -> int:
+    """v1.0.0 (the supervisor plans it with ``strict_update_repos``): on each repository of ``--repos`` that requires
+    up-to-date branches, one GitHub "Update branch" at a time for this run's loop PRs whose latest merge row is
+    ``ok``, and the carry-over of an ``ok`` merge row to the new head when the PR's change equals its change at the
+    reviewed head (``agora_control.control_center.strict_updates``).  The carry-over row is checked by this
+    harness and appended under the run's lock; ``merge-reviewed`` then checks the new head again
+    (``jl.base_update_check``).  Never merges, closes or edits a PR's text; never a force push."""
+    loop = Loop(args)
+    if args.loop is None:
+        raise Refused("update-branch needs --loop N")
+    if PAUSE_FILE.exists():
+        log("PAUSE file present: no branch updated")
+        return jl.EXIT_NEVER_STARTED
+    if (loop.run_dir / "STOP_MERGING").exists():
+        log("STOP_MERGING is present: no branch updated")
+        return jl.EXIT_OK
+    repos = sorted({r for r in args.repos.split(",") if r} & {t.repo for t in loop.tasks})
+    if args.dry_run:
+        log(f"dry run: would check {repos} (nothing updated, nothing written)")
+        return jl.EXIT_OK
+    gh = Gh(runner=lambda argv, **kw: run(argv, timeout=120))
+    out = strict_updates.run_tool(gh, repos, [loop.run_dir], None, now(), loop.run_dir / "update_branch_state.json",
+                                  lambda m: log(jl.redact_public(m, loop.roots())), harness_src=None)
+    with (loop.run_dir / "update_branch.jsonl").open("a") as fh:
+        for repo, res in out.items():
+            fh.write(json.dumps({"at": jl.iso_utc(now()), "repo": repo, **res}, sort_keys=True) + "\n")
+    return jl.EXIT_OK
+
+
 # --------------------------------------------------------------------------- report / seal / export / gain
 
 def task_row(loop: Loop, task: jl.Task) -> dict[str, Any]:
@@ -2565,6 +2596,10 @@ def build_parser() -> argparse.ArgumentParser:
                             help="v1.0.0: owner policy file (JSON, agora_control.control_center.policy); a PR of a "
                                  "repository in its no_ci_repos with no check at all is merged on its ok merge row and "
                                  "passing sandbox gates after a 30-minute grace. Default: no such repository")
+    ub = sub.add_parser("update-branch")
+    common(ub)
+    ub.add_argument("--repos", required=True,
+                    help="v1.0.0: comma-separated owner/name of the repositories that require up-to-date branches")
     g = sub.add_parser("gain")
     g.add_argument("--previous", required=True, help="sealed receipt of the earlier loop")
     g.add_argument("--current", required=True, help="sealed receipt of the later loop")
@@ -2575,7 +2610,7 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {"validate": cmd_validate, "draw-sets": cmd_draw_sets, "freeze": cmd_freeze, "prepare": cmd_prepare, "selfcheck": cmd_selfcheck,
             "attempt": cmd_attempt, "frontier": cmd_frontier, "prs": cmd_prs, "collect": cmd_collect,
             "merge-reviewed": cmd_merge_reviewed, "report": cmd_report, "seal": cmd_seal,
-            "export-training": cmd_export_training, "gain": cmd_gain}
+            "export-training": cmd_export_training, "gain": cmd_gain, "update-branch": cmd_update_branch}
 
 
 def kill_scope_leftovers() -> list[int]:

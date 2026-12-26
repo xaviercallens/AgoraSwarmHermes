@@ -38,7 +38,9 @@ What is done is read from the runner's own files (`selfcheck.json`, `draws/`, `s
 finished step, writes no draw twice and opens no PR twice.
 
 The supervisor **never** writes a review, never opens a PR without the owner's word, never asks for a merge
-without a merge review, and never runs `prepare` or `frontier --patches`.
+without a merge review, and never runs `prepare` or `frontier --patches`. One exception since v1.0.0, only with
+the setting `strict_update_repos` (section 12): the runner's `update-branch` step may append a *carry-over* merge
+row, when a PR's change is unchanged after GitHub's "Update branch"; `merge-reviewed` then checks the new head again.
 
 **Loop 2, mechanical self-repair.** In a run frozen with the switch `self_repair`, the runner's `attempt --attempt 1`
 also makes the mechanical attempts (2 to 4) in the same command, round after round, with no frontier wait between
@@ -346,3 +348,31 @@ and file names were lost. The live copies were not changed by this release.
 (`maintenance/night_reviewer/` for the claim, state and journal; `maintenance/strict_branch_updater/`, and so on)
 and the same lock file names, so a live script and its command can run during a change-over without two claims
 or two appends at once. Install a unit from `deploy/control_center/` only after its live twin is stopped.
+
+## 12. Settings added in v1.0.0 (all off by default)
+
+Each setting below is off unless a run's lock or its `supervisor_config.json` says otherwise. A run frozen or
+registered before v1.0.0 (loop 1, loop 2) has none of them and keeps its behaviour; the tests compare the old and
+the new results key for key (`tests/test_junior_loop_v1_settings.py`). The supervisor passes a new flag to the
+runner only when its setting is on, so a launcher of an older checkout never receives a flag it does not know:
+turn a setting on only for a run whose launcher is v1.0.0 or later.
+
+| setting | where | what it changes | lesson |
+|---|---|---|---|
+| `--loop-size N` | `validate`, `draw-sets`, `freeze` (lock `summary.loop_size`) | a loop of N main tasks (20..100) is frozen with the shape `loop`; pilot, anchor and reserve sizes stay | loop 2 (50 tasks) had to be frozen with the shape `free` |
+| switch `fewshot_guide_cut` | `freeze --switches` (lock) | a few-shot row whose guide is longer than 1,500 characters is shown cut at 1,500 with a mark, instead of being left out; the hidden-line rule still reads the whole guide | every tests and improvement row of loop 2's few-shot file was left out |
+| `kill4_preexisting` | supervisor config; `collect` / `merge-reviewed --kill4-preexisting` | a failed check of a merge commit that also **failed** on its first parent is recorded as `preexisting`, not as a break | false kill-criterion-4 stops of loop 1 |
+| `kill4_rerun` | supervisor config; `collect --kill4-rerun` | the failed jobs of a loop's merge commit are re-run once, after the other checks finished; STOP only if the re-run fails too, cannot be asked for, or has not reported after 180 minutes; a pass is recorded as `flaky` | owner decision (e) of PREREG_LOOP2 section 13 |
+| `owner_policy_file` | supervisor config; `merge-reviewed --owner-policy` | a PR of a repository in the policy's `no_ci_repos`, with no check at all, is merged on its `ok` merge row and passing sandbox gates, 30 minutes after it was opened | loop PRs of a repository with no CI for their paths were merged by hand |
+| `strict_update_repos` | supervisor config; runner `update-branch` | one "Update branch" at a time and the carry-over of an `ok` merge row, planned by the supervisor (the stand-alone `strict-branch-updater` of section 11 is then not needed for that run) | repositories that require up-to-date branches put every other PR behind after each merge |
+
+Every kill-criterion-4 decision is appended to `kill4.jsonl` of the run and kept under the `kill4` key of the PR
+record; every `update-branch` result to `update_branch.jsonl`. A scheduled workflow that fails on the default
+branch but never ran on the merge commit's parent is not caught by `kill4_preexisting`: list it in the owner
+policy's `known_failures` and use `known-failure-stop` (section 11).
+
+```bash
+S=scripts/junior_loop_supervisor.sh
+$S register --run-dir <run directory> --set kill4_preexisting=true --set kill4_rerun=true \
+   --set 'owner_policy_file="<policy file>"' --set 'strict_update_repos=["owner/name"]'
+```
