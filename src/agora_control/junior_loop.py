@@ -2814,104 +2814,183 @@ def ci_infra_reruns(rollup: Sequence[Mapping[str, Any]] | None, repo: str) -> li
 # or (ii) it passed when re-run (a HiveMind concurrency soak test).  Owner decision (e) of PREREG_LOOP2 section 13:
 # one automatic re-run of the failed jobs before STOP_MERGING; STOP only if the re-run fails too.  Both rules are
 # options of ``collect`` (``--kill4-preexisting``, ``--kill4-rerun``); without them nothing below is called.
+#
+# A check is never matched by its name alone: two workflows can each have a job called "test".  On one commit a
+# check is (app, GitHub Actions run id, check name) - a re-run of the failed jobs keeps the run id and gives the job
+# a new check-run id; across two commits (the first-parent rule) it is (app, workflow file, check name).
 
-KILL4_RERUN_WAIT_MINUTES = 180  # a re-run that has not reported after this long is read as failed (fail closed)
+KILL4_RERUN_WAIT_MINUTES = 180  # from the FIRST failed reading: no passing re-run by then means STOP (fail closed)
 KILL4_FINAL = ("flaky", "failed_again", "stopped")
 
 
-def kill4_split_preexisting(after: Mapping[str, Any], parent: Mapping[str, Any] | None,
-                            parent_sha: str) -> dict[str, Any]:
-    """Move out of ``after["failed"]`` (the checks of a merge commit) the checks that also **failed** on the merge
-    commit's first parent: the default branch was already failing them before the merge.  Only a failed reading
-    of the parent counts; a check missing, pending, stopped by GitHub or unreadable on the parent stays failed.
-    The moved names go to ``preexisting``; ``first_parent`` records what was read."""
-    out = dict(after)
-    readable = isinstance(parent, Mapping) and "error" not in parent
-    parent_failed = {str(n) for n in (parent or {}).get("failed") or []} if readable else set()
-    failed = [str(n) for n in after.get("failed") or []]
-    out["failed"] = [n for n in failed if n not in parent_failed]
-    out["preexisting"] = [n for n in failed if n in parent_failed]
-    out["first_parent"] = {"sha": parent_sha, "failed": sorted(parent_failed)} if readable else {
-        "sha": parent_sha, "error": str((parent or {}).get("error") or "no first parent")[:200]}
+def check_name(item: Mapping[str, Any]) -> str:
+    return str(item.get("name") or item.get("context") or "?")
+
+
+def check_key(item: Mapping[str, Any]) -> str:
+    """Identity of a check on one commit: its app, its GitHub Actions run (kept by a re-run) and its name."""
+    job = actions_job(item)
+    app = str(item.get("app") or "?")
+    return f"{app}|run:{job[0]}|{check_name(item)}" if job else f"{app}|{check_name(item)}"
+
+
+def check_workflow_key(item: Mapping[str, Any]) -> str | None:
+    """Identity of a check across commits: app, workflow file (``workflow``, read from the runs API by the runner)
+    and name.  None for a GitHub Actions check whose workflow is unknown: it is then never matched."""
+    app = str(item.get("app") or "?")
+    if actions_job(item) is None:
+        return f"{app}|{check_name(item)}"
+    return f"{app}|wf:{item['workflow']}|{check_name(item)}" if item.get("workflow") else None
+
+
+def check_bucket(item: Mapping[str, Any]) -> str:
+    """``success`` | ``skipped`` | ``pending`` | ``failed`` | ``infra``, as ``ci_summary`` sorts a check."""
+    state = check_state(item)
+    return ("success" if state in _CI_PASS else "skipped" if state in _CI_SKIP
+            else "pending" if state in _CI_PENDING else "infra" if check_is_infra(item) else "failed")
+
+
+def latest_checks(checks: Sequence[Mapping[str, Any]] | None) -> dict[str, Mapping[str, Any]]:
+    """The newest check (highest check-run id) of each identity."""
+    out: dict[str, Mapping[str, Any]] = {}
+    for item in checks or []:
+        k = check_key(item)
+        if k not in out or _check_id(item) > _check_id(out[k]):
+            out[k] = item
     return out
 
 
-def _kill4_waited(state: Mapping[str, Any] | None, now: dt.datetime) -> float:
-    """Minutes since the re-run was asked for (infinite when the time cannot be read: fail closed)."""
+def _check_id(item: Mapping[str, Any]) -> int:
     try:
-        return (now - parse_utc(str((state or {}).get("requested_at")))).total_seconds() / 60
+        return int(item.get("id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def kill4_split_preexisting(checks: Sequence[Mapping[str, Any]], parent_checks: Any,
+                            parent_sha: str) -> tuple[list[str], dict[str, Any]]:
+    """The failed checks of a merge commit that are pre-existing: the SAME check (app, workflow file, job name)
+    FAILED on the merge commit's first parent.  A parent check that is missing, pending, stopped by GitHub or
+    unreadable does not count, nor a check whose workflow is unknown.  Returns (their identities, what was read)."""
+    readable = isinstance(parent_checks, list)
+    parent_failed = {wk for item in latest_checks(parent_checks if readable else []).values()
+                     if check_bucket(item) == "failed" for wk in [check_workflow_key(item)] if wk is not None}
+    pre = sorted(k for k, item in latest_checks(checks).items() if check_bucket(item) == "failed"
+                 and check_workflow_key(item) in parent_failed)
+    seen = ({"sha": parent_sha, "failed": sorted(parent_failed)} if readable else
+            {"sha": parent_sha, "error": str((parent_checks or {}).get("error") if isinstance(parent_checks, Mapping)
+                                             else "no first parent")[:200]})
+    return pre, seen
+
+
+def kill4_summary(checks: Sequence[Mapping[str, Any]], *, preexisting: Iterable[str] = (), held: Iterable[str] = (),
+                  failing: Iterable[str] = ()) -> dict[str, Any]:
+    """``ci_summary`` of the newest check of each identity, with the kill-4 readings: ``preexisting`` failures in
+    their own list, ``held`` failures reported as pending (also in ``rerun_pending``), ``failing`` identities
+    reported as failed whatever they show (a re-run that was cancelled, skipped or is gone)."""
+    pre, hold, fail = set(preexisting), set(held), set(failing)
+    out: dict[str, list[str]] = {"success": [], "skipped": [], "pending": [], "failed": [], "infra": [],
+                                 "preexisting": [], "rerun_pending": []}
+    latest = latest_checks(checks)
+    for k, item in latest.items():
+        bucket = check_bucket(item)
+        if k in fail:
+            bucket = "failed"
+        elif k in hold:
+            out["rerun_pending"].append(check_name(item))
+            bucket = "pending"
+        elif k in pre and bucket == "failed":
+            bucket = "preexisting"
+        out[bucket].append(check_name(item))
+    out["failed"] += [k.rsplit("|", 1)[-1] for k in sorted(fail - set(latest))]  # gone after the re-run
+    out["pending"] += [k.rsplit("|", 1)[-1] for k in sorted(hold - set(latest) - fail)]
+    total = sum(len(v) for b, v in out.items() if b not in ("preexisting", "rerun_pending")) + len(out["preexisting"])
+    return {"total": total, **out}
+
+
+def _kill4_waited(state: Mapping[str, Any] | None, now: dt.datetime) -> float:
+    """Minutes since the first failed reading (infinite when the time cannot be read: fail closed)."""
+    try:
+        return (now - parse_utc(str((state or {}).get("first_failed_at")))).total_seconds() / 60
     except ValueError:
         return float("inf")
 
 
-def kill4_rerun_plan(checks: Sequence[Mapping[str, Any]], after: Mapping[str, Any], state: Mapping[str, Any] | None,
-                     *, merge_sha: str, now: dt.datetime) -> dict[str, Any]:
-    """What ``collect --kill4-rerun`` does with the failed checks of one merge commit.
+def kill4_rerun_plan(checks: Sequence[Mapping[str, Any]], state: Mapping[str, Any] | None, *, merge_sha: str,
+                     now: dt.datetime, preexisting: Iterable[str] = ()) -> dict[str, Any]:
+    """What ``collect --kill4-rerun`` does with the checks of one merge commit.
 
-    ``checks``: the check runs of the merge commit (with ids and links); ``after``: their ``ci_summary`` (after
-    ``kill4_split_preexisting`` when that option is on); ``state``: the ``kill4`` record of the PR, if any.  Returns
-    ``{"action", "why", "after", "failed_ids", "runs"}`` with ``action`` one of:
+    ``checks``: the check runs of the merge commit (with ids, links and apps); ``state``: the ``kill4`` record of the
+    PR; ``preexisting``: identities already read as pre-existing.  Returns ``{"action", "why", "after", "state",
+    "runs", "changed"}`` with ``action``:
 
-    * ``none``: nothing failed (``after`` unchanged), or every check that failed passed on the re-run: ``flaky``
-      (recorded, no stop).  A re-run check that GitHub stopped, skipped or no longer lists is no pass;
-    * ``wait``: failed checks are reported as ``pending`` (other checks still run, or the re-run has not reported);
-    * ``rerun``: re-run ``runs`` (``gh run rerun RUN --failed``) once; the failed checks are reported as ``pending``;
-    * ``stop``: kill criterion 4 as before (the re-run failed too, cannot be asked for, or did not report in time).
+    * ``none``: nothing failed, or every re-run check completed SUCCESS: ``state.result`` = ``flaky``;
+    * ``wait``: the failures are reported as pending (the failed check's own run still has jobs running, or the
+      re-run has not completed yet), within ``KILL4_RERUN_WAIT_MINUTES`` of the first failed reading;
+    * ``rerun``: re-run ``runs`` (``gh run rerun RUN --failed``) once; the runner then sets ``rerun_requested``;
+    * ``stop``: kill criterion 4 as before.  At once when a re-run check completes with anything but SUCCESS
+      (failure, cancelled, skipped, timed out), when a check cannot be re-run (not GitHub Actions), when a new
+      failure appears after the one re-run, or when a failure was already final; and when no passing re-run came
+      within ``KILL4_RERUN_WAIT_MINUTES`` of the first failed reading.
     """
-    failed = [str(n) for n in after.get("failed") or []]
-    ids = {str(c.get("name") or c.get("context") or "?"): str(c.get("id") or "") for c in checks
-           if str(c.get("name") or c.get("context") or "?") in failed}
-    st = dict(state) if isinstance(state, Mapping) and state.get("merge_commit") == merge_sha else None
-    result = (st or {}).get("result")
+    latest = latest_checks(checks)
+    pre = set(preexisting)
+    st = dict(state) if isinstance(state, Mapping) and state.get("merge_commit") == merge_sha else {}
+    result = st.get("result")
+    bucket = {k: check_bucket(item) for k, item in latest.items()}
+    failed = sorted(k for k, b in bucket.items() if b == "failed" and k not in pre)
 
-    def held(why: str, key: str) -> dict[str, Any]:
-        out = dict(after)
-        out["pending"] = [*(after.get("pending") or []), *failed]
-        out["failed"] = []
-        out[key] = failed
-        return {"action": "wait", "why": why, "after": out, "failed_ids": ids, "runs": []}
+    def plan(action: str, why: str, new_state: Mapping[str, Any], *, held: Iterable[str] = (),
+             failing: Iterable[str] = (), runs: Sequence[str] = ()) -> dict[str, Any]:
+        new = dict(new_state)
+        return {"action": action, "why": why, "runs": list(runs), "state": new, "changed": new != st,
+                "after": kill4_summary(checks, preexisting=pre, held=held, failing=failing)}
 
-    if not failed:
-        if result != "rerun_requested":
-            return {"action": "none", "why": "", "after": dict(after), "failed_ids": {}, "runs": []}
-        names = sorted((st or {}).get("failed_ids", {}))
-        passed = set(after.get("success") or [])
-        open_ = [n for n in names if n not in passed]  # pending, stopped by GitHub, skipped or gone: not a pass
-        if not open_:
-            return {"action": "none", "why": "the re-run passed: the failure was flaky", "after": dict(after),
-                    "failed_ids": {}, "runs": [], "result": "flaky"}
-        if _kill4_waited(st, now) >= KILL4_RERUN_WAIT_MINUTES:
-            out = dict(after)
-            out["failed"] = open_
-            return {"action": "stop", "why": f"the re-run of {open_} did not pass within {KILL4_RERUN_WAIT_MINUTES} "
-                    "minutes", "after": out, "failed_ids": {n: "" for n in open_}, "runs": []}
-        out = dict(after)
-        out["pending"] = [*(after.get("pending") or []), *[n for n in open_ if n not in (after.get("pending") or [])]]
-        out["rerun_pending"] = open_
-        return {"action": "wait", "why": "the re-run has not passed yet", "after": out, "failed_ids": {}, "runs": []}
     if result in KILL4_FINAL:
-        return {"action": "stop", "why": f"failed after the one re-run already used (result {result})",
-                "after": dict(after), "failed_ids": ids, "runs": []}
+        if failed:
+            return plan("stop", f"failed after the one re-run already used (result {result})",
+                        {**st, "result": result if result != "flaky" else "failed_again"}, failing=failed)
+        return plan("none", "", st)
     if result == "rerun_requested":
-        recorded = {str(v) for v in (st or {}).get("failed_ids", {}).values()}
-        fresh = sorted(n for n in failed if ids.get(n) not in recorded or not ids.get(n))
-        if fresh:
-            return {"action": "stop", "why": f"the re-run failed too: {fresh}", "after": dict(after),
-                    "failed_ids": ids, "runs": []}
+        recorded = dict(st.get("failed") or {})
+        problems, waiting = [], []
+        for k, old in sorted(recorded.items()):
+            item = latest.get(k)
+            if item is None or str(item.get("id")) == str(old) or bucket[k] == "pending":
+                waiting.append(k)        # gone, the old reading, or the re-run still running: not a pass yet
+            elif bucket[k] != "success":
+                problems.append(k)       # failed, cancelled, skipped or timed out again: no pass
+        problems += [k for k in failed if k not in recorded]  # a new failure after the one re-run
+        if problems:
+            return plan("stop", f"the re-run did not pass: {[k.rsplit('|', 1)[-1] for k in problems]}",
+                        {**st, "result": "failed_again"}, failing=problems)
+        if not waiting:
+            return plan("none", "every re-run check passed: the failure was flaky",
+                        {**st, "result": "flaky", "passed_at": iso_utc(now)})
         if _kill4_waited(st, now) >= KILL4_RERUN_WAIT_MINUTES:
-            return {"action": "stop", "why": f"the re-run did not report within {KILL4_RERUN_WAIT_MINUTES} minutes",
-                    "after": dict(after), "failed_ids": ids, "runs": []}
-        return held("re-run requested, its result not read yet", "rerun_pending")
-    if after.get("pending"):
-        return held("other checks of the merge commit still run: the re-run waits for them", "rerun_wait")
-    jobs = {n: actions_job(c) for c in checks for n in [str(c.get("name") or c.get("context") or "?")] if n in failed}
-    no_job = sorted(n for n, j in jobs.items() if j is None)
-    if no_job or len(jobs) != len(set(failed)):
-        return {"action": "stop", "why": f"not a GitHub Actions job, cannot be re-run: {no_job or failed}",
-                "after": dict(after), "failed_ids": ids, "runs": []}
-    plan = held("one automatic re-run of the failed jobs (owner decision (e) of PREREG_LOOP2)", "rerun_pending")
-    plan.update(action="rerun", runs=sorted({j[0] for j in jobs.values() if j}, key=int))
-    return plan
+            return plan("stop", f"no passing re-run within {KILL4_RERUN_WAIT_MINUTES} minutes of the first failed "
+                        "reading", {**st, "result": "failed_again"}, failing=waiting)
+        return plan("wait", "re-run asked for, not completed yet", st, held=waiting)
+    if not failed:
+        return plan("none", "", st)
+    first = {**st, "merge_commit": merge_sha, "first_failed_at": st.get("first_failed_at") or iso_utc(now)}
+    if _kill4_waited(first, now) >= KILL4_RERUN_WAIT_MINUTES:
+        return plan("stop", f"failed for {KILL4_RERUN_WAIT_MINUTES} minutes without a re-run",
+                    {**first, "result": "stopped"}, failing=failed)
+    jobs = {k: actions_job(latest[k]) for k in failed}
+    no_job = sorted(k for k, j in jobs.items() if j is None)
+    if no_job:
+        return plan("stop", f"not a GitHub Actions job, cannot be re-run: {[k.rsplit('|', 1)[-1] for k in no_job]}",
+                    {**first, "result": "stopped"}, failing=failed)
+    runs = sorted({j[0] for j in jobs.values() if j}, key=int)
+    busy = sorted({j[0] for k, item in latest.items() if bucket[k] == "pending" for j in [actions_job(item)]
+                   if j and j[0] in runs})
+    if busy:  # GitHub refuses to re-run a workflow run that is still running
+        return plan("wait", f"the failed checks' runs {busy} still have jobs running: the re-run waits for them",
+                    first, held=failed)
+    return plan("rerun", "one automatic re-run of the failed jobs (owner decision (e) of PREREG_LOOP2)",
+                {**first, "failed": {k: str(latest[k].get("id") or "") for k in failed}, "runs": runs},
+                held=failed, runs=runs)
 
 
 def allowed_merge_methods(repo_info: Mapping[str, Any]) -> list[str]:

@@ -1907,7 +1907,8 @@ def commit_check_items(repo: str, ref: str) -> list[dict[str, Any]] | dict[str, 
         return {"error": str(data)[:200]}
     runs = [{"__typename": "CheckRun", "name": c.get("name"), "status": str(c.get("status", "")).upper(),
              "conclusion": str(c.get("conclusion") or "").upper(), "id": c.get("id"), "detailsUrl": c.get("details_url"),
-             "annotations_count": (c.get("output") or {}).get("annotations_count", 1)} for c in data["check_runs"]]
+             "annotations_count": (c.get("output") or {}).get("annotations_count", 1),
+             "app": str((c.get("app") or {}).get("slug") or "")} for c in data["check_runs"]]
     return with_check_evidence(repo, runs)
 
 
@@ -1925,16 +1926,65 @@ def commit_checks(repo: str, ref: str) -> dict[str, Any]:
     return checks_summary(repo, commit_check_items(repo, ref))
 
 
-def without_preexisting(repo: str, ref: str, summary: dict[str, Any]) -> dict[str, Any]:
-    """``--kill4-preexisting``: the failed checks of ``ref`` that also failed on its first parent are moved to
-    ``preexisting`` (``jl.kill4_split_preexisting``).  Read-only; nothing is read when nothing failed."""
-    if not summary.get("failed"):
-        return summary
-    commit = gh_json(["api", f"repos/{repo}/commits/{ref}"])
-    parents = [str((p or {}).get("sha") or "") for p in (commit.get("parents") or [])] if isinstance(commit, dict) else []
-    if not parents or not parents[0] or "error" in (commit if isinstance(commit, dict) else {}):
-        return jl.kill4_split_preexisting(summary, None, "")
-    return jl.kill4_split_preexisting(summary, commit_checks(repo, parents[0]), parents[0])
+def with_workflows(repo: str, checks: list[dict[str, Any]], cache: dict[str, str]) -> list[dict[str, Any]]:
+    """v1.0.0, kill-4 options only: the workflow file of each FAILED GitHub Actions check (``workflow``, from the
+    runs API, read-only), so that a check is matched across commits by workflow and job, never by name alone.
+    A run that cannot be read leaves the check without a workflow: it is then never read as pre-existing."""
+    out = []
+    for item in checks:
+        item = dict(item)
+        job = jl.actions_job(item)
+        if job and jl.check_bucket(item) == "failed":
+            if job[0] not in cache:
+                info = gh_json(["api", f"repos/{repo}/actions/runs/{job[0]}"])
+                cache[job[0]] = str(info.get("path") or info.get("name") or "") if isinstance(info, dict) else ""
+            if cache[job[0]]:
+                item["workflow"] = cache[job[0]]
+        out.append(item)
+    return out
+
+
+def first_parent(repo: str, sha: str) -> str:
+    commit = gh_json(["api", f"repos/{repo}/commits/{sha}"])
+    if not isinstance(commit, dict) or "error" in commit:
+        return ""
+    parents = [str((p or {}).get("sha") or "") for p in (commit.get("parents") or [])]
+    return parents[0] if parents else ""
+
+
+def preexisting_of(repo: str, sha: str, items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    """``--kill4-preexisting``: (the checks with their workflows, the identities of the failed checks of ``sha``
+    that FAILED the same way on its first parent, what was read on the parent).  Nothing is read when nothing
+    failed."""
+    if not any(jl.check_bucket(i) == "failed" for i in items):
+        return items, [], {}
+    cache: dict[str, str] = {}
+    items = with_workflows(repo, items, cache)
+    parent = first_parent(repo, sha)
+    parent_items = commit_check_items(repo, parent) if parent else {"error": "no first parent"}
+    if isinstance(parent_items, list):
+        parent_items = with_workflows(repo, parent_items, cache)
+    pre, seen = jl.kill4_split_preexisting(items, parent_items, parent)
+    return items, pre, seen
+
+
+def own_merge_ci(loop: Loop, repo: str, branch: str, merges: dict[str, str]) -> dict[str, Any]:
+    """``merge-reviewed --kill4-preexisting``: the CI of the default branch, its head resolved once.  A failure is
+    read as pre-existing only when that head is a merge commit of THIS run's loop PRs, against its first parent
+    (``merges``: merge commit -> task id); any other head (another run's, a person's) blocks as before."""
+    head = gh_json(["api", f"repos/{repo}/commits/{branch}"])
+    sha = str(head.get("sha") or "") if isinstance(head, dict) and "error" not in head else ""
+    if not sha:
+        return {"error": f"cannot resolve the head of {branch}"}
+    items = commit_check_items(repo, sha)
+    if isinstance(items, dict) or sha not in merges:
+        return checks_summary(repo, items)
+    items, pre, seen = preexisting_of(repo, sha, items)
+    out = jl.kill4_summary(items, preexisting=pre)
+    out["head_sha"] = sha
+    if pre:
+        out["first_parent"] = seen
+    return out
 
 
 def kill4_record(loop: Loop, row: dict[str, Any]) -> None:
@@ -1950,18 +2000,25 @@ def kill4_after_merge(loop: Loop, t: jl.Task, rec: dict[str, Any], merge_sha: st
     Without ``--kill4-preexisting`` and ``--kill4-rerun`` it is ``commit_checks`` of the merge commit, as before."""
     a = loop.args
     items = commit_check_items(t.repo, merge_sha)
-    after = checks_summary(t.repo, items)
-    if getattr(a, "kill4_preexisting", False):
-        after = without_preexisting(t.repo, merge_sha, after)
-        if after.get("preexisting"):
-            kill4_record(loop, {"task_id": t.id, "repo": t.repo, "merge_commit": merge_sha, "action": "preexisting",
-                                "checks": after["preexisting"], "first_parent": after.get("first_parent")})
-    if not getattr(a, "kill4_rerun", False) or isinstance(items, dict):
+    with_pre, with_rerun = getattr(a, "kill4_preexisting", False), getattr(a, "kill4_rerun", False)
+    if isinstance(items, dict) or not (with_pre or with_rerun):
+        return checks_summary(t.repo, items)
+    base = {"task_id": t.id, "repo": t.repo, "merge_commit": merge_sha}
+    pre: list[str] = []
+    if with_pre:
+        items, pre, seen = preexisting_of(t.repo, merge_sha, items)
+        if pre and rec.get("kill4_preexisting") != pre:  # recorded once per change, not at every collect
+            kill4_record(loop, {**base, "action": "preexisting", "checks": pre, "first_parent": seen})
+        if pre or "kill4_preexisting" in rec:
+            rec["kill4_preexisting"] = pre
+    if not with_rerun:
+        after = jl.kill4_summary(items, preexisting=pre)
+        if after["infra"]:
+            after["infra_rerun"] = jl.ci_infra_reruns(items, t.repo)
         return after
     state = rec.get("kill4") if isinstance(rec.get("kill4"), dict) else None
-    plan = jl.kill4_rerun_plan(items, after, state, merge_sha=merge_sha, now=now())
-    entry = {"task_id": t.id, "repo": t.repo, "merge_commit": merge_sha, "action": plan["action"], "why": plan["why"],
-             "checks": sorted(plan["failed_ids"]), "failed_ids": plan["failed_ids"]}
+    plan = jl.kill4_rerun_plan(items, state, merge_sha=merge_sha, now=now(), preexisting=pre)
+    entry = {**base, "action": plan["action"], "why": plan["why"], "checks": sorted((plan["state"].get("failed") or {}))}
     if plan["action"] == "rerun":
         if a.dry_run:
             log(f"{t.id}: would re-run {plan['runs']} of {merge_sha[:8]} once (dry run: not asked)")
@@ -1972,29 +2029,21 @@ def kill4_after_merge(loop: Loop, t: jl.Task, rec: dict[str, Any], merge_sha: st
             if cp.returncode != 0:
                 refused.append(f"{run_id}: {jl.redact_public(cp.stderr.strip()[-200:], loop.roots())}")
         if refused:
-            rec["kill4"] = {"merge_commit": merge_sha, "result": "stopped", "failed_ids": plan["failed_ids"],
-                            "runs": plan["runs"], "why": f"the re-run could not be asked for: {refused}"}
+            rec["kill4"] = {**plan["state"], "result": "stopped", "why": f"the re-run could not be asked for: {refused}"}
             kill4_record(loop, {**entry, "action": "stop", "why": rec["kill4"]["why"]})
-            return after
-        rec["kill4"] = {"merge_commit": merge_sha, "result": "rerun_requested", "requested_at": jl.iso_utc(now()),
-                        "failed_ids": plan["failed_ids"], "runs": plan["runs"]}
+            return jl.kill4_summary(items, preexisting=pre, failing=list(plan["state"].get("failed") or {}))
+        rec["kill4"] = {**plan["state"], "result": "rerun_requested", "requested_at": jl.iso_utc(now())}
         kill4_record(loop, {**entry, "runs": plan["runs"]})
-        log(f"{t.id}: kill criterion 4 not read yet: failed checks {sorted(plan['failed_ids'])} of {merge_sha[:8]} "
-            f"re-run once ({plan['runs']})")
+        log(f"{t.id}: kill criterion 4 not read yet: failed checks of {merge_sha[:8]} re-run once ({plan['runs']})")
         return plan["after"]
-    if plan["action"] == "stop":
-        if state is not None and state.get("merge_commit") == merge_sha and state.get("result") == "rerun_requested":
-            rec["kill4"] = {**state, "result": "failed_again", "why": plan["why"]}
-        elif state is None or state.get("merge_commit") != merge_sha:
-            rec["kill4"] = {"merge_commit": merge_sha, "result": "stopped", "failed_ids": plan["failed_ids"],
-                            "why": plan["why"]}
-        kill4_record(loop, entry)
-        return plan["after"]  # the checks that failed (or never passed on the re-run) are in "failed": STOP
-    if plan.get("result") == "flaky":
-        rec["kill4"] = {**(state or {}), "result": "flaky", "passed_at": jl.iso_utc(now())}
-        kill4_record(loop, {**entry, "action": "flaky", "checks": sorted((state or {}).get("failed_ids", {}))})
-        log(f"{t.id}: the re-run of {merge_sha[:8]} passed: recorded as flaky, merging goes on")
-    return plan["after"]
+    if plan["state"]:
+        rec["kill4"] = plan["state"]
+    if plan["changed"]:  # one row per change of the state, not one per collect
+        flaky = plan["state"].get("result") == "flaky"
+        kill4_record(loop, {**entry, "action": "flaky" if flaky else plan["action"]})
+        if flaky:
+            log(f"{t.id}: every re-run check of {merge_sha[:8]} passed: recorded as flaky, merging goes on")
+    return plan["after"]  # a stop puts the checks that did not pass in "failed": STOP_MERGING
 
 
 def base_update_evidence(task: jl.Task, rec: dict[str, Any], pr: dict[str, Any]) -> dict[str, Any]:
@@ -2118,9 +2167,12 @@ def cmd_merge_reviewed(args: argparse.Namespace) -> int:
                 "base": {}}
         cache = repo_cache[t.repo]
         if t.base_branch not in cache["base"]:
-            cache["base"][t.base_branch] = commit_checks(t.repo, t.base_branch)
-            if args.kill4_preexisting:  # v1.0.0: a check that already failed before the last merge does not block
-                cache["base"][t.base_branch] = without_preexisting(t.repo, t.base_branch, cache["base"][t.base_branch])
+            if args.kill4_preexisting:  # v1.0.0: only this run's own merge commit, against its first parent
+                merges = {str(r.get("merge_commit")): x.id for x in loop.tasks if x.repo == t.repo
+                          for r in [loop.pr_record(x.id) or {}] if r.get("merge_commit")}
+                cache["base"][t.base_branch] = own_merge_ci(loop, t.repo, t.base_branch, merges)
+            else:
+                cache["base"][t.base_branch] = commit_checks(t.repo, t.base_branch)
         pr = gh_json(["pr", "view", str(rec["pr_number"]), "-R", t.repo, "--json", PR_VIEW_FIELDS])
         st = loop.state(t)
         draw = loop.winning_draw(t, st)

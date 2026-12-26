@@ -370,15 +370,15 @@ launcher **and** supervisor checkouts are v1.0.0 or later. With `strict_update_r
 |---|---|---|---|
 | `--loop-size N` | `validate`, `draw-sets`, `freeze` (lock `summary.loop_size`) | a loop of N main tasks (20..100) is frozen with the shape `loop`; pilot, anchor and reserve sizes stay | loop 2 (50 tasks) had to be frozen with the shape `free` |
 | switch `fewshot_guide_cut` | `freeze --switches` (lock) | a few-shot row whose guide is longer than 1,500 characters is shown cut at 1,500 with a mark, instead of being left out; the hidden-line rule still reads the whole guide | every tests and improvement row of loop 2's few-shot file was left out |
-| `kill4_preexisting` | supervisor config; `collect` / `merge-reviewed --kill4-preexisting` | a failed check of a merge commit that also **failed** on its first parent is recorded as `preexisting`, not as a break | false kill-criterion-4 stops of loop 1 |
-| `kill4_rerun` | supervisor config; `collect --kill4-rerun` | the failed jobs of a loop's merge commit are re-run once, after the other checks finished; STOP only if the re-run fails too, cannot be asked for, or has not passed after 180 minutes (a re-run that GitHub cancels is no pass); only a pass of every re-run check is recorded as `flaky` | owner decision (e) of PREREG_LOOP2 section 13 |
+| `kill4_preexisting` | supervisor config; `collect` / `merge-reviewed --kill4-preexisting` | a failed check of a loop's merge commit is recorded as `preexisting`, not as a break, only when the **same check** (app, workflow file, job name; never the name alone) **failed** on the merge commit's first parent. `merge-reviewed` resolves the default branch's head once and applies the rule only when that head is a merge commit of the run's own loop PRs; any other head blocks as before | false kill-criterion-4 stops of loop 1 |
+| `kill4_rerun` | supervisor config; `collect --kill4-rerun` | the failed jobs of a loop's merge commit are re-run once (as soon as their own workflow run has no job running). The re-run is followed by check identity (Actions run and job name): only a re-run check that completes **SUCCESS** counts; one that fails, is cancelled, skipped or times out stops at once. The 180-minute clock starts at the **first failed reading**: with no passing re-run by then, STOP (also while the failure is held because its run still runs). A check that cannot be re-run (not GitHub Actions) stops at once. Only a pass of every re-run check is recorded as `flaky` | owner decision (e) of PREREG_LOOP2 section 13 |
 | `owner_policy_file` | supervisor config; `merge-reviewed --owner-policy` | a PR of a repository in the policy's `no_ci_repos`, with no check at all, is merged on its `ok` merge row and passing sandbox gates, 30 minutes after it was opened | loop PRs of a repository with no CI for their paths were merged by hand |
 | `strict_update_repos` | supervisor config; runner `update-branch` | one "Update branch" at a time and the carry-over of an `ok` merge row when the changed lines are unchanged, planned by the supervisor (the stand-alone `strict-branch-updater` of section 11 is then not needed for that run) | repositories that require up-to-date branches put every other PR behind after each merge |
 
-Every kill-criterion-4 decision is appended to `kill4.jsonl` of the run and kept under the `kill4` key of the PR
-record; every `update-branch` result to `update_branch.jsonl`. A scheduled workflow that fails on the default
-branch but never ran on the merge commit's parent is not caught by `kill4_preexisting`: list it in the owner
-policy's `known_failures` and use `known-failure-stop` (section 11).
+Every change of a kill-criterion-4 reading is appended once to `kill4.jsonl` of the run (not at every `collect`)
+and kept under the `kill4` key of the PR record; every `update-branch` result to `update_branch.jsonl`. A scheduled
+workflow that fails on the default branch but never ran on the merge commit's parent is not caught by
+`kill4_preexisting`: list it in the owner policy's `known_failures` and use `known-failure-stop` (section 11).
 
 ```bash
 S=scripts/junior_loop_supervisor.sh
