@@ -120,6 +120,7 @@ def test_the_example_rule_and_its_exclusions():
         success("t1"),                                                # the task itself
         success("own-hash", content_sha256=task.content_sha256),
         success("other-repo", repo="own/other"), success("other-cat", category="maintenance"),
+        success("own-cluster", first="tests/test_sub.py", cluster="own/proj::tests/test_sub.py"),
         success("too-long", answer=ans("T", "R", "tests/test_sub.py", "", "x = 1\n" * 500)),
         success("leaks", answer=ans("T", "R", "tests/test_sub.py", "",
                                     "HIDDEN_ACCEPTANCE_LINE = 'only the runner and the frontier see this'")),

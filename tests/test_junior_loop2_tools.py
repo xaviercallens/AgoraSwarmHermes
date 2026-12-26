@@ -153,12 +153,12 @@ DOC_F841 = ans("Document add", "Adds a docstring to add().", "calc.py", "def add
                'def add(a, b):\n    """Return the sum of a and b."""\n    unused_var = 1\n    return a + b')
 
 
-def tools_toy(tmp_path, runner, monkeypatch, tools=("ruff_fix", "ruff_format", "cargo_fmt")):
-    toy = Toy(tmp_path, runner, ["docstring"], monkeypatch)
+def tools_toy(tmp_path, runner, monkeypatch, tools=("ruff_fix", "ruff_format", "cargo_fmt"), names=("docstring",)):
+    toy = Toy(tmp_path, runner, list(names), monkeypatch)
     ruff = fake(tmp_path, "fake_ruff", FAKE_RUFF)
     toy.rows["docstring"]["tools"] = {"ruff": ruff}
     toy.rows["docstring"]["checks"].append({"name": "ruff (unused imports)", "cmd": ["{ruff}", "check", "--select", "F401,F841", "calc.py"]})
-    toy.write_tasks(["docstring"])
+    toy.write_tasks(list(names))
     switches = tmp_path / "switches.json"
     switches.write_text(json.dumps({"post_edit_tools": list(tools)}))
     assert toy.freeze("--switches", str(switches)) == 0 and toy.cli("selfcheck", *PY) == 0
@@ -265,3 +265,40 @@ def test_cargo_fmt_formats_the_changed_file_only_and_a_missing_tool_is_said(tmp_
     draw = toy.draw("rs1", 1, 0)
     assert next(r for r in draw["post_edit_tools"] if r["tool"] == "cargo_fmt")["status"] == "not_available"
     assert draw["raw"] == {"same_as_fixed": True} and "pub fn c()->i32" in draw["diff"]
+
+
+def test_cargo_fmt_never_copies_back_a_skipped_file_of_the_same_crate(tmp_path, runner, monkeypatch):  # noqa: F811
+    """QC-I07 shape: the edit changes an unformatted src/lib.rs and adds tests/new.rs.  cargo fmt formats the whole
+    crate in the copy; only the new file (which qualifies) is copied back, lib.rs stays as the junior wrote it."""
+    toy = Toy(tmp_path, runner, ["readme"], monkeypatch)
+    sha = commit_files(toy, {"crate/Cargo.toml": "[package]\nname = \"c\"\n",
+                             "crate/src/lib.rs": "pub fn b()->i32 {\n    2\n}\n"})
+    row = {"id": "rs2", "loop": 1, "repo": "own/proj", "base_sha": sha, "category": "improvement",
+           "specialisation": "rust", "allowed_files": ["crate/src/lib.rs", "crate/tests/new.rs"],
+           "tools": {"cargo": fake(tmp_path, "fake_cargo", FAKE_CARGO)},
+           "guide": "Add a function c() that returns 3 to crate/src/lib.rs, and a test of it in crate/tests/new.rs.",
+           "acceptance": {"cmd": ["{python}", "-c", "import sys; sys.exit(0 if 'fn c' in open('crate/src/lib.rs').read() else 1)"]},
+           "pr_title": "Add c", "pr_body": "Adds c."}
+    toy.tasks_file.write_text(json.dumps(row) + "\n")
+    switches = tmp_path / "switches.json"
+    switches.write_text(json.dumps({"post_edit_tools": ["cargo_fmt"]}))
+    assert toy.freeze("--switches", str(switches)) == 0 and toy.cli("selfcheck", *PY) == 0
+    answer = (ans("Add c", "Adds c() and a test.", "crate/src/lib.rs", "pub fn b()->i32 {", "pub fn c()->i32 {\n    3\n}\n\npub fn b()->i32 {")
+              + "\n" + ans("x", "y", "crate/tests/new.rs", "", "#[test]\nfn t()->u8 {\n    0\n}").split("\n", 2)[2])
+    assert toy.attempt(1, [answer], "--k", "1") == 0
+    draw = toy.draw("rs2", 1, 0)
+    cargo = draw["post_edit_tools"][0]
+    assert cargo["skipped"] == {"crate/src/lib.rs": "the base version of the file is not clean for this tool"}
+    assert cargo["changed_files"] == ["crate/tests/new.rs"]
+    assert "+fn t() -> u8 {" in draw["diff"]                      # the new file is formatted
+    assert "+pub fn c()->i32 {" in draw["diff"] and "-pub fn b()" not in draw["diff"]  # lib.rs left as written
+
+
+def test_the_anchor_block_reports_junior_alone(tmp_path, runner, monkeypatch):  # noqa: F811
+    toy = tools_toy(tmp_path, runner, monkeypatch, names=("guide",))
+    assert toy.attempt(1, [ans("Fix a typo", "Writes 'the' for 'teh'.", "docs/guide.md", "Use teh tool.", "Use the tool.")],
+                       "--k", "1") == 0
+    toy.review(1, [{"task_id": "guide", "candidate": 0, **OK}])
+    assert toy.cli("report") == 0
+    anchor = json.loads((toy.run_dir / "report.json").read_text())["anchor"]
+    assert anchor["direct"]["k"] == 1 and anchor["direct_junior_alone"]["k"] == 1

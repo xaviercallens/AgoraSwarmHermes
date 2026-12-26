@@ -202,8 +202,8 @@ def test_a_visible_failure_is_repaired_without_a_reviewer(tmp_path, runner, monk
     # readme: attempt 1 misses its SEARCH text (apply, visible) and the repair passes; docstring: a hidden failure
     assert toy.attempt(1, {"attempt 2 of at most": README_GOOD, "Task readme": README_MISS, "Task docstring": COMMENT_ONLY}) == 0
     first, fixed = toy.draw("readme", 1, 0), rdraw(toy, "readme", 1)
-    assert first["failed_gate"] == "apply" and first["physical_attempt"] == 1 and first["kind"] == "first"
-    assert fixed["passed"] and fixed["physical_attempt"] == 2 and fixed["kind"] == "mechanical"
+    assert first["failed_gate"] == "apply" and first["physical_attempt"] == 1 and first["attempt_kind"] == "first"
+    assert fixed["passed"] and fixed["physical_attempt"] == 2 and fixed["attempt_kind"] == "mechanical"
     assert fixed["seed"] == jl.SEED_BASE + 100 and fixed["temperature"] == 0.2
     prompt = (toy.run_dir / "prompts" / "readme" / "a1r1.txt").read_text()
     assert "This is attempt 2 of at most 5" in prompt and "SEARCH text not found in README.md" in prompt
@@ -227,7 +227,7 @@ def test_a_visible_failure_is_repaired_without_a_reviewer(tmp_path, runner, monk
     assert toy.attempt(2, [ans("Document add", "Adds a docstring to add().", "calc.py", "def add(a, b):",
                                'def add(a, b):\n    """Return the sum of a and b."""')]) == 0
     second = toy.draw("docstring", 2, 0)
-    assert second["passed"] and second["physical_attempt"] == 2 and second["kind"] == "feedback"
+    assert second["passed"] and second["physical_attempt"] == 2 and second["attempt_kind"] == "feedback"
     assert "This is your last try" in (toy.run_dir / "prompts" / "docstring" / "a2.txt").read_text()
     toy.review(2, [{"task_id": "docstring", "candidate": 0, **OK}])
     assert toy.cli("report") == 0
@@ -344,3 +344,41 @@ def test_the_supervisor_runs_repair_steps_before_the_review(tmp_path):
     facts = sup.RunView(run).facts()
     assert (facts["m1"].outcome, facts["m1"].complete) == ("corrected", True)
     assert facts["m2"].owed == "attempt 2"
+
+
+def test_frontier_texts_in_a_run_with_repairs():
+    text = jl.producer_statement("frontier", model="m", model_digest="d", k=3, candidate=None, self_repair=True)
+    assert "did not solve this task in its tries" in text and "twice" not in text
+    assert "twice" in jl.producer_statement("frontier", model="m", model_digest="d", k=3, candidate=None)
+    assert "did not solve the task in its tries" in jl.commit_message(task(), producer="frontier", model="m",
+                                                                     model_digest="d", self_repair=True)
+
+
+def test_a_run_of_reserve_rows_counts_nothing_so_the_check_freezes_them_as_main_rows():
+    """PREREG_LOOP2 section 6: the 10 reserve tasks of loop 1 are frozen with --shape free and without 'set'."""
+    reserve = [jl.parse_task(fk.task(f"r{i}", set="reserve", cluster=f"c{i}")) for i in range(3)]
+    assert jl.counted_tasks(reserve, {})["counted"] == []
+    main = [jl.parse_task({k: v for k, v in fk.task(f"r{i}", cluster=f"c{i}").items() if k != "set"}) for i in range(3)]
+    assert jl.counted_tasks(main, {})["counted"] == ["r0", "r1", "r2"]
+    assert [t.content_sha256 for t in main] != [t.content_sha256 for t in reserve]  # their own runs, never paired
+
+
+def test_the_review_of_a_repaired_draw_and_its_pr(tmp_path, runner, monkeypatch):  # noqa: F811
+    switches = {"self_repair": SR, "strict_blocks": True, "draws_by_category": {"maintenance": 1}}
+    toy = repair_toy(tmp_path, runner, monkeypatch, ["readme"], switches)
+    two = ("TITLE: Fix the README\nRATIONALE: Two fixes.\nFILE: README.md\n<<<<<<< SEARCH\n# Proj\n=======\n# Project\n"
+           ">>>>>>> REPLACE\n\n<<<<<<< SEARCH\nHello teh world\n=======\nHello the world\n>>>>>>> REPLACE\n")
+    assert toy.attempt(1, {"attempt 2 of at most": two, "Task readme": README_MISS}) == 0
+    fixed = rdraw(toy, "readme", 1)
+    assert fixed["passed"] and fixed["gates"][0]["attached_blocks"] == 1 and fixed["attempt_kind"] == "mechanical"
+    loop = runner.Loop(runner.build_parser().parse_args(
+        ["report", "--run-dir", str(toy.run_dir), "--cache", str(toy.cache), "--remote-base", str(toy.base),
+         "--allow-local-remote"]))
+    loop.candidate_tree(loop.by_id["readme"], fixed, tmp_path / "copy")  # strict parsing again, no Refused
+    assert "# Project\nHello the world" in (tmp_path / "copy" / "README.md").read_text()
+    toy.review(1, [{"task_id": "readme", "candidate": 0, **OK}])
+    assert toy.cli("prs", "--open-prs", "--private-names-file", str(toy.names_file)) == 0
+    body = toy.gh.prs[1]["body"]
+    assert "**Junior, after mechanical repair.**" in body and "at attempt 2 (candidate 1 of 1)" in body
+    record = json.loads((toy.run_dir / "prs" / "readme.json").read_text())
+    assert record["producer"] == "corrected" and record["corrected_by"] == "mechanical"

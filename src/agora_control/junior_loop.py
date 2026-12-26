@@ -1239,14 +1239,15 @@ def _shared_folders(a: str, b: str) -> int:
 def choose_fewshot(task: Task, rows: Sequence[Mapping[str, Any]], excluded: Mapping[str, set[str]]) -> Mapping[str, Any] | None:
     """The example of a task, by a fixed rule.  Eligible: same repository and category; not a row of the anchor or
     reserve set (by its role, or by the id, content hash or cluster of a held-out task of the run); not the task
-    itself (id or content hash); guide and answer short enough; no line of a hidden file of the task.  Chosen: the
+    itself or its cluster (id, content hash, cluster); guide and answer short enough; no line of a hidden file of the
+    task.  Chosen: the
     most leading folders shared by the two first files, then the same file name, then the smallest task id."""
     first = task.allowed_files[0]
     ok = [r for r in rows
           if r["repo"] == task.repo and r["category"] == task.category and r["role"] not in ("anchor", "reserve")
           and r["task_id"] != task.id and r["task_id"] not in excluded.get("ids", ())
           and r.get("content_sha256") not in ({task.content_sha256} | set(excluded.get("hashes", ())))
-          and r.get("cluster") not in excluded.get("clusters", ())
+          and r.get("cluster") not in ({task.cluster} | set(excluded.get("clusters", ())))
           and len(r["guide"]) <= FEWSHOT_MAX_GUIDE_CHARS and len(r["answer"]) <= FEWSHOT_MAX_ANSWER_CHARS
           and hidden_line_quoted(task, r["guide"] + "\n" + r["answer"]) is None]
     if not ok:
@@ -2488,7 +2489,7 @@ def pr_labels(task: Task) -> list[str]:
 
 def producer_statement(producer: str, *, model: str, model_digest: str, k: int, candidate: int | None,
                        remote_reviewers: Sequence[str] = (), corrected_by: str | None = None,
-                       attempt_number: int | None = None) -> str:
+                       attempt_number: int | None = None, self_repair: bool = False) -> str:
     """One honest paragraph on who wrote the change, and on who reviewed it when a review was remote.
 
     ``remote_reviewers``: the ``reviewer`` fields of the attempt reviews whose ``source`` is ``remote``
@@ -2524,6 +2525,11 @@ def producer_statement(producer: str, *, model: str, model_digest: str, k: int, 
         return (f"**Junior, after one correction.** The first try of {who} was not accepted. The frontier "
                 "reviewer (Claude Code) then gave written feedback once, with no code, and the model wrote "
                 f"this change (candidate {(candidate or 0) + 1} of {k}). The reviewer did not edit it.")
+    if producer == "frontier" and self_repair:  # loop 2: more than two tries before the frontier wrote it
+        return (f"**Frontier.** {who[0].upper() + who[1:]} did not solve this task in its tries (the first attempt, "
+                "its mechanical attempts on the output of the automatic checks, and one attempt after the reviewer's "
+                "feedback). A frontier model (Claude Code) then wrote this change. It is not counted as a success of "
+                f"the open-weight model.{remote}")
     if producer == "frontier":
         return (f"**Frontier.** {who[0].upper() + who[1:]} failed this task twice. A frontier model (Claude "
                 f"Code) then wrote this change. It is not counted as a success of the open-weight model.{remote}")
@@ -2539,7 +2545,7 @@ def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int,
             commands: Sequence[Mapping[str, Any]], roots: Iterable[str] = (),
             remote_reviewers: Sequence[str] = (), agreement: Mapping[str, Any] | None = None,
             tools: Sequence[Mapping[str, Any]] | None = None, raw_ok: bool = True,
-            corrected_by: str | None = None, attempt_number: int | None = None) -> str:
+            corrected_by: str | None = None, attempt_number: int | None = None, self_repair: bool = False) -> str:
     """PR description.  Tool output is redacted first; the caller still runs
     :func:`public_text_violations` on the result and refuses to publish on any hit.
     ``remote_reviewers``: see :func:`producer_statement` (a remote review is always said).
@@ -2559,7 +2565,8 @@ def pr_body(task: Task, *, producer: str, model: str, model_digest: str, k: int,
         task.pr_body, "", agora_task_block(task, producer), "",
         "## Who produced this change",
         producer_statement(producer, model=model, model_digest=model_digest, k=k, candidate=candidate,
-                           remote_reviewers=remote_reviewers, corrected_by=corrected_by, attempt_number=attempt_number),
+                           remote_reviewers=remote_reviewers, corrected_by=corrected_by, attempt_number=attempt_number,
+                           self_repair=self_repair),
         "",
         f"This PR belongs to the guided junior PR loop {task.loop} (task `{task.id}`, {task.category}, "
         f"{task.specialisation}). The loop runner opened it and does not merge it.",
@@ -2600,13 +2607,16 @@ def agreement_line(record: Mapping[str, Any]) -> str:
             "is a control of the loop: it is reported and it rejected nothing.")
 
 
-def commit_message(task: Task, *, producer: str, model: str, model_digest: str, corrected_by: str | None = None) -> str:
+def commit_message(task: Task, *, producer: str, model: str, model_digest: str, corrected_by: str | None = None,
+                   self_repair: bool = False) -> str:
     who = {"direct": f"open-weight model {model} (digest {model_digest}), first try, reviewed by the frontier",
            "corrected": f"open-weight model {model} (digest {model_digest}), after one written correction",
            "frontier": f"frontier model, after the open-weight model {model} failed twice"}[producer]
     if producer == "corrected" and corrected_by == "mechanical":
         who = (f"open-weight model {model} (digest {model_digest}), after a mechanical repair on the output of the "
                "automatic checks (no reviewer feedback), reviewed by the frontier")
+    elif producer == "frontier" and self_repair:
+        who = f"frontier model, after the open-weight model {model} did not solve the task in its tries"
     return (f"{task.pr_title}\n\nGuided junior PR loop {task.loop}, task {task.id} "
             f"({task.category}, {task.specialisation}).\nWritten by: {who}.\n")
 

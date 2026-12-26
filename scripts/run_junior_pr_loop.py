@@ -812,7 +812,10 @@ class Loop:
                         rec["status"] = "timeout"
                 rec["changed_files"] = [f for f in todo if (tree / f).is_file() and (tree / f).read_bytes() != before[f]]
                 rec["changed"] = bool(rec["changed_files"])
-            copied = [f for f in changed if (tree / f).is_file() and (wt / f).is_file()
+            # only the files a tool was allowed to change and did change: cargo fmt formats a whole crate, so a
+            # file skipped as not clean at the base may be formatted in the copy; it is never copied back
+            allowed = {f for rec in records for f in rec["changed_files"]}
+            copied = [f for f in changed if f in allowed and (tree / f).is_file() and (wt / f).is_file()
                       and (tree / f).read_bytes() != (wt / f).read_bytes()]
             for f in copied:
                 (wt / f).write_bytes((tree / f).read_bytes())
@@ -1368,7 +1371,7 @@ def generate(loop: Loop, attempt: int, plan: list[tuple[jl.Task, int]], correcti
                 draw["prompt_extras"] = built["extras"]
             if loop.switches.self_repair is not None:
                 draw.update(repair_round=rnd, physical_attempt=physical,
-                            kind="first" if physical == 1 else "mechanical" if attempt == 1 else "feedback")
+                            attempt_kind="first" if physical == 1 else "mechanical" if attempt == 1 else "feedback")
             think = think_flag(a)
             if loop.switches.think_for:  # loop 2: thinking for some categories only, recorded per draw
                 think = jl.think_for(task, loop.switches, think)
@@ -1657,7 +1660,9 @@ def open_pr(loop: Loop, task: jl.Task, st: dict[str, Any], draw: dict[str, Any],
     agreement = None if producer == "frontier" else draw.get("agreement")  # control of the selected junior draw
     rec["agreement"] = (agreement or {}).get("status")
     body = jl.pr_body(task, producer=producer, model=model, model_digest=digest,
-                      k=jl.draws_for(task, loop.switches, int(cfg.get("k", jl.DEFAULT_K))),
+                      k=loop.switches.self_repair.draws if draw.get("repair_round") and loop.switches.self_repair
+                      else jl.draws_for(task, loop.switches, int(cfg.get("k", jl.DEFAULT_K))),
+                      self_repair=loop.switches.self_repair is not None,
                       candidate=draw.get("candidate"), junior_title=draw.get("title", ""),
                       junior_rationale=draw.get("rationale", ""), stats=stats, commands=draw.get("commands", []),
                       roots=loop.roots(), remote_reviewers=remote, agreement=agreement,
@@ -1665,7 +1670,7 @@ def open_pr(loop: Loop, task: jl.Task, st: dict[str, Any], draw: dict[str, Any],
                       corrected_by=st.get("corrected_by"),
                       attempt_number=draw.get("physical_attempt") if producer == "corrected" else None)
     message = jl.commit_message(task, producer=producer, model=model, model_digest=digest,
-                                corrected_by=st.get("corrected_by"))
+                                corrected_by=st.get("corrected_by"), self_repair=loop.switches.self_repair is not None)
     if st.get("corrected_by"):
         rec["corrected_by"] = st["corrected_by"]
     unsafe = jl.public_text_violations("\n".join([task.pr_title, body, message]), forbidden, public=public)
@@ -2105,6 +2110,9 @@ def build_payload(loop: Loop, *, final: bool = False) -> dict[str, Any]:
                    "gates_passed": jl.rate(sum(1 for r in anchors if r["gates_passed_attempt1"]), len(anchors)),
                    "frontier_reference": jl.rate(sum(1 for r in anchors if r["frontier_patch_passed"]), len(anchors)),
                    "direct_by_task": {r["content_sha256"]: r["outcome"] == "direct" for r in anchors},
+                   # loop 2, post_edit_tools: the anchors' direct successes whose candidate passed without the tools
+                   **({"direct_junior_alone": jl.rate(sum(1 for r in anchors if r.get("direct_raw_passed")), len(anchors))}
+                      if loop.switches.post_edit_tools else {}),
                    "incomplete": [r["task_id"] for r in anchors if not r["complete"]]},
         "descriptions": descriptions, "kill": kill,
         # agreement control: reported only, it enters no target and no success definition

@@ -101,7 +101,8 @@ No code.
 - **A2, `lint_new_files`.** A check whose command carries a lint allow-list (`-A <lint>` after `--` for clippy) is run a
   second time when the edit creates a file: the allowed lints become warnings (`-W`), `-D warnings` is dropped and the
   output is JSON; a diagnostic whose primary span lies in a created file fails the gate `checks`. Findings in files of
-  the base tree stay allowed. Tested on a toy crate whose library carries the allowed lint.
+  the base tree stay allowed. Tested with a fake `cargo` on a toy crate whose library carries the allowed lint, and
+  once with the real `cargo clippy` (see stage 5, "Real tools, once").
 - **A3, `doc_check`.** `selfcheck` warns (`warn`) or refuses (`refuse`) a task whose guide asks for a doc comment or a
   docstring while its acceptance check tests none (a heuristic on the texts; configurable). An anchor or a reserve
   task is never refused: the frozen sets cannot be edited.
@@ -115,8 +116,15 @@ No code.
   touch. The tools run in a throw-away copy and only the changed files are copied back (`cargo fmt` also formats
   other modules).
 - Two measures per draw: the gates on the raw edit (under `raw`) and on the tool-fixed edit (the draw's own fields:
-  success counts on it). The receipt reports "junior alone" and "junior + tools" side by side; the PR body says which
-  tools ran and which changed the diff.
+  success counts on it). The receipt reports "junior alone" and "junior + tools" side by side (also for the anchor
+  set); the PR body says which tools ran and which changed the diff. Only the files a tool was allowed to change and
+  did change are copied back (`cargo fmt` formats the whole crate in the copy).
+- **Real tools, once** (26 Dec 2026, scratch directory, fake model): real `cargo fmt` and `cargo clippy` (1.96) and
+  real ruff (0.17.8) through the runner. The new test file was formatted; a `lib.rs` that was not rustfmt-clean at the
+  base was edited by the junior, skipped by `cargo fmt` and not copied back; the second clippy pass reported
+  `needless_range_loop` on the new file only (the same lint in `lib.rs` stayed allowed); ruff removed an unused
+  import and reformatted a signature, so the draw passed with the tools and failed without them. The test suite
+  itself uses fake `cargo` and `ruff` executables.
 - Ruff marks the fix of F841 unsafe. The owner's command is run as written, without `--unsafe-fixes`: an unused
   variable is left to the gate `checks` and to the mechanical repair.
 
@@ -144,10 +152,12 @@ No code.
 
 ## The gain check before loop 2 (10 tasks)
 
-On the 10 reserve tasks of loop 1 (never run, never used for training): arm 0 = the loop-1 harness at commit
-`171fbb13` with the loop-1 settings; arm 1 = this harness with [loop2_switches.json](loop2_switches.json). Same model,
-same seeds, the same review rubric, the reviewer blind to the arm. Arm 1 is used for loop 2 if it does at least as
-well as arm 0 on direct success after review, has no more false descriptions, and costs at most twice the GPU time.
+On the 10 reserve tasks of loop 1 (never run, never used for training), frozen as main rows (`set` removed,
+`--shape free`: a run of reserve rows counts nothing): arm 0 = the loop-1 harness at commit `171fbb13` with the loop-1
+settings; arm 1 = this harness with [loop2_switches.json](loop2_switches.json). Same model, same seeds, the same review
+rubric, the reviewer blind to the arm (a file with the guide, the description and the final diff only). Arm 1 is used
+for loop 2 if it does at least as well as arm 0 on direct success after review, has no more false descriptions, and
+costs at most twice the model seconds.
 With 10 tasks nothing is proven: the check only decides which harness loop 2 uses. Details: `PREREG_LOOP2.md`.
 
 ## What stays for later
