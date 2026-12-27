@@ -1,0 +1,5 @@
+#!/bin/bash
+# Shared AMCP (Kafka CloudEvents, signed) + private GCS sharing for every coding session on this VM: Claude Code, agy (Antigravity), Hermes.
+# Usage: agora-share inbox [--kind skill|result|doc] | publish --from <session> --kind <k> --summary "<one honest line>" <files...> | pull <event_id>
+S=/mnt/disks/disk-socrateai-local-1/agora_control
+cd "$S/repo" && PYTHONPATH="$S/repo/src:$S/repo" exec "$S/repo/.venv/bin/python" "$S/repo/scripts/agora_share.py" "$@"

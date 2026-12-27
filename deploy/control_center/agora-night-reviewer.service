@@ -1,0 +1,17 @@
+# Template (v1.0.0): replace every @NAME@ before installing as a user unit; see README.md here.
+[Unit]
+Description=Night reviewer of the guided junior PR loop: a separate headless frontier session for pending reviews
+Documentation=https://github.com/xaviercallens/AgoraSwarmHermes/blob/main/docs/junior_pr_loops/OPERATIONS.md
+
+[Service]
+Type=oneshot
+Environment=AGORA_CONTROL_DIR=@CONTROL_DIR@
+ExecStart=@PYTHON@ @CHECKOUT@/scripts/control_center.py night-reviewer \
+  --supervisor @SUPERVISOR_CHECKOUT@/scripts/junior_loop_supervisor.sh --claude @CLAUDE@ --workdir @LOOPS_DIR@ \
+  --authorised-by @AUTHORISED_BY@ --authorised-until @AUTHORISED_UNTIL@ --kill3-mode stop
+MemoryMax=6G
+TasksMax=400
+Nice=5
+TimeoutStartSec=150min
+KillMode=mixed
+TimeoutStopSec=60

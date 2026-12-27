@@ -72,7 +72,12 @@ def generate_lean4_certificate(
     if not root_file.exists():
         raise FileNotFoundError(f"Root Lean specification file not found: {root_file}")
 
-    lean_version = subprocess.check_output([lean_bin, "--version"], text=True, timeout=15).strip().splitlines()[0]
+    lean_version = subprocess.check_output(
+        [lean_bin, "--version"],
+        cwd=str(lean4_dir),
+        text=True,
+        timeout=15,
+    ).strip().splitlines()[0]
 
     if run_lake_build:
         build_proc = subprocess.run(

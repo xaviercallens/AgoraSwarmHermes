@@ -172,7 +172,7 @@ def test_egm_live_t4_gpu_mode_with_stateless_ollama_and_lease(tmp_path: Path) ->
     )
     assert rep["status"] == "pass"
     assert rep["exit_code"] == 0
-    assert rep["execution_backend"] == "cuda_t4"
+    assert rep["execution_backend"] == "ollama_device_unverified"
     assert rep["gpu_lease"]["acquired"] is True
     assert not (work / "locks" / "egm_goldfish_t4.lock").exists()
     # Every stateless Ollama call MUST enforce keep_alive=0 and exactly 2 messages (no chat history)

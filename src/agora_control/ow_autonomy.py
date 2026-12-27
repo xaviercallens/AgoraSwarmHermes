@@ -35,7 +35,8 @@ import re
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -161,6 +162,7 @@ class ChatResult:
     prompt_tokens: int
     completion_tokens: int
     seconds: float
+    done_reason: str = ""  # "stop" | "length" | ... as returned by Ollama ("" when absent)
 
 
 Transport = Callable[[str, dict[str, Any], float], dict[str, Any]]
@@ -194,15 +196,24 @@ class LocalOllamaClient:
         return self._transport(url, payload, timeout_s)
 
     def chat(self, system: str, user: str, *, timeout_s: float = 600.0,
-             temperature: float = 0.2, tag: str = "") -> ChatResult:
-        payload = {
+             temperature: float = 0.2, tag: str = "", seed: int = 20261221,
+             num_predict: int = 2048, think: bool | None = None,
+             extra_options: dict[str, Any] | None = None) -> ChatResult:
+        """One chat request.  ``seed``, ``num_predict``, ``think`` (top-level Ollama field, omitted
+        when None) and ``extra_options`` (for example ``num_gpu``) are for callers that draw several
+        candidates; the defaults are the night-wave values.  No option can change the endpoint."""
+        options: dict[str, Any] = {"num_ctx": self.num_ctx, "num_predict": num_predict,
+                                   "temperature": temperature, "seed": seed}
+        options.update(extra_options or {})
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "stream": False,
             "keep_alive": self.keep_alive,
-            "options": {"num_ctx": self.num_ctx, "num_predict": 2048, "temperature": temperature,
-                        "seed": 20261221},
+            "options": options,
         }
+        if think is not None:
+            payload["think"] = think
         t0 = time.time()
         data = self._post("/api/chat", payload, timeout_s)
         dt = round(time.time() - t0, 2)
@@ -211,12 +222,14 @@ class LocalOllamaClient:
             text=str((data.get("message") or {}).get("content", "")),
             model_requested=self.model, model_returned=returned,
             prompt_tokens=int(data.get("prompt_eval_count") or 0),
-            completion_tokens=int(data.get("eval_count") or 0), seconds=dt)
+            completion_tokens=int(data.get("eval_count") or 0), seconds=dt,
+            done_reason=str(data.get("done_reason") or ""))
         self.calls.append(result)
         self._log({"tag": tag, "endpoint": self.base_url + "/api/chat",
                    "model_requested": self.model, "model_returned": returned,
                    "prompt_tokens": result.prompt_tokens,
                    "completion_tokens": result.completion_tokens, "seconds": dt,
+                   "seed": seed, "done_reason": result.done_reason,
                    "prompt_sha256": prompt_hash(system, user)})
         if returned and returned != self.model:
             raise PolicyViolation(f"model mismatch: asked {self.model!r}, got {returned!r}")
@@ -324,24 +337,120 @@ class Proposal:
     title: str
     rationale: str
     edits: list[Edit] = field(default_factory=list)
+    attached: int = 0  # strict parsing: blocks without a FILE: line of their own, attached to the previous one
 
 
 _BLOCK_RE = re.compile(
     r"FILE:\s*`?(?P<path>[^`\n]+?)`?\s*\n(?:```[^\n]*\n)?<<<<<<< SEARCH\n(?P<search>.*?)\n?=======\n"
     r"(?P<replace>.*?)\n?>>>>>>> REPLACE", re.DOTALL)
+_FILE_LINE_RE = re.compile(r"^\s*FILE:\s*`?(?P<path>[^`\n]+?)`?\s*$")
+_SEARCH_LINE_RE = re.compile(r"^\s*<<<<<<< SEARCH\s*$")
+_DIVIDER_LINE_RE = re.compile(r"^\s*=======\s*$")
+_REPLACE_LINE_RE = re.compile(r"^\s*>>>>>>> REPLACE\s*$")
+_FENCE_LINE_RE = re.compile(r"^\s*```")
 
 
-def parse_proposal(text: str) -> Proposal:
+def parse_proposal(text: str, *, strict: bool = False) -> Proposal:
+    """Title, rationale and edit blocks of an answer.
+
+    Default (the night waves, and every run of the guided loop frozen without the switch ``strict_blocks``): a
+    block is read only when a ``FILE:`` line stands right before it; any other block is ignored.  ``strict``: see
+    :func:`strict_edits`: no block is ever ignored."""
     title = re.search(r"^\s*TITLE:\s*(.+)$", text, re.MULTILINE)
     rationale = re.search(r"^\s*RATIONALE:\s*(.+?)(?=^\s*FILE:|\Z)", text, re.MULTILINE | re.DOTALL)
-    edits = [Edit(m.group("path").strip(), m.group("search"), m.group("replace"))
-             for m in _BLOCK_RE.finditer(text)]
+    if strict:
+        edits, attached = strict_edits(text)
+    else:
+        edits, attached = [Edit(m.group("path").strip(), m.group("search"), m.group("replace"))
+                           for m in _BLOCK_RE.finditer(text)], 0
     if not title:
         raise PolicyViolation("proposal has no TITLE line")
     if not edits:
         raise PolicyViolation("proposal has no FILE/SEARCH/REPLACE edit block")
     return Proposal(title=title.group(1).strip()[:120],
-                    rationale=(rationale.group(1).strip() if rationale else "")[:1500], edits=edits)
+                    rationale=(rationale.group(1).strip() if rationale else "")[:1500], edits=edits, attached=attached)
+
+
+_FILE_ANYWHERE_RE = re.compile(r"FILE:(?P<rest>.*)$")
+
+
+def file_line_path(line: str) -> str | None:
+    """The path of a ``FILE:`` line, or None.  Read as the default parser reads it (``FILE:`` anywhere in the line),
+    with the markdown around it taken away: ``### FILE: a.py``, ``1. FILE: a.py``, ``- FILE: a.py``,
+    ``**FILE:** a.py``, ``FILE: `a.py```."""
+    m = _FILE_ANYWHERE_RE.search(line.rstrip("\r"))
+    if m is None:
+        return None
+    rest = m.group("rest").strip().strip("*").strip().strip("`").strip().strip("*").strip()
+    return rest or None
+
+
+def _fence_names_another_file(line: str, path: str | None) -> bool:
+    """A code fence whose info string names a file (``python b.py``) other than ``path``."""
+    info = line.strip()[3:].strip()
+    named = [t.strip("`'\":") for t in info.split() if "." in t or "/" in t]
+    return any(t and t != path for t in named)
+
+
+def strict_edits(text: str) -> tuple[list[Edit], int]:
+    """(edits, blocks attached to an earlier ``FILE:`` line).  Every ``<<<<<<< SEARCH`` line gives an edit or a
+    refusal (:class:`PolicyViolation` with the reason), never nothing.
+
+    A block takes the path of the last ``FILE:`` line before it (found as the default parser finds it, see
+    :func:`file_line_path`), so a block the default parser reads with its own ``FILE:`` line is read the same way.
+    When that line was already used by an earlier block, the block is attached to it only if nothing but blank
+    lines and code fences stands between the end of the earlier block and this one, and no such fence names
+    another file; otherwise the answer is ambiguous and refused.  A block whose divider or end marker is missing (an
+    answer cut by the token limit), or that is not closed before the next one starts, is refused too."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    edits: list[Edit] = []
+    attached = 0
+    path: str | None = None
+    fresh = False   # a FILE: line stands between the previous block (or the start) and here
+    clean = True    # only blank lines and fences since the previous block or the FILE: line
+    other = False   # a fence since the previous block names another file
+    i, n = 0, 0
+    while i < len(lines):
+        line = lines[i]
+        found = file_line_path(line) if not _SEARCH_LINE_RE.match(line) else None
+        if found is not None:
+            path, fresh, clean, other = found, True, True, False
+        elif _SEARCH_LINE_RE.match(line):
+            n += 1
+            divider = next((j for j in range(i + 1, len(lines)) if _DIVIDER_LINE_RE.match(lines[j])), None)
+            end = next((j for j in range(divider + 1, len(lines)) if _REPLACE_LINE_RE.match(lines[j])), None) \
+                if divider is not None else None
+            if divider is None or end is None:
+                raise PolicyViolation(f"edit block {n} has no '=======' or no '>>>>>>> REPLACE' line: the answer ends "
+                                      "inside the block (it may have been cut)")
+            if any(_SEARCH_LINE_RE.match(lines[j]) for j in range(i + 1, end)):
+                raise PolicyViolation(f"edit block {n} has no '>>>>>>> REPLACE' line before the next block starts")
+            if path is None:
+                raise PolicyViolation(f"edit block {n} has no FILE: line before it")
+            if not fresh and (not clean or other):
+                raise PolicyViolation(f"edit block {n}: text stands between the FILE: line of {path} (or the block "
+                                      "before) and this block, so the file it is for is not clear: put one FILE: line "
+                                      "right before EACH block")
+            if fresh and not clean:
+                raise PolicyViolation(f"edit block {n}: text stands between the FILE: line of {path} and this block: "
+                                      "put the FILE: line right before the block")
+            attached += 0 if fresh else 1
+            edits.append(Edit(path, "\n".join(lines[i + 1:divider]), "\n".join(lines[divider + 1:end])))
+            fresh, clean, other, i = False, True, False, end + 1
+            continue
+        elif _FENCE_LINE_RE.match(line):
+            other = other or _fence_names_another_file(line, path)
+        elif line.strip():
+            clean = False
+        i += 1
+    return edits, attached
+
+
+def dropped_blocks(text: str) -> int:
+    """How many SEARCH markers of an answer the default parser ignores (no ``FILE:`` line right before them, or a
+    block cut short).  For reports on stored answers; it changes nothing."""
+    markers = sum(1 for line in text.split("\n") if _SEARCH_LINE_RE.match(line))
+    return max(0, markers - len(list(_BLOCK_RE.finditer(text))))
 
 
 def check_rel_path(path: str) -> str:
@@ -370,10 +479,28 @@ def check_path_policy(path: str) -> None:
             raise PolicyViolation(f"data/binary file is off limits: {path}")
 
 
-def apply_edits(root: Path, proposal: Proposal) -> dict[str, str]:
-    """Return ``{path: new_content}``; nothing is written.  Raises PolicyViolation."""
+def apply_edits(root: Path, proposal: Proposal, *, creatable: Iterable[str] = ()) -> dict[str, str]:
+    """Return ``{path: new_content}``; nothing is written.  Raises PolicyViolation.
+
+    ``creatable`` is empty by default (the night waves): see :func:`apply_edits_report`."""
+    return apply_edits_report(root, proposal, creatable=creatable)[0]
+
+
+def apply_edits_report(root: Path, proposal: Proposal, *,
+                       creatable: Iterable[str] = ()) -> tuple[dict[str, str], list[str]]:
+    """``({path: new_content}, paths created from a block whose SEARCH was not empty)``.  Nothing is written.
+
+    A block for a file that does not exist must have an empty SEARCH.  One exception, opt-in, for the
+    guided junior loop (``docs/junior_pr_loops/PREREG_LOOP1_AMENDMENT_4.md``): such a block with a
+    non-empty SEARCH is read as the creation of the file, with REPLACE as its whole content, when the
+    file is in ``creatable`` (the task's allowed files), the block is the only one for that file in the
+    proposal and its REPLACE is not blank.  The path is then returned in the second list.  Every other
+    case is refused as before.  The diff policy (:func:`validate_diff`) is not touched by this rule."""
     root = root.resolve()
+    may_create = {str(PurePosixPath(p)) for p in creatable}
+    blocks = Counter(str(PurePosixPath(e.path)) for e in proposal.edits)
     new: dict[str, str] = {}
+    created: list[str] = []
     for edit in proposal.edits:
         rel = check_rel_path(edit.path)
         check_path_policy(rel)
@@ -395,17 +522,26 @@ def apply_edits(root: Path, proposal: Proposal) -> dict[str, str]:
             current = None  # new file
         if current is None:
             if edit.search.strip():
-                raise PolicyViolation(f"SEARCH text given for a file that does not exist: {rel}")
+                if not may_create:
+                    raise PolicyViolation(f"SEARCH text given for a file that does not exist: {rel}")
+                why = ("it is not a file the task allows" if rel not in may_create else
+                       f"the answer has {blocks[rel]} blocks for it" if blocks[rel] != 1 else
+                       "its REPLACE is empty" if not edit.replace.strip() else "")
+                if why:
+                    raise PolicyViolation(f"SEARCH text given for a file that does not exist: {rel} ({why}; to create "
+                                          "a file, leave SEARCH empty and put the whole file in REPLACE)")
+                created.append(rel)
             updated = edit.replace if edit.replace.endswith("\n") else edit.replace + "\n"
         elif not edit.search.strip():
             raise PolicyViolation(f"empty SEARCH for existing file {rel} (would overwrite it)")
         else:
-            updated = _replace_once(current, edit.search, edit.replace, rel)
+            updated = _replace_once(current, edit.search, edit.replace, rel, edited=rel in new)
         new[rel] = updated
-    return new
+    return new, created
 
 
-def _replace_once(content: str, search: str, replace: str, rel: str) -> str:
+def _replace_once(content: str, search: str, replace: str, rel: str, *, edited: bool = False) -> str:
+    """``edited``: an earlier block of the same answer already changed the file."""
     count = content.count(search)
     if count == 1:
         return content.replace(search, replace, 1)
@@ -417,8 +553,13 @@ def _replace_once(content: str, search: str, replace: str, rel: str) -> str:
     norm = [ln.rstrip() for ln in lines]
     s_norm = [ln.rstrip() for ln in s_lines]
     hits = [i for i in range(len(lines) - len(s_lines) + 1) if norm[i:i + len(s_lines)] == s_norm]
-    if len(hits) != 1:
-        raise PolicyViolation(f"SEARCH text not found exactly once in {rel}")
+    if len(hits) > 1:
+        raise PolicyViolation(f"SEARCH text is not unique in {rel} ({len(hits)} matches up to trailing whitespace)")
+    if not hits:
+        where = ("the file as left by the earlier blocks of this answer" if edited else
+                 "the original file as shown in the prompt")
+        raise PolicyViolation(f"SEARCH text not found in {rel}: the text is not in {where} (SEARCH must copy "
+                              "that file exactly, never text of an earlier answer)")
     i = hits[0]
     return "\n".join(lines[:i] + replace.split("\n") + lines[i + len(s_lines):])
 

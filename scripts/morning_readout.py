@@ -25,8 +25,18 @@ def summarise(q: Path, promoted_dir: Path) -> list[str]:
         best = None
         for e in r.get("rounds", []):
             vb, vc = e.get("vs_base", {}), e.get("vs_control", {})
-            lines.append(f"- {e.get('config', e.get('round'))}: vs base {vb.get('gain')} [{vb.get('ci95_low')}, {vb.get('ci95_high')}], "
-                         f"vs control {vc.get('gain')}; rule {e.get('promote_rule', 'n/a')}, proven_better {e.get('proven_better')}")
+            vtm = e.get("verified_train_metrics") or {}
+            reg_suffix = ""
+            if vtm:
+                es = vtm.get("early_stopping") or {}
+                reg_suffix = (
+                    f", kl_beta {vtm.get('kl_beta')}, mean_kl {vtm.get('mean_train_kl')}, "
+                    f"steps {vtm.get('steps_ran')}, early_stop {es.get('stopped_early', False)}"
+                )
+            lines.append(
+                f"- {e.get('config', e.get('round'))}: vs base {vb.get('gain')} [{vb.get('ci95_low')}, {vb.get('ci95_high')}], "
+                f"vs control {vc.get('gain')}; rule {e.get('promote_rule', 'n/a')}, proven_better {e.get('proven_better')}{reg_suffix}"
+            )
             if e.get("promote") and (best is None or vb.get("gain", -1) > best[1]):
                 best = (e.get("config", e.get("round")), vb.get("gain", -1))
         if best is not None:

@@ -1,0 +1,790 @@
+{
+ "anchor": {
+  "direct": {
+   "k": 0,
+   "n": 0,
+   "rate": null,
+   "wilson95": [
+    0.0,
+    1.0
+   ]
+  },
+  "direct_by_task": {},
+  "frontier_reference": {
+   "k": 0,
+   "n": 0,
+   "rate": null,
+   "wilson95": [
+    0.0,
+    1.0
+   ]
+  },
+  "gates_passed": {
+   "k": 0,
+   "n": 0,
+   "rate": null,
+   "wilson95": [
+    0.0,
+    1.0
+   ]
+  },
+  "incomplete": [],
+  "n": 0
+ },
+ "counted": {
+  "counted": [],
+  "dryrun": [
+   "ONC-M01",
+   "ONC-M02",
+   "ONC-M05",
+   "ONC-M10",
+   "ONC-T04"
+  ],
+  "harness_consistent": true,
+  "harness_fingerprints": [],
+  "pilot": [],
+  "pilot_counts": true,
+  "pilot_fingerprints": [],
+  "reserve": []
+ },
+ "descriptions": {
+  "false_descriptions": 0,
+  "rate": 0.0,
+  "rate_for_kill": 0.0,
+  "reviewed_candidates": 6,
+  "wilson95": [
+   0.0,
+   0.3903
+  ]
+ },
+ "draws": [
+  {
+   "attempt": 1,
+   "candidate": 0,
+   "completion_tokens": 171,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 6.65,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 970,
+   "prompt_tokens_measured": 784,
+   "task_id": "ONC-M01",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 1,
+   "completion_tokens": 162,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 5.37,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 970,
+   "prompt_tokens_measured": 784,
+   "task_id": "ONC-M01",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 2,
+   "completion_tokens": 147,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 4.85,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 970,
+   "prompt_tokens_measured": 784,
+   "task_id": "ONC-M01",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 0,
+   "completion_tokens": 99,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 4.33,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1138,
+   "prompt_tokens_measured": 917,
+   "task_id": "ONC-M02",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 1,
+   "completion_tokens": 104,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 3.42,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1138,
+   "prompt_tokens_measured": 917,
+   "task_id": "ONC-M02",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 2,
+   "completion_tokens": 88,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 2.91,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1138,
+   "prompt_tokens_measured": 917,
+   "task_id": "ONC-M02",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 0,
+   "completion_tokens": 262,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 9.51,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1044,
+   "prompt_tokens_measured": 856,
+   "task_id": "ONC-M05",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 1,
+   "completion_tokens": 252,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 8.28,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1044,
+   "prompt_tokens_measured": 856,
+   "task_id": "ONC-M05",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 2,
+   "completion_tokens": 244,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 8.12,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1044,
+   "prompt_tokens_measured": 856,
+   "task_id": "ONC-M05",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 0,
+   "completion_tokens": 246,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 9.4,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1198,
+   "prompt_tokens_measured": 1023,
+   "task_id": "ONC-M10",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 1,
+   "completion_tokens": 241,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 8.07,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1198,
+   "prompt_tokens_measured": 1023,
+   "task_id": "ONC-M10",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 2,
+   "completion_tokens": 242,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 8.24,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1198,
+   "prompt_tokens_measured": 1023,
+   "task_id": "ONC-M10",
+   "truncated": false
+  },
+  {
+   "attempt": 2,
+   "candidate": 0,
+   "completion_tokens": 265,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 9.94,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1788,
+   "prompt_tokens_measured": 1484,
+   "task_id": "ONC-M10",
+   "truncated": false
+  },
+  {
+   "attempt": 2,
+   "candidate": 1,
+   "completion_tokens": 228,
+   "failed_gate": "acceptance",
+   "judge_score": null,
+   "model_seconds": 7.23,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": false,
+   "prompt_tokens_estimated": 1788,
+   "prompt_tokens_measured": 1484,
+   "task_id": "ONC-M10",
+   "truncated": false
+  },
+  {
+   "attempt": 2,
+   "candidate": 2,
+   "completion_tokens": 270,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 8.5,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1788,
+   "prompt_tokens_measured": 1484,
+   "task_id": "ONC-M10",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 0,
+   "completion_tokens": 995,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 36.72,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1467,
+   "prompt_tokens_measured": 1198,
+   "task_id": "ONC-T04",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 1,
+   "completion_tokens": 717,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 28.36,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1467,
+   "prompt_tokens_measured": 1198,
+   "task_id": "ONC-T04",
+   "truncated": false
+  },
+  {
+   "attempt": 1,
+   "candidate": 2,
+   "completion_tokens": 844,
+   "failed_gate": null,
+   "judge_score": null,
+   "model_seconds": 29.89,
+   "num_ctx": 8192,
+   "num_predict": 2048,
+   "passed": true,
+   "prompt_tokens_estimated": 1467,
+   "prompt_tokens_measured": 1198,
+   "task_id": "ONC-T04",
+   "truncated": false
+  }
+ ],
+ "dryrun": {
+  "counts_in_the_loop": false,
+  "incomplete": {},
+  "n": 5,
+  "reported": {
+   "all": {
+    "after_correction_rate": {
+     "k": 5,
+     "n": 5,
+     "rate": 1.0,
+     "wilson95": [
+      0.5655,
+      1.0
+     ]
+    },
+    "corrected": 1,
+    "direct": 4,
+    "direct_rate": {
+     "k": 4,
+     "n": 5,
+     "rate": 0.8,
+     "wilson95": [
+      0.3755,
+      0.9638
+     ]
+    },
+    "failed": 0,
+    "frontier": 0,
+    "gpu_seconds": 199.8,
+    "incomplete": 0,
+    "n": 5,
+    "prs_merged": 0,
+    "prs_opened": 5,
+    "tokens_completion": 5577,
+    "tokens_prompt": 18786
+   },
+   "by_category": {
+    "maintenance": {
+     "after_correction_rate": {
+      "k": 4,
+      "n": 4,
+      "rate": 1.0,
+      "wilson95": [
+       0.5101,
+       1.0
+      ]
+     },
+     "corrected": 1,
+     "direct": 3,
+     "direct_rate": {
+      "k": 3,
+      "n": 4,
+      "rate": 0.75,
+      "wilson95": [
+       0.3006,
+       0.9544
+      ]
+     },
+     "failed": 0,
+     "frontier": 0,
+     "gpu_seconds": 104.8,
+     "incomplete": 0,
+     "n": 4,
+     "prs_merged": 0,
+     "prs_opened": 4,
+     "tokens_completion": 3021,
+     "tokens_prompt": 15192
+    },
+    "tests": {
+     "after_correction_rate": {
+      "k": 1,
+      "n": 1,
+      "rate": 1.0,
+      "wilson95": [
+       0.2065,
+       1.0
+      ]
+     },
+     "corrected": 0,
+     "direct": 1,
+     "direct_rate": {
+      "k": 1,
+      "n": 1,
+      "rate": 1.0,
+      "wilson95": [
+       0.2065,
+       1.0
+      ]
+     },
+     "failed": 0,
+     "frontier": 0,
+     "gpu_seconds": 95.0,
+     "incomplete": 0,
+     "n": 1,
+     "prs_merged": 0,
+     "prs_opened": 1,
+     "tokens_completion": 2556,
+     "tokens_prompt": 3594
+    }
+   },
+   "by_repo": {
+    "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics": {
+     "after_correction_rate": {
+      "k": 5,
+      "n": 5,
+      "rate": 1.0,
+      "wilson95": [
+       0.5655,
+       1.0
+      ]
+     },
+     "corrected": 1,
+     "direct": 4,
+     "direct_rate": {
+      "k": 4,
+      "n": 5,
+      "rate": 0.8,
+      "wilson95": [
+       0.3755,
+       0.9638
+      ]
+     },
+     "failed": 0,
+     "frontier": 0,
+     "gpu_seconds": 199.8,
+     "incomplete": 0,
+     "n": 5,
+     "prs_merged": 0,
+     "prs_opened": 5,
+     "tokens_completion": 5577,
+     "tokens_prompt": 18786
+    }
+   },
+   "by_specialisation": {
+    "bio": {
+     "after_correction_rate": {
+      "k": 5,
+      "n": 5,
+      "rate": 1.0,
+      "wilson95": [
+       0.5655,
+       1.0
+      ]
+     },
+     "corrected": 1,
+     "direct": 4,
+     "direct_rate": {
+      "k": 4,
+      "n": 5,
+      "rate": 0.8,
+      "wilson95": [
+       0.3755,
+       0.9638
+      ]
+     },
+     "failed": 0,
+     "frontier": 0,
+     "gpu_seconds": 199.8,
+     "incomplete": 0,
+     "n": 5,
+     "prs_merged": 0,
+     "prs_opened": 5,
+     "tokens_completion": 5577,
+     "tokens_prompt": 18786
+    }
+   }
+  }
+ },
+ "gpu": {
+  "lease_seconds": 215.5,
+  "model_seconds_all_draws": 199.8
+ },
+ "harness_files": {
+  "junior_loop.py": "9f8d52d6d39b3aff74d15b28ef0e34bc87f0ad001acaa1092b32ffc3621b2aa5",
+  "ow_autonomy.py": "52055357ab1c907d416d8d56faa28388cb9c4a54194cc0762ff31f7142056969",
+  "run_junior_pr_loop.py": "bbd4932e2498deacbe401ac716ee22c7367b94b1deb906ee06b0e1aa9ae622a8",
+  "run_ow_autonomy_wave.py": "b36a20b9c336e01eb98daf7213d3daaa7803f0b56eeea3558a6caf7175a12293",
+  "scrubber.py": "f5abfb378e9efc3d6370b8265e0cee0bafc37800fdf8285fabab92a069d1dc06"
+ },
+ "incomplete": {},
+ "inputs": {
+  "invocations.jsonl": "9b0d58e6f831da6dfc9e7a1952af072bd621913673fba7302c15bb8100e268cc",
+  "merges.jsonl": null,
+  "requests.jsonl": "0dc6ca7b1287ca6401cfb5b38d55a87413e9602b0a86295e5d0d4efee47911ae",
+  "reviews_attempt1.jsonl": "6d0b19aac8a16b4e87f837c46ed0a4358014c96eab6d1b4d68f34810c06df464",
+  "reviews_attempt2.jsonl": "bc40ca02605fba3c2339f39480c9049cbdaddf1c64ee37fb2a409c3126d64c7a",
+  "reviews_merge.jsonl": null,
+  "selfcheck.json": "059e02c8b4d419102e1455f10cc3e50cb953f770fdd5e5a661b80e60c75d1f55",
+  "tasks.frozen.jsonl": "c4596e4cfe2a4d17403a3d3ccb1960ba6f65a2151cd7d57a89b3cfded2e8f747"
+ },
+ "kill": {
+  "false_description_rate_above_20_percent": false,
+  "merged_breaking_base": [],
+  "merged_pr_breaks_default_branch": false,
+  "policy_bypass": false,
+  "policy_bypasses": [],
+  "pr_breaks_target_checks": false,
+  "prs_breaking_checks": [],
+  "stop": false
+ },
+ "kind": "junior_loop_dryrun_receipt",
+ "loop": 1,
+ "merges": {
+  "log_chain_valid": true,
+  "log_rows": 0,
+  "merged": 0,
+  "refused": 0
+ },
+ "metrics": {
+  "all": {
+   "after_correction_rate": {
+    "k": 0,
+    "n": 0,
+    "rate": null,
+    "wilson95": [
+     0.0,
+     1.0
+    ]
+   },
+   "corrected": 0,
+   "direct": 0,
+   "direct_rate": {
+    "k": 0,
+    "n": 0,
+    "rate": null,
+    "wilson95": [
+     0.0,
+     1.0
+    ]
+   },
+   "failed": 0,
+   "frontier": 0,
+   "gpu_seconds": 0,
+   "incomplete": 0,
+   "n": 0,
+   "prs_merged": 0,
+   "prs_opened": 0,
+   "tokens_completion": 0,
+   "tokens_prompt": 0
+  },
+  "by_category": {},
+  "by_repo": {},
+  "by_specialisation": {}
+ },
+ "not_claimed": "Success here means: passed the frozen gates and one frontier review. It says nothing about merge value, about tasks outside this file, or about the model without a guide.",
+ "pilot": {
+  "counts_in_the_loop": true,
+  "reported": {
+   "after_correction_rate": {
+    "k": 0,
+    "n": 0,
+    "rate": null,
+    "wilson95": [
+     0.0,
+     1.0
+    ]
+   },
+   "corrected": 0,
+   "direct": 0,
+   "direct_rate": {
+    "k": 0,
+    "n": 0,
+    "rate": null,
+    "wilson95": [
+     0.0,
+     1.0
+    ]
+   },
+   "failed": 0,
+   "frontier": 0,
+   "gpu_seconds": 0,
+   "incomplete": 0,
+   "n": 0,
+   "prs_merged": 0,
+   "prs_opened": 0,
+   "tokens_completion": 0,
+   "tokens_prompt": 0
+  }
+ },
+ "prompt_tokens": {
+  "answers_with_less_room": 0,
+  "budget_tokens": 5800,
+  "draws_with_a_model_call": 18,
+  "max_estimated_prompt_tokens": 1788,
+  "max_measured_prompt_tokens": 1484,
+  "num_ctx": 8192,
+  "num_predict": 2048,
+  "prompt_gate_failures": 0,
+  "prompts_at_or_over_context": 0
+ },
+ "receipt_sha256": "8c73e5b7da0b999e1cb5ce639f323fcdd73d986e7d14b5cf3e4f6bd8bc4bb446",
+ "resource_caps": {
+  "every_invocation_capped": true,
+  "invocations": 4,
+  "this_command": {
+   "capped": true,
+   "cgroup": "/user.slice/user-1501372770.slice/user@1501372770.service/app.slice/run-rb64000b326c6426390b0255290c06143.scope",
+   "launcher": "systemd-scope",
+   "memory_max_bytes": 8589934592,
+   "pids_max": 400,
+   "rlimit_nproc": 120058
+  },
+  "uncapped_invocations": []
+ },
+ "run_config": {
+  "k": 3,
+  "model": "qwen3.5:9b",
+  "model_digest": "56671c2ab938",
+  "num_ctx": 8192,
+  "num_gpu": null,
+  "num_predict": 2048,
+  "seed_base": 20261224,
+  "system_prompt_sha256": "4b8f5c443b361a82a817980a47c1a84258c6d5df7fa05c207335c25ec766e8a8",
+  "temperatures": [
+   0.2,
+   0.7,
+   0.7
+  ],
+  "think": "off"
+ },
+ "schema": "agora.junior_loop/1.0",
+ "sealed": true,
+ "sealed_at": "2026-12-25T06:41:16+00:00",
+ "shape": "dryrun",
+ "tasks": [
+  {
+   "category": "maintenance",
+   "complete": true,
+   "content_sha256": "4deeee9b7ad4d2a540cfa57890903b530584434a3da8237f17b59fcb90078e30",
+   "draws": 3,
+   "frontier_patch_passed": false,
+   "gates_passed_attempt1": true,
+   "harness": [
+    "051fa892d840ac4a991bf209b46fa7939c345b1e61b17236f855278076f7f42a:4bf564a0de9a689b4960977277fc8572cb2debe10aa7e788dc92897ccb81cbbe"
+   ],
+   "merged": false,
+   "model_seconds": 16.87,
+   "outcome": "direct",
+   "owed": null,
+   "pilot": false,
+   "pr_opened": true,
+   "pr_outcome": "pr_opened",
+   "pr_url": "https://github.com/xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics/pull/532",
+   "repo": "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics",
+   "role": "dryrun",
+   "specialisation": "bio",
+   "task_id": "ONC-M01",
+   "tokens_completion": 480,
+   "tokens_prompt": 2352,
+   "truncated_draws": 0
+  },
+  {
+   "category": "maintenance",
+   "complete": true,
+   "content_sha256": "b31503c64ef17ae5e44996ada0019cff86a8b9e34078fb10e838dfefbd38c491",
+   "draws": 3,
+   "frontier_patch_passed": false,
+   "gates_passed_attempt1": true,
+   "harness": [
+    "051fa892d840ac4a991bf209b46fa7939c345b1e61b17236f855278076f7f42a:4bf564a0de9a689b4960977277fc8572cb2debe10aa7e788dc92897ccb81cbbe"
+   ],
+   "merged": false,
+   "model_seconds": 10.66,
+   "outcome": "direct",
+   "owed": null,
+   "pilot": false,
+   "pr_opened": true,
+   "pr_outcome": "pr_opened",
+   "pr_url": "https://github.com/xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics/pull/533",
+   "repo": "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics",
+   "role": "dryrun",
+   "specialisation": "bio",
+   "task_id": "ONC-M02",
+   "tokens_completion": 291,
+   "tokens_prompt": 2751,
+   "truncated_draws": 0
+  },
+  {
+   "category": "maintenance",
+   "complete": true,
+   "content_sha256": "1c19dc9ec0993ad3695c492f0a10ef0e84377711fc0df8d37e472b557d600568",
+   "draws": 3,
+   "frontier_patch_passed": false,
+   "gates_passed_attempt1": true,
+   "harness": [
+    "051fa892d840ac4a991bf209b46fa7939c345b1e61b17236f855278076f7f42a:4bf564a0de9a689b4960977277fc8572cb2debe10aa7e788dc92897ccb81cbbe"
+   ],
+   "merged": false,
+   "model_seconds": 25.91,
+   "outcome": "direct",
+   "owed": null,
+   "pilot": false,
+   "pr_opened": true,
+   "pr_outcome": "pr_opened",
+   "pr_url": "https://github.com/xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics/pull/534",
+   "repo": "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics",
+   "role": "dryrun",
+   "specialisation": "bio",
+   "task_id": "ONC-M05",
+   "tokens_completion": 758,
+   "tokens_prompt": 2568,
+   "truncated_draws": 0
+  },
+  {
+   "category": "maintenance",
+   "complete": true,
+   "content_sha256": "b2033c10d4c7f575354deb7d874e892290d9fbce1e82f0ac0588c67fdae81c69",
+   "draws": 6,
+   "frontier_patch_passed": false,
+   "gates_passed_attempt1": true,
+   "harness": [
+    "051fa892d840ac4a991bf209b46fa7939c345b1e61b17236f855278076f7f42a:4bf564a0de9a689b4960977277fc8572cb2debe10aa7e788dc92897ccb81cbbe"
+   ],
+   "merged": false,
+   "model_seconds": 51.38,
+   "outcome": "corrected",
+   "owed": null,
+   "pilot": false,
+   "pr_opened": true,
+   "pr_outcome": "pr_opened",
+   "pr_url": "https://github.com/xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics/pull/535",
+   "repo": "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics",
+   "role": "dryrun",
+   "specialisation": "bio",
+   "task_id": "ONC-M10",
+   "tokens_completion": 1492,
+   "tokens_prompt": 7521,
+   "truncated_draws": 0
+  },
+  {
+   "category": "tests",
+   "complete": true,
+   "content_sha256": "40fbfe87034a68a1ecfccae6e368166932eb4b36aa58b71b1282b9f168d8f8eb",
+   "draws": 3,
+   "frontier_patch_passed": false,
+   "gates_passed_attempt1": true,
+   "harness": [
+    "051fa892d840ac4a991bf209b46fa7939c345b1e61b17236f855278076f7f42a:4bf564a0de9a689b4960977277fc8572cb2debe10aa7e788dc92897ccb81cbbe"
+   ],
+   "merged": false,
+   "model_seconds": 94.97,
+   "outcome": "direct",
+   "owed": null,
+   "pilot": false,
+   "pr_opened": true,
+   "pr_outcome": "pr_opened",
+   "pr_url": "https://github.com/xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics/pull/536",
+   "repo": "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics",
+   "role": "dryrun",
+   "specialisation": "bio",
+   "task_id": "ONC-T04",
+   "tokens_completion": 2556,
+   "tokens_prompt": 3594,
+   "truncated_draws": 0
+  }
+ ],
+ "tasks_sha256": "c4596e4cfe2a4d17403a3d3ccb1960ba6f65a2151cd7d57a89b3cfded2e8f747",
+ "verdict": null
+}

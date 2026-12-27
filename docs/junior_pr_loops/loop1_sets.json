@@ -1,0 +1,256 @@
+{
+ "excluded_cross_repo_validation": [
+  "HM-I01",
+  "HM-M12",
+  "LM-I08",
+  "LM-T01",
+  "ONC-I01",
+  "ONC-M04",
+  "QC-I02",
+  "QC-M02",
+  "RS-I01",
+  "RS-M06"
+ ],
+ "excluded_dry_run": [
+  "ONC-M01",
+  "ONC-M02",
+  "ONC-M05",
+  "ONC-M10",
+  "ONC-T04"
+ ],
+ "inventory_sha256": "af9e9d3fc173e24bb614da609cf33ed21a03dd55b89b445023ff67a39c679a69",
+ "rule": "per repository: candidates left after the dry run and the cross-repo validation run, sorted by (difficulty, sha256(seed, 'select', repo, id)), first 26 kept; then agora_control.junior_loop.assign_sets(seed) at harness commit bb9adfb (anchors by whole clusters = first file, 4 per repository; reserve 2; pilot 2; main 20)",
+ "seed": 20261224,
+ "sets": {
+  "HiveMind": {
+   "anchor": [
+    "HM-M05",
+    "HM-M09",
+    "HM-M11",
+    "HM-T11"
+   ],
+   "main": [
+    "HM-I02",
+    "HM-M01",
+    "HM-M03",
+    "HM-M04",
+    "HM-M07",
+    "HM-M08",
+    "HM-M13",
+    "HM-M14",
+    "HM-M15",
+    "HM-M16",
+    "HM-M17",
+    "HM-M18",
+    "HM-T01",
+    "HM-T03",
+    "HM-T04",
+    "HM-T06",
+    "HM-T08",
+    "HM-T13"
+   ],
+   "pilot": [
+    "HM-M06",
+    "HM-M10"
+   ],
+   "reserve": [
+    "HM-I04",
+    "HM-M02"
+   ]
+  },
+  "SocrateAI-Scientific-Agora-LeanMaster": {
+   "anchor": [
+    "LM-M06",
+    "LM-M11",
+    "LM-M12",
+    "LM-T02"
+   ],
+   "main": [
+    "LM-I07",
+    "LM-I10",
+    "LM-I14",
+    "LM-I17",
+    "LM-M01",
+    "LM-M02",
+    "LM-M04",
+    "LM-M05",
+    "LM-M07",
+    "LM-M09",
+    "LM-M10",
+    "LM-M13",
+    "LM-T03",
+    "LM-T05",
+    "LM-T06",
+    "LM-T08",
+    "LM-T09",
+    "LM-T11"
+   ],
+   "pilot": [
+    "LM-I02",
+    "LM-T04"
+   ],
+   "reserve": [
+    "LM-M03",
+    "LM-M08"
+   ]
+  },
+  "SocrateAI-Scientific-Oncology-Epigenetics": {
+   "anchor": [
+    "ONC-I04",
+    "ONC-M07",
+    "ONC-M08",
+    "ONC-T05"
+   ],
+   "main": [
+    "ONC-I02",
+    "ONC-I05",
+    "ONC-I06",
+    "ONC-I07",
+    "ONC-I08",
+    "ONC-M03",
+    "ONC-M06",
+    "ONC-M09",
+    "ONC-M13",
+    "ONC-T01",
+    "ONC-T02",
+    "ONC-T03",
+    "ONC-T06",
+    "ONC-T07",
+    "ONC-T08",
+    "ONC-T09",
+    "ONC-T10",
+    "ONC-T11"
+   ],
+   "pilot": [
+    "ONC-I03",
+    "ONC-T12"
+   ],
+   "reserve": [
+    "ONC-M11",
+    "ONC-M12"
+   ]
+  },
+  "SocrateAI-Scientific-QuantumComputing": {
+   "anchor": [
+    "QC-I05",
+    "QC-M05",
+    "QC-M08",
+    "QC-T09"
+   ],
+   "main": [
+    "QC-I03",
+    "QC-I04",
+    "QC-I07",
+    "QC-I08",
+    "QC-I09",
+    "QC-M03",
+    "QC-M04",
+    "QC-M09",
+    "QC-M10",
+    "QC-M11",
+    "QC-M12",
+    "QC-M13",
+    "QC-M14",
+    "QC-T01",
+    "QC-T02",
+    "QC-T05",
+    "QC-T07",
+    "QC-T11"
+   ],
+   "pilot": [
+    "QC-M06",
+    "QC-M07"
+   ],
+   "reserve": [
+    "QC-M01",
+    "QC-T10"
+   ]
+  },
+  "rusty-SUNDIALS": {
+   "anchor": [
+    "RS-I03",
+    "RS-M02",
+    "RS-M18",
+    "RS-T07"
+   ],
+   "main": [
+    "RS-I04",
+    "RS-I07",
+    "RS-M01",
+    "RS-M03",
+    "RS-M04",
+    "RS-M05",
+    "RS-M07",
+    "RS-M08",
+    "RS-M11",
+    "RS-M12",
+    "RS-M14",
+    "RS-M15",
+    "RS-M16",
+    "RS-M17",
+    "RS-T02",
+    "RS-T03",
+    "RS-T08",
+    "RS-T09"
+   ],
+   "pilot": [
+    "RS-M09",
+    "RS-M10"
+   ],
+   "reserve": [
+    "RS-M13",
+    "RS-T10"
+   ]
+  }
+ },
+ "spare_in_order": {
+  "HiveMind": [
+   "HM-T09",
+   "HM-I03",
+   "HM-T05",
+   "HM-T10",
+   "HM-T12",
+   "HM-I06",
+   "HM-T07",
+   "HM-T02",
+   "HM-I05",
+   "HM-I07"
+  ],
+  "SocrateAI-Scientific-Agora-LeanMaster": [
+   "LM-I15",
+   "LM-I11",
+   "LM-T10",
+   "LM-T07",
+   "LM-I03",
+   "LM-I12",
+   "LM-I06",
+   "LM-I05",
+   "LM-I16",
+   "LM-I09",
+   "LM-I01",
+   "LM-I04",
+   "LM-I13"
+  ],
+  "SocrateAI-Scientific-Oncology-Epigenetics": [],
+  "SocrateAI-Scientific-QuantumComputing": [
+   "QC-T12",
+   "QC-T04",
+   "QC-T08",
+   "QC-T06",
+   "QC-I06",
+   "QC-I01",
+   "QC-T03"
+  ],
+  "rusty-SUNDIALS": [
+   "RS-I06",
+   "RS-T04",
+   "RS-T11",
+   "RS-I08",
+   "RS-I05",
+   "RS-T05",
+   "RS-T06",
+   "RS-T01",
+   "RS-I02"
+  ]
+ }
+}

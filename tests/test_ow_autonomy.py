@@ -8,6 +8,7 @@ local remote only.
 from __future__ import annotations
 
 import importlib.util
+import datetime as dt
 import json
 import subprocess
 import sys
@@ -188,7 +189,7 @@ def test_bad_relative_paths(path):
 
 
 def test_branch_names():
-    assert ow.check_branch_name("auto/ow-20261221-3")
+    assert ow.check_branch_name(f"auto/ow-{_NIGHT}-3")
     for bad in ("main", "master", "auto/ow-x", "feature/x", "auto/ow-20261221-3;rm"):
         with pytest.raises(ow.PolicyViolation):
             ow.check_branch_name(bad)
@@ -245,6 +246,65 @@ def test_apply_refusals(tmp_path, files, edit, match):
         (tmp_path / k).write_text(v)
     with pytest.raises(ow.PolicyViolation, match=match):
         ow.apply_edits(tmp_path, ow.Proposal("t", "r", [ow.Edit(*edit)]))
+
+
+PLACEHOLDER = "(this file does not exist yet: create it with an empty SEARCH section)"  # what the junior copied
+
+
+def test_create_rule_is_opt_in_and_narrow(tmp_path):
+    """Amendment 4 (a) of the junior loop: a non-empty SEARCH for a missing file is a create only for an allowed
+    file, as the only block for it, with a REPLACE that is not blank.  The night waves (no ``creatable``) keep refusing."""
+    (tmp_path / "calc.py").write_text("def sub(a, b):\n    return a - b\n")
+    full = "from calc import sub\n\n\ndef test_sub():\n    assert sub(5, 3) == 2"
+    allowed = ("calc.py", "tests/test_sub.py")
+
+    def prop(*edits):
+        return ow.Proposal("t", "r", [ow.Edit(*e) for e in edits])
+
+    # empty SEARCH: the plain create, never flagged
+    assert ow.apply_edits_report(tmp_path, prop(("tests/test_sub.py", "", full)), creatable=allowed) == \
+        ({"tests/test_sub.py": full + "\n"}, [])
+    # non-empty SEARCH for an allowed new file: accepted, REPLACE is the whole file, flagged
+    new, created = ow.apply_edits_report(tmp_path, prop(("calc.py", "return a - b", "return a - b  # sub"),
+                                                        ("./tests/test_sub.py", PLACEHOLDER, full)), creatable=allowed)
+    assert new == {"calc.py": "def sub(a, b):\n    return a - b  # sub\n", "tests/test_sub.py": full + "\n"}
+    assert created == ["tests/test_sub.py"]
+    # the same block without the opt-in (night waves): refused with the old message, unchanged
+    with pytest.raises(ow.PolicyViolation, match=r"^SEARCH text given for a file that does not exist: tests/test_sub.py$"):
+        ow.apply_edits(tmp_path, prop(("tests/test_sub.py", PLACEHOLDER, full)))
+    # a file the task does not allow: refused
+    with pytest.raises(ow.PolicyViolation, match="does not exist: tests/test_other.py .it is not a file the task allows"):
+        ow.apply_edits_report(tmp_path, prop(("tests/test_other.py", PLACEHOLDER, full)), creatable=allowed)
+    # two blocks for the missing file (also when the paths only differ in spelling): refused
+    for second in ("tests/test_sub.py", "tests//test_sub.py"):
+        with pytest.raises(ow.PolicyViolation, match="the answer has 2 blocks for it"):
+            ow.apply_edits_report(tmp_path, prop(("tests/test_sub.py", PLACEHOLDER, full), (second, "assert", "assert 1")),
+                                  creatable=allowed)
+    # an empty-SEARCH create followed by an edit of the new file: as before, not flagged
+    new, created = ow.apply_edits_report(tmp_path, prop(("tests/test_sub.py", "", full), ("tests/test_sub.py", "== 2", "== 2  # ok")),
+                                         creatable=allowed)
+    assert new["tests/test_sub.py"].endswith("== 2  # ok\n") and created == []
+    # a blank REPLACE: refused
+    with pytest.raises(ow.PolicyViolation, match="its REPLACE is empty"):
+        ow.apply_edits_report(tmp_path, prop(("tests/test_sub.py", PLACEHOLDER, "  \n")), creatable=allowed)
+    # the rule never reaches the path policy: a CI file stays refused
+    with pytest.raises(ow.PolicyViolation, match="CI"):
+        ow.apply_edits_report(tmp_path, prop((".github/workflows/x.yml", "on: push", "on: pull_request")),
+                              creatable=(".github/workflows/x.yml",))
+
+
+def test_search_from_an_earlier_answer_is_refused_with_a_clear_message(tmp_path):
+    (tmp_path / "T.lean").write_text("theorem a : 1 = 1 := rfl\n\nend X\n")
+    earlier = "example : 2 = 2 := rfl\n\nend X"  # text the junior's earlier answer added, never in the file
+    with pytest.raises(ow.PolicyViolation, match=r"not found in T.lean: the text is not in the original file as shown in "
+                                                 r"the prompt .SEARCH must copy that file exactly, never text of an earlier answer"):
+        ow.apply_edits(tmp_path, ow.Proposal("t", "r", [ow.Edit("T.lean", earlier, "example : 3 = 3 := rfl\n\nend X")]))
+    chained = [ow.Edit("T.lean", "end X", "end Y"), ow.Edit("T.lean", "end X", "end Z")]
+    with pytest.raises(ow.PolicyViolation, match="not in the file as left by the earlier blocks of this answer"):
+        ow.apply_edits(tmp_path, ow.Proposal("t", "r", chained))
+    (tmp_path / "w.md").write_text("a  \nb\na\nb\n")
+    with pytest.raises(ow.PolicyViolation, match=r"not unique in w.md \(2 matches up to trailing whitespace\)"):
+        ow.apply_edits(tmp_path, ow.Proposal("t", "r", [ow.Edit("w.md", "a \nb", "c")]))
 
 
 def test_apply_refuses_symlink_binary_and_dirs(tmp_path):
@@ -365,11 +425,19 @@ def fake_remote(tmp_path):
     return base, bare, run_dir
 
 
+# The wave deadline is min(start + --max-minutes, "<night> <hard-stop-utc>" as a wall clock). A night
+# fixed in the past puts that stop behind us, every wave then aborts with stop_reason "deadline", and
+# the twelve tests below fail for good. Pinning "20261221 23:59" did exactly that at 23:59 UTC on
+# 21 December 2026. Taking tomorrow keeps the stop out of reach, so --max-minutes alone sets the
+# deadline, which is what these tests are about.
+_NIGHT = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)).strftime("%Y%m%d")
+
+
 def _wave(mod, tmp_path, base, run_dir, responses, *extra):
     rf = tmp_path / "responses.json"
     rf.write_text(json.dumps(responses))
-    return mod.main(["wave", "--wave", "1", "--night", "20261221", "--run-dir", str(run_dir),
-                     "--cache", str(tmp_path / "cache"), "--remote-base", str(base),
+    return mod.main(["wave", "--wave", "1", "--night", _NIGHT, "--run-dir", str(run_dir),
+                     "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--allow-local-remote",
                      "--no-gpu", "--fake-responses", str(rf), "--hard-stop-utc", "23:59",
                      "--max-minutes", "30", "--min-attempt-minutes", "0.1",
                      "--max-attempts-per-repo", "1", "--ignore-pause-for-tests", *extra])
@@ -436,11 +504,11 @@ def test_wave_python_fix_with_passing_test_pushes_branch(tmp_path, fake_remote, 
     assert rc == 0
     rec = _receipt(run_dir)
     assert rec["outcome"] == "draft_pr_opened", rec
-    assert rec["branch"] == "auto/ow-20261221-1" and rec["pr_url"] == "https://example.invalid/pr/1"
+    assert rec["branch"] == f"auto/ow-{_NIGHT}-1" and rec["pr_url"] == "https://example.invalid/pr/1"
     names = {c["name"]: c["status"] for c in rec["checks"]}
     assert names == {"py_compile": "passed", "pytest(related)": "passed"}
-    assert "auto/ow-20261221-1" in _git(bare, "branch", "--list", "auto/*")
-    assert _git(bare, "log", "-1", "--format=%an", "auto/ow-20261221-1").strip() == \
+    assert f"auto/ow-{_NIGHT}-1" in _git(bare, "branch", "--list", "auto/*")
+    assert _git(bare, "log", "-1", "--format=%an", f"auto/ow-{_NIGHT}-1").strip() == \
         "ow-autonomy (qwen2.5-coder:7b-instruct)"
     pr_cmd = [c for c in calls if c[1:3] == ["pr", "create"]][0]
     assert "--draft" in pr_cmd and "open-weight-autonomy" in pr_cmd and "main" in pr_cmd
@@ -496,8 +564,8 @@ def test_wave_respects_pause_and_caps(tmp_path, fake_remote, wave_mod, monkeypat
     monkeypatch.setattr(wave_mod, "PAUSE_FILE", pause)
     rf = tmp_path / "r.json"
     rf.write_text(json.dumps(["x"]))
-    rc = wave_mod.main(["wave", "--wave", "2", "--night", "20261221", "--run-dir", str(run_dir),
-                        "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--no-gpu",
+    rc = wave_mod.main(["wave", "--wave", "2", "--night", _NIGHT, "--run-dir", str(run_dir),
+                        "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--allow-local-remote", "--no-gpu",
                         "--fake-responses", str(rf), "--hard-stop-utc", "23:59", "--dry-run"])
     assert rc == 0
     s = json.loads((run_dir / "wave2_summary.json").read_text())
@@ -512,7 +580,7 @@ def test_wave_respects_pause_and_caps(tmp_path, fake_remote, wave_mod, monkeypat
 
 
 def test_fake_requires_no_gpu_and_freeze(tmp_path, wave_mod):
-    assert wave_mod.main(["wave", "--wave", "1", "--night", "20261221", "--run-dir", str(tmp_path),
+    assert wave_mod.main(["wave", "--wave", "1", "--night", _NIGHT, "--run-dir", str(tmp_path),
                           "--fake-responses", "x"]) == 2
     snap = tmp_path / "raw.json"
     snap.write_text(json.dumps([
@@ -545,7 +613,7 @@ def test_collector_builds_scoreboard_and_baseline_tasks(tmp_path):
     spec = importlib.util.spec_from_file_location("ow_collect", ROOT / "scripts" / "ow_autonomy_collect.py")
     col = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(col)
-    run_dir = tmp_path / "ow_autonomy_20261221"
+    run_dir = tmp_path / f"ow_autonomy_{_NIGHT}"
     (run_dir / "attempts" / "w1-01-a").mkdir(parents=True)
     (run_dir / "manifest.json").write_text(json.dumps({"repos": [{"name_with_owner": "o/a"}]}))
     base = {"repo": "o/a", "wave": 1, "model": "m", "base_sha": "abc", "context_files": ["README.md"]}
@@ -585,8 +653,8 @@ def test_three_waves_share_the_night_without_wave1_eating_it(tmp_path, fake_remo
     rf = tmp_path / "r.json"
     for wave in (1, 2, 3):
         rf.write_text(json.dumps(["FILE: README.md", answer.format(wave)]))
-        rc = wave_mod.main(["wave", "--wave", str(wave), "--night", "20261221", "--run-dir", str(run_dir),
-                            "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--no-gpu",
+        rc = wave_mod.main(["wave", "--wave", str(wave), "--night", _NIGHT, "--run-dir", str(run_dir),
+                            "--cache", str(tmp_path / "cache"), "--remote-base", str(base), "--allow-local-remote", "--no-gpu",
                             "--fake-responses", str(rf), "--hard-stop-utc", "23:59",
                             "--min-attempt-minutes", "0.1", "--ignore-pause-for-tests", "--dry-run"])
         assert rc == 0
@@ -603,8 +671,8 @@ def test_wave_pr_budget_stops_the_wave(tmp_path, fake_remote, wave_mod):
     ow.NightState(run_dir / "night_state.json").reserve_pr("other/x", wave=1, wave_budget=1)
     rf = tmp_path / "r.json"
     rf.write_text(json.dumps(["x"]))
-    wave_mod.main(["wave", "--wave", "1", "--night", "20261221", "--run-dir", str(run_dir), "--cache",
-                   str(tmp_path / "cache"), "--remote-base", str(base), "--no-gpu", "--fake-responses", str(rf),
+    wave_mod.main(["wave", "--wave", "1", "--night", _NIGHT, "--run-dir", str(run_dir), "--cache",
+                   str(tmp_path / "cache"), "--remote-base", str(base), "--allow-local-remote", "--no-gpu", "--fake-responses", str(rf),
                    "--hard-stop-utc", "23:59", "--ignore-pause-for-tests", "--dry-run", "--wave-pr-budget", "1"])
     s = json.loads((run_dir / "wave1_summary.json").read_text())
     assert s["stopped"] == "wave PR budget 1 reached" and s["attempts"] == []
@@ -683,8 +751,8 @@ def _gpu_wave(wave_mod, monkeypatch, tmp_path, base, run_dir, ollama, free_seq, 
             released.append(self.holder)
 
     monkeypatch.setattr(wave_mod, "Lease", FakeLease)
-    rc = wave_mod.main(["wave", "--wave", "1", "--night", "20261221", "--run-dir", str(run_dir), "--cache",
-                        str(tmp_path / "cache"), "--remote-base", str(base), "--ollama-url", ollama["url"],
+    rc = wave_mod.main(["wave", "--wave", "1", "--night", _NIGHT, "--run-dir", str(run_dir), "--cache",
+                        str(tmp_path / "cache"), "--remote-base", str(base), "--allow-local-remote", "--ollama-url", ollama["url"],
                         "--hard-stop-utc", "23:59", "--min-attempt-minutes", "0.1", "--max-attempts-per-repo", "1",
                         "--resident-wait-minutes", "0", "--lease-wait-minutes", "0", "--ignore-pause-for-tests",
                         "--dry-run"])
