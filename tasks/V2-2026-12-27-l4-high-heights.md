@@ -59,3 +59,19 @@ not checked". Negative findings are welcome and are reported as they are.
 
 ## State when this brief was written
 A first local agy run was stopped by the machine (low memory) before any report was written. Nothing is verified yet.
+
+## Second part, added later on 27 Dec 2026: experiment L5 (a proposed proof for all 18 heights)
+Branch `agora/claude/L5-all-heights` of the same repository (pushed, not merged; commit `5e12380f`), directory
+`experiments/L5_all_heights` (`PREREG.md` contains the proposed proof, `l5.py`, `out/l5.txt`, `RESULT.md`).
+sha256: `PREREG.md` 042bfc60a74ffabe153911458419e50cb51ea4c92c494c02143460adcec8fa0b ; `out/l5.txt` 3e663b7b96153ffe9c8e39e3b6ca0f350ae2f4a43eba3294cc4d138404511118.
+Claim: for each of the 18 heights h (2 to 46), Z_h has infinitely many zeros with real part between 11.92 and 11.98,
+hence to the right of its largest real zero, and the summatory function changes sign infinitely often. The proof
+assembles Voronin's universality theorem (1975, disc form), Rouché's theorem and Landau's theorem, with three
+constants certified in ball arithmetic (C1, C2, C3). It is a hand proof by the producer: **treat it as unproved.**
+8. Read the proof line by line (points 1 to 5 of the PREREG): the exact statement of Voronin's theorem used (check it
+   against a source, the producer only read secondary sources), the geometry of the two discs, the Rouché inequality
+   (in particular the identity phi - g = f (H - 1) + (zeta - f) H and the bound |f| <= 1.06 |w| on the small circle),
+   and the link with Landau (no real zero at or to the right of 11.92).
+9. Recompute C1, C2, C3 with your own code; try at least two mutants of `l5.py`.
+10. Is the statement already known, or a direct corollary of a known theorem on zeros of sums of Euler products?
+The same branch holds the preregistrations and tools of L6 and L7; they have no result yet and are not to be reviewed.
