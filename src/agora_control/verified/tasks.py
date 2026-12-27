@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from agora_control.verified.tasks_lean_ramp import LEAN_RAMP
 from agora_control.verified.tasks_v2 import LEAN_V2, PYTHON_V2, QUANTUM_V2
 
 
@@ -92,11 +93,28 @@ _SQL: list[tuple[str, str, str, str, list[int]]] = [
 
 
 def build_tasks(bank: str = "v2") -> list[Task]:
-    """`v1` = the original 130 tasks; `v2` adds the families of `tasks_v2` (same oracles, same splits by family)."""
-    if bank not in ("v1", "v2"):
-        raise ValueError("bank must be v1 or v2")
-    v2 = bank == "v2"
+    """`v1` = original 130 tasks; `v2` = 212 tasks; `lean_ramp` / `v2_lean_ramp` add the opt-in LeanLib easy ramp."""
+    if bank not in ("v1", "v2", "lean_ramp", "v2_lean_ramp"):
+        raise ValueError("bank must be v1, v2, lean_ramp, or v2_lean_ramp")
     tasks: list[Task] = []
+    if bank == "lean_ramp":
+        for fam, rung, split, statement, proof, ks in LEAN_RAMP:
+            for k in ks:
+                st = statement.replace("{k}", str(k))
+                tasks.append(
+                    Task(
+                        f"{fam}-{k}",
+                        fam,
+                        "lean",
+                        split,
+                        LEAN.format(statement=st),
+                        "lean",
+                        {"statement": st, "reference": proof.replace("{k}", str(k)), "rung": rung},
+                    )
+                )
+        return tasks
+
+    v2 = bank in ("v2", "v2_lean_ramp")
     for fam, dom, split, sig, spec, ref, cases, ks in _PYTHON + (PYTHON_V2 if v2 else []):
         legacy = (fam, dom, split, sig, spec, ref, cases, ks) in _PYTHON  # v1 rows keep str.format (they use {{ }})
         for k in ks:
@@ -107,11 +125,27 @@ def build_tasks(bank: str = "v2") -> list[Task]:
             reference = "import math\nfrom qiskit import QuantumCircuit\n" + ref.replace("{k}", str(k))
             tasks.append(Task(f"{fam}-{k}", fam, "quantum", split, QC.format(sig=sig, spec=spec.replace("{k}", str(k))), "python",
                               {"reference": reference, "cases": cases}))
-    for fam, split, statement, proof, ks in _LEAN + (LEAN_V2 if v2 else []):
+    lean_rows = _LEAN + (LEAN_V2 if v2 else [])
+    for fam, split, statement, proof, ks in lean_rows:
         for k in ks:
             st = statement.replace("{k}", str(k))
             tasks.append(Task(f"{fam}-{k}", fam, "lean", split, LEAN.format(statement=st), "lean",
                               {"statement": st, "reference": proof.replace("{k}", str(k))}))
+    if bank == "v2_lean_ramp":
+        for fam, rung, split, statement, proof, ks in LEAN_RAMP:
+            for k in ks:
+                st = statement.replace("{k}", str(k))
+                tasks.append(
+                    Task(
+                        f"{fam}-{k}",
+                        fam,
+                        "lean",
+                        split,
+                        LEAN.format(statement=st),
+                        "lean",
+                        {"statement": st, "reference": proof.replace("{k}", str(k)), "rung": rung},
+                    )
+                )
     for fam, split, question, query, ks in _SQL:
         for k in ks:
             tasks.append(Task(f"{fam}-{k}", fam, "biodata_sql", split,
