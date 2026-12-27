@@ -117,3 +117,22 @@ bounds (`first_filter_review.md`, attached): do not rely on it.
     `tau_congr_a23` says τ(n) ≡ a(n) (mod 23) for the usual τ, and write two mutants of your own.
 19. `s3_23_exact.py 6000`: rerun; is the splitting law tested soundly; do the three planted errors fail for the intended reason?
 20. README: compare each number with the outputs; is the sentence about the LMFDB comparison accurate as a disclosure?
+
+## Fourth part (added 27 Dec 2026, night): the hand proof of the mixed case
+
+Repository FrustratedOptimality, branch `agora/claude/L5-all-heights` at `fbe665a`.
+sha256: `experiments/L6_rarity_law/THEOREM_MIXED_CASE.md` 2c6da6fb846a39765b96ccdfb66b541734f8f6386f611b056b19c2ef357a2d1a ; `experiments/L6_rarity_law/LITERATURE.md` 33efca92b4ccd80d04f19a70de8f839d7440675bb7bdaf5aae9b5c4d39195468.
+Source to open: Borchsenius and Jessen, *Mean motions and values of the Riemann zeta function*, Acta Math. 80 (1948), 97-166.
+
+21. Read the full statement of Theorem 1 of that paper (pages 110-111) and say whether its hypotheses are exactly the
+    ones listed in step 4 of the proof, and whether its conclusion includes the relative frequency of zeros in a strip
+    at the points where the Jensen function is differentiable (the producer read only extracts and inferred this part).
+22. Check steps 0 to 3 and 5 line by line: the bound on H, the decomposition of G - G_n, the Cauchy-Schwarz step with
+    upper means, the Parseval value of the mean square of the partial product, uniformity in sigma on reduced strips,
+    the zero-free region of L(Delta, s), the exclusion of h = 0. Try to break the proposition (a value of h, a strip
+    touching 11.5, the pole at s = 12).
+23. Gap (ii): do Theorems 5 to 12 of the paper really need one common power series, or do they extend as they stand to
+    prime-dependent series? Is the statement "the Kac-Rice density of l6.py is phi''/2 pi" proved for zeta in the paper (section 9)?
+24. `LITERATURE.md`: is every attribution accurate (Borchsenius-Jessen 1948; Lee 2014; Gonek-Lee 2017; Lamzouri 2019;
+    Lamzouri-Lester-Radziwill)? Is the proposition already in the literature in this mixed form (a factor in its critical
+    strip times absolutely convergent factors), for instance as a remark in one of these papers?
