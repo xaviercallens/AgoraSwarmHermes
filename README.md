@@ -207,6 +207,9 @@ agora-ctl gate src/agora_control/elenchus_gate.py lean4/AgoraSpec.lean
 
 # Start the unified JSON-RPC 2.0 MCP server for Claude Code / agy / OpenCode / Hermes
 agora-ctl mcp
+
+# Fidelity tests for one node of a Lean proof (definitions to read, totalisation traps, mutants, replay, comparison table, record); see docs/NODE_FIDELITY.md
+agora-ctl node defs FILE.lean --root THEOREM
 ```
 
 ### 3. Run the Verification Suite
