@@ -11,7 +11,9 @@ import yaml
 
 from agora_control.integrations.oncology_nbi_contract import (
     BIOLM_B2_TASKS_SHA256,
+    JEPA_GENE_SCAFFOLD_SHA256,
     LEANLM_ONCOLOGY_168_SHA256,
+    audit_jepa_gene_receipt,
     audit_nbi_receipt,
     build_nbi_status_summary,
     evaluate_nbi_edge,
@@ -42,12 +44,17 @@ def test_firewall_rules_f0_to_f7() -> None:
     assert evaluate_nbi_edge("bench_c1", "agoraswarm_dream", "task", split="test_ext").rule_id == "F6"
     assert evaluate_nbi_edge("bench_c1", "agoraswarm_dream", "task", is_contaminated=True).rule_id == "F6"
     assert evaluate_nbi_edge("jepa_biolm", "cellgemma", "bio_prediction").rule_id == "F1"
+    assert evaluate_nbi_edge("jepa_biolm", "jepa_gene", "bio_prediction").rule_id == "F1"
     assert evaluate_nbi_edge("jepa_leanlm", "orgagemma", "bio_verdict").rule_id == "F2"
     assert evaluate_nbi_edge("jepa_biolm", "bench_c1", "code", oracle_verified=False).rule_id == "F1"
     assert evaluate_nbi_edge("jepa_leanlm", "lean_kernel", "proof", oracle_verified=False).rule_id == "F2"
     assert evaluate_nbi_edge("jepa_leanlm", "lean_kernel", "proof", oracle_verified=True).allowed is True
     assert evaluate_nbi_edge("cellgemma", "orgacell", "sig", guard_verified=False).rule_id == "F3"
     assert evaluate_nbi_edge("cellgemma", "orgacell", "sig", guard_verified=True).allowed is True
+    assert evaluate_nbi_edge("jepa_gene", "cellgemma", "dna_embedding", guard_verified=False).rule_id == "F3b"
+    assert evaluate_nbi_edge("jepa_gene", "cellgemma", "dna_embedding", guard_verified=True).rule_id == "F3b_OK"
+    assert evaluate_nbi_edge("bench_c1", "jepa_gene", "dna_loci").allowed is True
+    assert evaluate_nbi_edge("jepa_gene", "lean_kernel", "vicreg_invariant").allowed is True
     assert evaluate_nbi_edge("orgacell", "oncograph", "claim", oracle_verified=False).rule_id == "F4"
     assert evaluate_nbi_edge("orgacell", "oncograph", "silent_rollup", oracle_verified=True).rule_id == "F4"
     assert evaluate_nbi_edge("orgacell", "oncograph", "claim", oracle_verified=True).allowed is True
@@ -125,10 +132,47 @@ def test_audit_nbi_receipt_and_summary_and_workflow(tmp_path: Path) -> None:
     bad = audit_nbi_receipt(rec)
     assert bad["ok"] is False and len(bad["errors"]) >= 4
 
+    # JEPA-Gene NBI-DNA-1 receipt checks (F3b / F5 / F7 / SHA-256).
+    assert audit_jepa_gene_receipt(tmp_path / "missing_jg.json")["status"] == "not_run"
+    jg_rec = tmp_path / "jg.json"
+    jg_body = {
+        "checkpoint_id": "nvidia/NV-JEPA-DNA-NTv3",
+        "verdict": "FAIL",
+        "delta_auroc_vs_plain": -0.005,
+        "guard_f3b_weight": 0.0,
+        "rankme": 31.4,
+        "clinical_variant_scoring_excluded": True,
+        "is_cpu_fallback": False,
+    }
+    jg_sha = hashlib.sha256(json.dumps(jg_body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    jg_rec.write_text(json.dumps({**jg_body, "receipt_sha256": jg_sha}), encoding="utf-8")
+    assert audit_jepa_gene_receipt(jg_rec)["ok"] is True
+
+    jg_rec.write_text(json.dumps({**jg_body, "receipt_sha256": "tampered"}), encoding="utf-8")
+    assert audit_jepa_gene_receipt(jg_rec)["ok"] is False
+
+    jg_rec.write_text(
+        json.dumps(
+            {
+                "checkpoint_id": "x",
+                "delta_auroc_vs_plain": -0.01,
+                "guard_f3b_weight": 0.2,
+                "clinical_variant_scoring_excluded": False,
+                "is_cpu_fallback": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    jg_bad = audit_jepa_gene_receipt(jg_rec)
+    assert jg_bad["ok"] is False and len(jg_bad["errors"]) >= 5
+
     summary = build_nbi_status_summary()
-    assert len(summary["core_components"]) == 6
+    assert len(summary["core_components"]) == 7
+    assert summary["core_components"]["jepa_gene"] == "A"
     assert summary["biolm_b2_tasks_sha256"] == BIOLM_B2_TASKS_SHA256
     assert summary["leanlm_oncology_168_sha256"] == LEANLM_ONCOLOGY_168_SHA256
+    assert summary["jepa_gene_scaffold_sha256"] == JEPA_GENE_SCAFFOLD_SHA256
+    assert summary["jepa_gene_phase_g1_vram_mib"] == 500
 
     wf = yaml.safe_load((REPO_ROOT / "workflows" / "oncology_nbi_cpu_bench_workflow.yaml").read_text(encoding="utf-8"))
     assert wf["nbi_contract"]["leanlm_oncology_168_sha256"] == LEANLM_ONCOLOGY_168_SHA256
