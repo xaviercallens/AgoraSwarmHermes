@@ -46,7 +46,7 @@ def _find_lean_tool(name: str) -> str | None:
     return None
 
 
-def test_quantum_verification_gate_certificate_56_theorems_and_constructive_axioms() -> None:
+def test_quantum_verification_gate_certificate_58_theorems_and_constructive_axioms() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     lean4_dir = repo_root / "lean4"
     cert_path = lean4_dir / "AGORA_SPEC_CERTIFICATE.json"
@@ -54,7 +54,7 @@ def test_quantum_verification_gate_certificate_56_theorems_and_constructive_axio
     cert = json.loads(cert_path.read_text(encoding="utf-8"))
     assert cert["schema"] == "agora.lean4.certificate/1.0"
     assert cert["epistemic_tier"] == "A"
-    assert cert["theorem_count"] == 56
+    assert cert["theorem_count"] == 58
     assert cert["all_zero_sorry"] is True
     assert cert["all_standard_axioms_only"] is True
     assert cert["elenchus_gate_passed"] is True
@@ -82,7 +82,7 @@ def test_quantum_verification_gate_certificate_56_theorems_and_constructive_axio
     vres = verify_lean4_certificate(cert_path, lean4_dir)
     assert vres.valid is True
     assert vres.errors == ()
-    assert vres.theorems_verified == 56
+    assert vres.theorems_verified == 58
     assert vres.olean_files_verified == 7
     assert vres.source_files_verified == 10
 

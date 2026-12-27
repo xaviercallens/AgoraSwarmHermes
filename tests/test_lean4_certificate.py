@@ -8,6 +8,7 @@ import shutil
 import pytest
 
 from agora_control.cli import main as cli_main
+from agora_control.config import AgoraPaths
 from agora_control.integrations.lean4_certificate import (
     compute_canonical_certificate_sha256,
     generate_lean4_certificate,
@@ -39,7 +40,7 @@ def test_live_certificate_generation_verification_and_all_tamper_controls(tmp_pa
     # 1. Generate live certificate (uses Lake build + #print axioms + Elenchus gate + .olean hashes)
     cert = generate_lean4_certificate(lean4_dir, output_path=cert_path, run_lake_build=True)
     assert cert["epistemic_tier"] == "A"
-    assert cert["theorem_count"] == 56
+    assert cert["theorem_count"] == 58
     assert cert["all_zero_sorry"] is True
     assert cert["all_standard_axioms_only"] is True
     assert cert["elenchus_gate_passed"] is True
@@ -49,7 +50,7 @@ def test_live_certificate_generation_verification_and_all_tamper_controls(tmp_pa
     vres = verify_lean4_certificate(cert_path, lean4_dir)
     assert vres.valid is True
     assert vres.errors == ()
-    assert vres.theorems_verified == 56
+    assert vres.theorems_verified == 58
     assert vres.olean_files_verified >= 7
 
     # 3. Verify via CLI and MCP tool (portable across any checkout directory name)
@@ -57,8 +58,11 @@ def test_live_certificate_generation_verification_and_all_tamper_controls(tmp_pa
     ctrl_dir.mkdir()
     (ctrl_dir / "repo").symlink_to(repo_root)
     assert cli_main(["--control-root", str(ctrl_dir), "lean-cert-verify", "--cert", str(cert_path)]) == 0
-    mcp_res = dispatch_tool("brain_lean_cert_verify", {})
-    assert mcp_res["valid"] is True and mcp_res["theorems_verified"] == 56
+    # Pin the MCP call to the same control root as the CLI call above. Left to resolve on its own
+    # it reads the machine's configured control root, so the assertion below would be about
+    # whatever checkout lives there rather than the one under test.
+    mcp_res = dispatch_tool("brain_lean_cert_verify", {}, paths=AgoraPaths.resolve(control_root=ctrl_dir))
+    assert mcp_res["valid"] is True and mcp_res["theorems_verified"] == 58
 
     # 4. NEGATIVE CONTROL A: Missing certificate -> fails closed
     assert verify_lean4_certificate(tmp_path / "missing.json", lean4_dir).valid is False
