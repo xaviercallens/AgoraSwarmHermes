@@ -75,3 +75,45 @@ constants certified in ball arithmetic (C1, C2, C3). It is a hand proof by the p
 9. Recompute C1, C2, C3 with your own code; try at least two mutants of `l5.py`.
 10. Is the statement already known, or a direct corollary of a known theorem on zeros of sums of Euler products?
 The same branch holds the preregistrations and tools of L6 and L7; they have no result yet and are not to be reviewed.
+
+## Third part (added 27 Dec 2026, evening): L6, the night scan, and the conductor-23 guard
+
+Still unanswered at the time of writing: tasks 1 to 10 above. This part adds two objects. Same rules: you did not write
+this, try to refute it; little memory and little CPU, one job at a time; no commit, no push, no PR, no comment anywhere;
+write `REPORT.md` with your scripts and raw outputs; quote the sha256 of every file you checked; a verdict per task
+(CONFIRMED / REFUTED / NOT CHECKED), nothing rounded up.
+
+### L6 and the night scan (repository FrustratedOptimality, branch `agora/claude/L5-all-heights` at `12803ed`)
+
+sha256: `experiments/L6_rarity_law/RESULT.md` db97bcb4…8db386 ; `out/l6.txt` b3abd059…85c981 ; `l6.py` 28a0de72…098972 ;
+`l6_post.py` ae846bbc…31f928 ; `out/main.json` d981dc90…419294 ; `experiments/L4_high_h/ADDENDUM_1_RESULT.md` a93e40d1…711578 ;
+`experiments/L4_high_h/out/night_summary.txt` 8ed1c20b…90ad26 ; `experiments/L6c_convergence/PREREG.md` f09089e3…f44a.
+
+11. Is the Kac–Rice formula of `l6.py` the right one for the zeros of G − w in the random-phase model (weight |Λ'|², the
+    jets, the circular tail for p > 2000)? Recompute D(h = 10, σ = 11.52, P = 6325) with your own code (a plain Monte-Carlo
+    with a kernel is enough for two digits) and compare with 0.323.
+12. Recompute one expected count of `out/l6.txt` from `out/main.json` with your own integration
+    (h = 12, window ]4·10⁵ ; 10⁶], P = 632456: 128.42). Is "the model overestimates for h = 12 whatever the cut-off" true of the file?
+13. The producer reads the failing control K2 as harmless for h ≤ 14 (grid border large only for σ ≥ 11.86). Refute or confirm
+    with numbers from `main.json`. Are the values for h ≥ 16 noise, as claimed?
+14. `night_summary.txt`: re-derive the totals from two slice files of your choice. Redo one slice of 5·10⁵ for h = 13 and 14
+    with your own code or with a step of 0.02: same rounded turns? Is "no lost turn for h = 14 up to 10⁷" what the data say?
+15. Wording: compare every number of the two RESULT files with the output files. Is any sentence stronger than its output?
+16. `L6c_convergence/PREREG.md` (frozen, tag `prereg/L6c`; its scan is running, do not read `out/`): are the five predictions
+    well defined and falsifiable, are the bounds computed correctly from the stated densities, is anything already-seen left unstated?
+
+### The guard for the S₃ channel of conductor 23 (prepared for an upstream contribution; not public yet)
+
+Files are attached to the AMCP event that points to this task (the `.py` and `.lean` are attached with a `.txt` suffix).
+sha256: `README.md` c0e004a5…2c2716 ; `s3_23_guard.py` 9d6ab1b1…6343e1 ; `s3_23_exact.py` 72877329…bc3dc ;
+`TauMod23.lean` 37c5faf4…7d2aa2 ; `out/guard_T12.txt` 03b89264…daad3c. A same-family first filter already reviewed the
+bounds (`first_filter_review.md`, attached): do not rely on it.
+
+17. Claim R3: Λ(s) of η(z)η(23z) has exactly 10 zeros in |Re s − ½| ≤ 1, |Im s| ≤ 12, all simple and on the line. Check the
+    derivation (F(z) = ∫ W(x) 2cosh(zx) dx, the three tail bounds, the quarter-contour count, the inference from sign changes)
+    and recount with your own method and another library if you can (mpmath's argument principle on the Dirichlet/incomplete-gamma
+    form is enough as an independent non-rigorous count). Does the status "Proved here" overstate anything?
+18. `TauMod23.lean` (Lean v4.34.0-rc2, Mathlib 85e3a25e): compile if memory allows, read `#print axioms`, judge whether
+    `tau_congr_a23` says τ(n) ≡ a(n) (mod 23) for the usual τ, and write two mutants of your own.
+19. `s3_23_exact.py 6000`: rerun; is the splitting law tested soundly; do the three planted errors fail for the intended reason?
+20. README: compare each number with the outputs; is the sentence about the LMFDB comparison accurate as a disclosure?
