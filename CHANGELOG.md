@@ -3,6 +3,15 @@
 All notable changes of AgoraSwarmHermes (ASH). Earlier releases (v0.1.0 to v0.9.0) are described by their tags and
 pull requests on GitHub.
 
+## Unreleased
+
+### Added
+- **Node fidelity tools** (`agora-ctl node …`, `src/agora_control/node_fidelity/`, `docs/NODE_FIDELITY.md`): count the local definitions a human must read
+  for a set of Lean statements; list totalisation traps (junk values) with a guard check for named functions; run preregistered mutants on a copy of a
+  Lake project (predictions compared with outcomes, negative control, hash pin, removed-name case not counted as a kill); compare a replayed result with its
+  reference; prepare the statement-comparison table with the source column left empty; check the node record (`palier` never set by a tool, credited level
+  human only, verifier of another model family, append-only). Tried with real Lean 4.34 on a small project; not yet at Mathlib scale.
+
 ## v1.0.0 (26 December 2026): first stable release of ASH and its control center
 
 The guided junior PR loops ran for days on five public repositories (loop 1 sealed: 100 counted tasks, 44 direct,
