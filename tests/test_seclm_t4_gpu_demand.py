@@ -6,14 +6,18 @@ import datetime as dt
 import importlib.util
 import json
 from pathlib import Path
+import os
 import re
 import subprocess
+import sys
+
 import pytest
 import yaml
 
 from agora_control.cli import main as cli_main
 from agora_control.config import AgoraPaths
 from agora_control.loops.t4_gpu_execution import (
+    T4_JOB_REQUIRED_FREE_MIB,
     build_free_t4_execution_plan,
     execute_free_t4_training,
 )
@@ -34,6 +38,23 @@ EXPECTED_DIGESTS = {
     "jepa_seclm_cpu_model_v1_sha256": "43c30a907ef2708eb29dcedfcd17cecc9205303bfa5060a7f653fbc022e370e1",
     "prereg_jepa_seclm_t4_01_sha256": "641943538f9430a9a56e27595d746db3cfd46c0d6f1d8aa993381f080ea05ca5",
 }
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_t4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No GPU, no torch, no shared lease: nvidia-smi is a stub that fails and the lease script a stub that succeeds."""
+    bin_dir = tmp_path / "stub_bin"
+    bin_dir.mkdir()
+    smi = bin_dir / "nvidia-smi"
+    smi.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    smi.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    lease_stub = tmp_path / "gpu_lease_stub.py"
+    lease_stub.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    monkeypatch.setenv("AGORA_GPU_LEASE_SCRIPT", str(lease_stub))
+    monkeypatch.setenv("AGORA_GPU_LEASE_FILE", str(tmp_path / "stub_lease" / "t4.lock"))
+    monkeypatch.setitem(sys.modules, "torch", None)
 
 
 def _vram_admit(total_mib: int, floor_mib: int, used_mib: int, requested_mib: int) -> bool:
@@ -82,8 +103,16 @@ def test_seclm_manifest_envelope_digests_and_workloads() -> None:
         else:
             assert w["peak_vram_mib"] == 0
 
+    # The T4 workload is the proxy step: the manifest and the doc must not describe it as a 7B training
+    t4 = next(w for w in workloads if w["requires_gpu"])
+    assert t4["workload_id"] == "seclm-p1-p0-proxy-ker-v0-t4"
+    assert t4["start_free_vram_mib"] == T4_JOB_REQUIRED_FREE_MIB["seclm"]
+    assert "No base model is loaded" in t4["entrypoint_note"]
+    assert "dream-job-6-jepa-seclm-p0-proxy-ker-v0" in t4["entrypoint_note"] and "dream-job-6-jepa-seclm-p0-proxy-ker-v0" in doc_text
+    assert "AUROC <" not in t4["kill_criterion"]
 
-def test_seclm_t4_execution_plan_cpu_fallback_and_ll42e_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+
+def test_seclm_t4_execution_plan_and_no_pass_without_cuda(tmp_path: Path) -> None:
     ctrl = tmp_path / "agora_ctrl"
     crypto_repo = tmp_path / "SocrateAI-Scientific-CryptoShield"
     shards_dir = crypto_repo / "artifacts" / "jepa_seclm"
@@ -104,19 +133,18 @@ def test_seclm_t4_execution_plan_cpu_fallback_and_ll42e_fail_closed(tmp_path: Pa
     (shards_dir / "lora_sft_seclm.jsonl").write_text(json.dumps(sft_row) + "\n", encoding="utf-8")
     (shards_dir / "rl_dpo_seclm_pairs.jsonl").write_text(json.dumps(dpo_row) + "\n", encoding="utf-8")
 
-    monkeypatch.setenv("AGORA_GPU_LEASE_FILE", str(ctrl / "gpu_lease" / "t4.lock"))
-    monkeypatch.setenv("AGORA_GPU_LEASE_SCRIPT", "")
     paths = AgoraPaths.resolve(control_root=ctrl)
 
     specs = build_free_t4_execution_plan(paths=paths, crypto_repo=crypto_repo, job_filter="seclm")
     assert len(specs) == 1
-    assert specs[0].job_id == "dream-job-6-jepa-seclm-7b-ker-v0"
+    assert specs[0].job_id == "dream-job-6-jepa-seclm-p0-proxy-ker-v0"
+    assert specs[0].required_free_vram_mib == T4_JOB_REQUIRED_FREE_MIB["seclm"] == 7800
     assert specs[0].target_family == "seclm"
     assert specs[0].rl_objective == "ker_v0_seclm_dpo"
     assert specs[0].fp16 is True and specs[0].bf16 is False
     assert "lora_sft_seclm.jsonl" in specs[0].sft_dataset_path
 
-    # Explicit CPU fallback succeeds and labels execution_backend='cpu_fallback'
+    # CPU fallback allowed: the job runs its CPU check, which trains nothing -> not_run (exit 2), never pass
     rep_cpu = execute_free_t4_training(
         paths=paths,
         crypto_repo=crypto_repo,
@@ -125,13 +153,15 @@ def test_seclm_t4_execution_plan_cpu_fallback_and_ll42e_fail_closed(tmp_path: Pa
         require_cuda=False,
         nvidia_smi_runner=lambda: None,
     )
-    assert rep_cpu.status == "pass"
-    assert rep_cpu.exit_code == 0
+    assert rep_cpu.status == "not_run"
+    assert rep_cpu.exit_code == 2
     assert rep_cpu.execution_backend == "cpu_fallback"
     assert rep_cpu.subjects_scanned == 2
+    assert [j["model_loaded"] for j in rep_cpu.jobs_executed] == [None]
+    assert rep_cpu.jobs_executed[0]["ratchet_decision"]["status"] == "not_evaluated"
 
-    # LL-42-e / LL-43 fail-closed guard: nvidia-smi reports free T4 but PyTorch CUDA is absent -> MUST NOT report pass/cuda_t4!
-    rep_silent_cpu = execute_free_t4_training(
+    # LL-42-e: nvidia-smi reports a free T4 but torch is absent (see the fixture) -> no job runs and no lease is taken
+    rep_no_torch = execute_free_t4_training(
         paths=paths,
         crypto_repo=crypto_repo,
         job_filter="seclm",
@@ -139,12 +169,13 @@ def test_seclm_t4_execution_plan_cpu_fallback_and_ll42e_fail_closed(tmp_path: Pa
         require_cuda=True,
         nvidia_smi_runner=lambda: "Tesla T4, 15360, 14900, 7.5",
     )
-    assert rep_silent_cpu.status == "not_run"
-    assert rep_silent_cpu.exit_code == 2
-    assert rep_silent_cpu.execution_backend == "cpu_fallback"
-    assert "LL-42-e" in rep_silent_cpu.reason
+    assert rep_no_torch.status == "not_run"
+    assert rep_no_torch.exit_code == 2
+    assert rep_no_torch.execution_backend == "none"
+    assert not rep_no_torch.jobs_executed
+    assert "CUDA preflight failed" in rep_no_torch.reason
 
-    # CLI plan & execute --allow-cpu-fallback
+    # CLI plan, and execute --allow-cpu-fallback (exit 2: not a T4 result)
     assert cli_main(["--control-root", str(ctrl), "t4-exec", "--mode", "plan", "--job", "seclm", "--crypto-repo", str(crypto_repo)]) == 0
     assert (
         cli_main(
@@ -163,7 +194,7 @@ def test_seclm_t4_execution_plan_cpu_fallback_and_ll42e_fail_closed(tmp_path: Pa
                 "--allow-cpu-fallback",
             ]
         )
-        == 0
+        == 2
     )
 
 
@@ -202,7 +233,16 @@ agora_task:
         timeout=5,
         dry_run=False,
     )
-    ev = w.one_pass(args, runner=_runner, gpu=lambda: (True, "free"), now=dt.datetime(2026, 12, 26, 10, 0, tzinfo=dt.timezone.utc))
+    asked: list[int] = []
+
+    def _gpu(required_mib: int) -> tuple[bool, str]:
+        asked.append(required_mib)
+        return True, "free"
+
+    now = dt.datetime(2026, 12, 26, 10, 0, tzinfo=dt.timezone.utc)
+    ev = w.one_pass(args, runner=_runner, gpu=_gpu, now=now, preflight=lambda: (True, "ok"))
+    assert asked == [T4_JOB_REQUIRED_FREE_MIB["seclm"]]
     assert ev[0]["status"] == "ran" and ev[0]["job"] == "seclm" and ev[0]["commented"]
+    assert ev[0]["verdict"] == "unverified"  # the stub job prints no report, so no result is claimed
     exec_cmds = [c for c in calls if "t4-exec" in c]
     assert len(exec_cmds) == 1 and exec_cmds[0][-2:] == ["--job", "seclm"]

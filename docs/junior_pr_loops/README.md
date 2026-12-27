@@ -143,6 +143,12 @@ held by someone else, another Ollama model resident, VRAM under the floor, hard 
 `seal` and `report` take `--dryrun-receipt R`. The receipt then says what changed in the harness since the dry run,
 and the command is refused when a task id of the dry run is in the loop: a dry-run task is never counted.
 
+**Switches of loop 2.** `freeze --switches FILE` (and `validate --switches FILE`) reads a JSON object of switches and
+refuses an unknown one. `freeze` writes them into `tasks.lock.json` with the task file; they cannot change after the
+first model call (`--refreeze` before it). The first model call copies them into `run_config.json`. A run frozen
+without `--switches` has every switch off: the harness of loop 1. The switches of loop 2 are in
+[loop2_switches.json](loop2_switches.json); what each one does: [IMPLEMENTATION_PLAN_LOOP2.md](IMPLEMENTATION_PLAN_LOOP2.md).
+
 ## Launch commands
 
 Use the launcher. It starts the runner inside a capped cgroup
@@ -249,6 +255,17 @@ In the run directory:
   reported only: selected candidates per status, and the rate of `ok` reviews for `AGREED` and for `SINGLE`
   with Wilson intervals. An older receipt has no such section and stays valid.
   The sealed receipt keeps the state at the seal. A merge made later is in `merges.jsonl` and in a later `report`.
+
+Written only by a run with switches (loop 2, [IMPLEMENTATION_PLAN_LOOP2.md](IMPLEMENTATION_PLAN_LOOP2.md)):
+
+- `fewshot.frozen.jsonl`: the past successes of `freeze --fewshot-file` (its sha256 is in the lock).
+- With `self_repair`: `draws/<task>/a1r<r>-c<i>.json` and `prompts/<task>/a1r<r>.txt` for the mechanical attempt
+  r + 1 (attempts 2 to 4), and `repairs/<task>.json`, the decision after each round of attempt 1 (due or not, and
+  why). `selection/a1/<task>.json` is written when the mechanical attempts are over and names the round it selects
+  from (`repair_round`). Every draw records its `physical_attempt` (1 to 5), which also sets its seed.
+- In a draw: `prompt_extras` (what the switches added to its prompt), `post_edit_tools` and `raw` (the tools that
+  ran after the edit, and the gates of the model's own edit), `attached_blocks` on the gate `parse`. In the receipt:
+  `switches`, `post_edit_tools` ("junior alone" and "junior + tools") and `self_repair`.
 
 Written by the loop supervisor, when one watches the run ([OPERATIONS.md](OPERATIONS.md)); the runner reads none of them:
 

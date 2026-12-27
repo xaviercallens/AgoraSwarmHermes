@@ -1,0 +1,15 @@
+# Template (v1.0.0): replace every @NAME@ before installing as a user unit; see README.md here.
+[Unit]
+Description=Merge rows for the loop's frontier-patch PRs (change = validated patch, checks finished)
+Documentation=https://github.com/xaviercallens/AgoraSwarmHermes/blob/main/docs/junior_pr_loops/OPERATIONS.md
+
+[Service]
+Type=oneshot
+Environment=AGORA_CONTROL_DIR=@CONTROL_DIR@
+ExecStart=@PYTHON@ @CHECKOUT@/scripts/control_center.py frontier-merge-rows \
+  --run-dir @RUN_DIR@ --reference-dir @REFERENCE_DIR@ \
+  --authorised-by @AUTHORISED_BY@ --authorised-until @AUTHORISED_UNTIL@
+MemoryMax=1G
+TasksMax=64
+Nice=10
+TimeoutStartSec=20min

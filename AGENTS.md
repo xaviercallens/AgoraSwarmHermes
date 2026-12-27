@@ -2,7 +2,10 @@
 
 1. **Elenchus Epistemic Hierarchy (`X < C < L < B < A`):**
    - Every LLM output (local or frontier) starts at **Tier X (Maieutics)** and can **never** self-promote.
-   - **Tier B** requires deterministic exact arithmetic ($\mathbb{Q}/\mathbb{Z}$) + a negative control demonstrated to fail.
+   - **Tier B** requires deterministic exact arithmetic ($\mathbb{Q}/\mathbb{Z}$) **or validated ball/interval
+     arithmetic** (Arb, `python-flint`: every operation carries a rigorous enclosure, and the statement's
+     enclosure must exclude the alternative) + a negative control demonstrated to fail. Float64
+     outward-rounded intervals do not qualify and stay at Tier X.
    - **Tier A** requires Lean 4 kernel compilation, `0 sorry`, axiom footprint inside `{propext, Classical.choice, Quot.sound}` (or pure constructive `0 Classical.choice` for CryptoShield), non-vacuity (`elenchus_check`), and human statement-adequacy approval.
 2. **Fail-Closed & Absence-Check Rule (`E5`):**
    - Any check whose pass condition is an absence of findings MUST assert `subjects_scanned > 0`. Missing toolchains return exit code `2` (`not_run`), never `0` (`clean`).

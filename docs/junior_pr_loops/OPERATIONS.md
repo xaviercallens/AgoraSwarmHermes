@@ -38,7 +38,15 @@ What is done is read from the runner's own files (`selfcheck.json`, `draws/`, `s
 finished step, writes no draw twice and opens no PR twice.
 
 The supervisor **never** writes a review, never opens a PR without the owner's word, never asks for a merge
-without a merge review, and never runs `prepare` or `frontier --patches`.
+without a merge review, and never runs `prepare` or `frontier --patches`. One exception since v1.0.0, only with
+the setting `strict_update_repos` (section 12): the runner's `update-branch` step may append a *carry-over* merge
+row, when a PR's change is unchanged after GitHub's "Update branch"; `merge-reviewed` then checks the new head again.
+
+**Loop 2, mechanical self-repair.** In a run frozen with the switch `self_repair`, the runner's `attempt --attempt 1`
+also makes the mechanical attempts (2 to 4) in the same command, round after round, with no frontier wait between
+them. When a command stops while only mechanical attempts are left, the next step is `repair-1-<set>` (the same
+command, a GPU step). The review item of a set appears only when its mechanical attempts are over. A run without the
+switch (loop 1) never has such a step.
 
 ## 2. What needs a frontier agent or the owner
 
@@ -296,3 +304,103 @@ name can decide an attempt review (never a merge); that is why the policy is the
   loop PRs open (`--max-open`) gets the others only as the first ones are merged or closed.
 - If the launcher cannot be started (a moved checkout), the state is `NEEDS_HUMAN` and nothing ran.
 - Amendment 5 (25 Dec 2026): infra checks and "Update branch" merges: [PREREG_LOOP1_AMENDMENT_5.md](PREREG_LOOP1_AMENDMENT_5.md).
+
+## 11. Control-center automation
+
+During loops 1 and 2 the control center ran a few tools beside the supervisor, as live scripts outside the
+repository. From v1.0.0 they are in the repository, as a library with tests (`src/agora_control/control_center/`)
+and one thin command (`scripts/control_center.py`), with systemd user-unit templates in `deploy/control_center/`.
+They take their paths from options or from `AGORA_CONTROL_DIR` (the control root); none holds a machine path.
+
+| command | what it does | refuses or does nothing when |
+|---|---|---|
+| `append-reviews --run-dir R --attempt N \| --merge FILES` | appends review rows under the run's lock file (`.reviews_append.lock`), all or nothing, and records each append in `.reviews_append_ledger.jsonl`; the rows are checked by the run's **frozen** harness (the checkout of its `supervisor_config.json` `launcher`), in a separate interpreter | one row breaks a rule of that harness, or the whole file would no longer parse |
+| `review-claim take\|release\|status` | a claim on the frontier review work, so that the control-center session and the night reviewer never review at once; a claim ends at its expiry | another holder's claim is live (exit 3) |
+| `night-reviewer` | when attempt or merge reviews have waited 30 minutes (the supervisor's `list` and `tick --dry-run`), starts one separate headless Claude Code session with deny rules, a time limit (140 min) and a budget cap (30 USD); prompt and settings are rendered from `templates/` | `PAUSE`, `NO_NIGHT_REVIEWER`, after `--authorised-until`, a run in `NEEDS_HUMAN`, 2 launches for the same pending set, 8 launches in 24 h, the claim held |
+| `strict-branch-updater --repo R --run-dir D` | one `gh pr update-branch` at a time on repositories that require up-to-date branches, and the carry-over of an `ok` merge row when the PR's change is unchanged and **every** check is green; a PR with an `ok` row that has a failed check or was refused 3 times by `merge-reviewed` is skipped, not waited for. One state file per repository (`state_<owner>__<name>.json`, under a lock), shared with the runner's `update-branch` step | `PAUSE`, `NO_BRANCH_UPDATER`, after `--authorised-until` |
+| `frontier-merge-rows --run-dir D --reference-dir P` | merge rows for PRs of frontier patches whose change equals the validated patch, checks finished | `PAUSE`, `NO_FRONTIER_ROWS`, a failed or stopped check, a change that differs or cannot be compared |
+| `hand-merge-no-ci REPO --run-dir D [--owner-policy F]` | merges, one at a time, the loop PRs that have an `ok` row for their current head (the merge rows are read again just before each merge) | `PAUSE`, `NO_HAND_MERGE`, `STOP_MERGING` exists (read again before every merge), no `ok` row for the head, a conflict, a check not green; a PR with **no check at all** unless the owner policy lists the repository in `no_ci_repos` (for this run, until its date) and 30 minutes have passed since its head was pushed |
+| `known-failure-stop --run-dir D --owner-policy F` | lifts a kill-criterion-4 `STOP_MERGING` when **every** failed check of **every** flagged merge commit is a `known_failures` entry of the owner policy, matched by workflow (file or name, read from the runs API) and job name, never by the name alone; then `ack kill-override` and `resume` | `PAUSE`, `NO_KNOWN_FALSE_STOP`, any other failed check, any check not known that is still pending or re-running, any other kind of stop, an unreadable workflow; the default policy is empty, so it lifts nothing |
+
+**The owner's authorisation is an option, not a date in the code.** Every tool that writes a merge row, updates a
+branch, merges or lifts a stop needs `--authorised-by` and `--authorised-until` (ISO-8601 UTC); after that time it
+does nothing and exits 0, so its timer can be disabled. The live scripts had the end date and the owner's words
+written in their code.
+
+**Night reviewer, kill criterion 3.** For each PR whose title or description it finds false at the merge review
+(although the attempt review judged it true), the session writes a `defect` merge row and the journal line
+`FALSE DESCRIPTION: <task id>`. The wrapper keeps these findings per run (`false_descriptions.json`) and adds them
+to the false descriptions of the run's attempt reviews, read as the supervisor reads them; kill criterion 3 is
+crossed only above 20 % with at least 10 reviewed candidates (one finding alone never stops a loop). The default
+(`--kill3-mode stop`) then writes `STOP_MERGING` in the run directory. `--kill3-mode record` only records it: that
+is what the owner chose for loop 1 on 26 December 2026 ("Oui fusionne les PRs"), and it must be chosen again for
+each loop.
+
+**Night reviewer, what is enforced and what is not.** The session runs with deny rules (the settings template):
+no `gh pr merge/close/edit/review/comment/create/ready/update-branch`, no `gh api` call with `-X`, `--method`,
+`-f`, `-F`, `--field`, `--input`, a `/merge` path or GraphQL, no `git push` or `git commit` in any form
+(`git -C ... push` included), no supervisor `ack`, `resume`, `register`, `unregister` or `tick`, no runner command,
+no other control-center command than `append-reviews`, no shell redirection, `tee`, `cp`, `mv`, `rm`, `sed -i` or
+`truncate` that names a run directory, and no Edit or Write tool in the run directories, the worktrees, the live
+scripts, the loops' folder and the user's settings. After the session the wrapper checks that the review files'
+old bytes are unchanged **and** that every byte appended to them is one that `append-reviews` recorded in its
+ledger; if either check fails it writes `STOP_MERGING` with the reason and an ALERT in the journal.
+
+*Residual risk.* Deny rules match command text; they cannot block every way a shell can write (for example a
+Python one-liner, or a path given through a variable). A session that wrote outside the review files (another
+file of a run directory, or a GitHub change through a tool not listed) is not detected by the wrapper; a session
+that wrote a review row by hand *and* a matching ledger line by hand is not detected either. The claim, the time
+limit, the budget cap and the owner's end date bound the exposure; the deny rules and the two checks catch the
+usual mistakes, not a determined adversary.
+
+**One comparison of two diffs.** The strict-branch updater and the frontier rows compare two diffs with
+`control_center.diffs.same_change`: file by file (name, status, previous name) and, in each file, the changed lines
+in order; hunk line numbers and context lines are not compared, and a file without a patch makes the two "not
+comparable", never "equal". The live scripts compared sorted `+`/`-` lines and dropped every line that starts with
+`---` or `+++`: a removed Lean comment `-- x` is the diff line `--- x`, so such a change was not seen, and file
+names were lost. Replayed read-only on loop 1, the new comparison finds the 39 frontier PRs equal to their validated
+patches and the 6 carried-over rows equal to their reviewed change. The live copies were not changed by this release.
+
+**The owner policy file** (`agora_control.control_center.policy`, example in `deploy/control_center/`): two lists,
+`no_ci_repos` (read by `merge-reviewed --owner-policy`, section 12, and `hand-merge-no-ci`) and `known_failures`
+(`repo`, `workflow`, `check`; read by `known-failure-stop`). Every entry names who approved it, when, and **until
+when** (`until`, required: after it the entry allows nothing); `runs` (optional) limits it to named run
+directories. An unknown key is refused. `register` resolves the file to an absolute path and refuses one that
+does not load.
+
+**Change-over from the live scripts.** The commands keep the live layout under the control root
+(`maintenance/night_reviewer/` for the claim, state and journal; `maintenance/strict_branch_updater/`, and so on)
+and the same lock file names, so a live script and its command can run during a change-over without two claims
+or two appends at once. Install a unit from `deploy/control_center/` only after its live twin is stopped.
+
+## 12. Settings added in v1.0.0 (all off by default)
+
+Each setting below is off unless a run's lock or its `supervisor_config.json` says otherwise. A run frozen or
+registered before v1.0.0 (loop 1, loop 2) has none of them and keeps its behaviour; the tests compare the old and
+the new results key for key (`tests/test_junior_loop_v1_settings.py`). The supervisor passes a new flag to the
+runner only when its setting is on, so a launcher of an older checkout never receives a flag it does not know, and
+it writes a new setting into `supervisor_config.json` only when the setting is on, so a supervisor of an older
+checkout can still read a configuration written by `register` of v1.0.0. Turn a setting on only for a run whose
+launcher **and** supervisor checkouts are v1.0.0 or later. With `strict_update_repos`, the three polling steps
+(`merge-reviewed`, `update-branch`, `collect`) share the 5-minute ticks, the one run least recently first, so
+`collect`, which reads kill criterion 4, is never starved.
+
+| setting | where | what it changes | lesson |
+|---|---|---|---|
+| `--loop-size N` | `validate`, `draw-sets`, `freeze` (lock `summary.loop_size`) | a loop of N main tasks (20..100) is frozen with the shape `loop`; pilot, anchor and reserve sizes stay | loop 2 (50 tasks) had to be frozen with the shape `free` |
+| switch `fewshot_guide_cut` | `freeze --switches` (lock) | a few-shot row whose guide is longer than 1,500 characters is shown cut at 1,500 with a mark, instead of being left out; the hidden-line rule still reads the whole guide | every tests and improvement row of loop 2's few-shot file was left out |
+| `kill4_preexisting` | supervisor config; `collect` / `merge-reviewed --kill4-preexisting` | a failed check of a loop's merge commit is recorded as `preexisting`, not as a break, only when the **same check** (app, workflow file, job name; never the name alone) **failed** on the merge commit's first parent. `merge-reviewed` resolves the default branch's head once and applies the rule only when that head is a merge commit of the run's own loop PRs; any other head blocks as before | false kill-criterion-4 stops of loop 1 |
+| `kill4_rerun` | supervisor config; `collect --kill4-rerun` | the failed jobs of a loop's merge commit are re-run once (as soon as their own workflow run has no job running). The re-run is followed by check identity (Actions run and job name): only a re-run check that completes **SUCCESS** counts; one that fails, is cancelled, skipped or times out stops at once. The 180-minute clock starts at the **first failed reading**: with no passing re-run by then, STOP (also while the failure is held because its run still runs). A check that cannot be re-run (not GitHub Actions) stops at once. Only a pass of every re-run check is recorded as `flaky` | owner decision (e) of PREREG_LOOP2 section 13 |
+| `owner_policy_file` | supervisor config; `merge-reviewed --owner-policy` | a PR of a repository in the policy's `no_ci_repos` (for this run, until the entry's date), with no check at all, is merged on its `ok` merge row and passing sandbox gates, 30 minutes after its current head was pushed (the later of its opening and its newest commit) - unless the repository shows CI for PRs: a check on one of its recent PRs, or a check on the default branch's head from another app or from a push or pull-request workflow (an unreadable answer counts as CI) | loop PRs of a repository with no CI for their paths were merged by hand |
+| `strict_update_repos` | supervisor config; runner `update-branch` | one "Update branch" at a time and the carry-over of an `ok` merge row when the changed lines are unchanged, planned by the supervisor (the stand-alone `strict-branch-updater` of section 11 is then not needed for that run) | repositories that require up-to-date branches put every other PR behind after each merge |
+
+Every change of a kill-criterion-4 reading is appended once to `kill4.jsonl` of the run (not at every `collect`)
+and kept under the `kill4` key of the PR record; every `update-branch` result to `update_branch.jsonl`. A scheduled
+workflow that fails on the default branch but never ran on the merge commit's parent is not caught by
+`kill4_preexisting`: list it in the owner policy's `known_failures` and use `known-failure-stop` (section 11).
+
+```bash
+S=scripts/junior_loop_supervisor.sh
+$S register --run-dir <run directory> --set kill4_preexisting=true --set kill4_rerun=true \
+   --set 'owner_policy_file="<policy file>"' --set 'strict_update_repos=["owner/name"]'
+```

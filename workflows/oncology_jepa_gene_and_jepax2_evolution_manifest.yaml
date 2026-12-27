@@ -1,0 +1,175 @@
+# Oncology NBI & HiveMind — JEPA-Gene (C2-DNA) & JEPA-X2 VICReg/LeJEPA Evolution Manifest (2026-12-26)
+# Written by Antigravity / Gemini. Not human-checked.
+# Research only; zero clinical, diagnostic, prognostic, or therapeutic claim (Firewall F5).
+name: "oncology_jepa_gene_and_jepax2_evolution_manifest"
+schema_version: "agora.resource_demand.v2"
+date: "2026-12-26"
+research_only: true
+human_checked: false
+source_repository: "xaviercallens/SocrateAI-Scientific-Oncology-Epigenetics"
+companion_repositories:
+  - "xaviercallens/HiveMind"
+  - "xaviercallens/AgoraSwarmHermes"
+companion_doc: "docs/JEPA_GENE_AND_JEPA_X2_EVOLUTION_REQUEST_2026_12_26.md"
+reference_paper: "arXiv:2602.17162v4 (Larey et al., NVIDIA-BioNeMo/JEPA-DNA, Apache-2.0)"
+goal_ids: ["G0", "G1", "G2", "G4", "G5"]
+
+pinned_digests:
+  jepa_gene_scaffold_sha256: "d8f31957adf358ed90f991e50c5a8cb6985131e03359767eba8dab55535e38a9"
+  biolm_b2_tasks_sha256: "c3d6ea49770c994c1d6215a44e1ccf27958436c5dce22a94b5c420d0b6fcc3eb"
+  leanlm_oncology_168_sha256: "a6331eff9e1cf535cda9cb5cb60fc908346b6128dee71a6653d880614de6c0c2"
+
+hardware_envelope:
+  target_gpu: "NVIDIA Tesla T4 (SM 7.5 Turing)"
+  t4_total_vram_mib: 15360
+  t4_min_free_headroom_mib: 4300
+  t4_max_admitted_mib: 11060
+  wddm_8gb_ceiling_mib: 6656
+  bf16_allowed: false
+  cloud_run_min_instances: 0
+  finops_monthly_cap_usd: 150.0
+  incremental_monthly_cost_usd: 0.0
+  exclusive_lease_tool: "/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py"
+  storage_root: "/mnt/disks/disk-socrateai-local-1/agora_control"
+  protected_read_only_prefixes:
+    - "/opt/hivemind/t4/"
+  infeasible_on_t4:
+    - name: "full_continual_pretrain_jepa_dna_100m"
+      reported_vram_gib: "49.4-71.8"
+      source: "arXiv:2602.17162v4 Table 4 (DNABERT-2 / NTv3-100M at 8192 bp)"
+      decision: "REFUSED_ON_T4_DEFER_TO_G3"
+
+nbi_firewall_invariants:
+  f1_biolm_distinct_from_jepa_gene: true
+  f3b_guard_zero_weight_allowed: true
+  f5_clinical_variant_scoring_excluded: true
+  f7_cpu_fallback_rejected: true
+
+workloads:
+  - workload_id: "onco-p1b-jepa-gene-g1-frozen-probe"
+    nbi_plane: "A"
+    nbi_layer: "C2-DNA"
+    priority: "P1b"
+    status: "READY"
+    owner_approval_required: false
+    requires_gpu: true
+    cpu_eligible_fallback: false
+    hardware_class: "tesla_t4_15360"
+    requires_gpu_lease: true
+    sets_cellgemma_lock: false
+    bf16_enabled: false
+    precision: "fp16_frozen_inference_only"
+    start_free_vram_mib: 4800
+    peak_vram_mib: 500
+    floor_4300_mib_compliant: true
+    min_observed_free_vram_mib: 14860
+    max_wall_seconds: 1800
+    disk_gb_estimate: 4
+    goal_ids: ["G0", "G4", "G5"]
+    prereg_path: "Oncology/protocol/PREREG-NBI-DNA-1-JEPA-GENE-EPIGENETIC-MEMORY.md"
+    entrypoint: "Oncology/sim/jepa_gene_scaffold.py + frozen NV-JEPA-DNA-NTv3/DNABERT2 extractor"
+    checkpoints:
+      - "nvidia/NV-JEPA-DNA-NTv3"
+      - "nvidia/NV-JEPA-DNA-DNABERT2"
+    mandatory_rivals:
+      - "PLAIN_GC_CPG_KMER"
+      - "ORIG_UNGROUNDED_BACKBONE"
+      - "DINUC_SHUFFLE_AND_PERM"
+    heldout_chromosomes: ["chr20", "chr21", "chr22"]
+    clinical_variant_scoring_excluded: true
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/jepa_gene/"
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/receipts/"
+    kill_criterion: "Force Guard F3b weight to 0.0 and log honest FAIL if delta_AUROC vs PLAIN_GC_CPG_KMER on chr20-22 < +0.030 or 95% bootstrap CI crosses 0, or if RankMe <= 20."
+    note: "Biological DNA/epigenetic sequence model (Plane A C2-DNA); strictly separated from Plane C JEPA-BioLM (F1); 1.00x inference cost (<500 MiB FP16)."
+
+  - workload_id: "hivemind-p1b-jepax2-vicreg-e17-t4"
+    nbi_plane: "C"
+    nbi_layer: "agent_tool"
+    priority: "P1b"
+    status: "READY"
+    owner_approval_required: false
+    requires_gpu: true
+    hardware_class: "tesla_t4_15360_or_wddm_8gb"
+    requires_gpu_lease: true
+    sets_cellgemma_lock: false
+    bf16_enabled: false
+    precision: "nf4_4bit_fp16_amp"
+    start_free_vram_mib: 10960
+    peak_vram_mib: 6400
+    floor_4300_mib_compliant: true
+    wddm_8gb_compliant: true
+    min_observed_free_vram_mib: 8960
+    max_wall_seconds: 7200
+    disk_gb_estimate: 8
+    goal_ids: ["G0", "G1", "G4", "G5"]
+    entrypoint: "HiveMind/JEPA-X2 Axe 1 (VICReg + pairwise cosine diversity_loss + 2-stage freeze_encoder_steps + SGDM vs AdamW + LeJEPA factorial)"
+    target_gates:
+      - "E17_good_views"
+      - "M4.2_RankMe_gt_20"
+      - "Rust_B_seed_variance_reduction"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/hivemind_lean4_jepa/"
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/receipts/"
+    kill_criterion: "Do not promote to STAGE1 if RankMe <= 20, E17_good_views stays NOT_MET, or peak VRAM exceeds 6,656 MiB (WDDM 8 GB) / breaches 4,300 MiB T4 free floor."
+    note: "Engineering Plane C Axe 1 transfer of arXiv:2602.17162v4 ablations to unblock HiveMind Gwaya2 STAGE0_SAFE_INTERLOCK; NOT a biological predictor (F1)."
+
+  - workload_id: "onco-p2b-jepa-gene-g2-ntv3-8m-lora"
+    nbi_plane: "A"
+    nbi_layer: "C2-DNA"
+    priority: "P2b"
+    status: "PAUSED_OWNER_GATED"
+    owner_approval_required: true
+    depends_on:
+      - "onco-p1b-jepa-gene-g1-frozen-probe"
+      - "hivemind-p1b-jepax2-vicreg-e17-t4"
+    requires_gpu: true
+    hardware_class: "tesla_t4_15360_or_wddm_8gb"
+    requires_gpu_lease: true
+    sets_cellgemma_lock: false
+    bf16_enabled: false
+    precision: "fp16_lora_ntv3_8m"
+    start_free_vram_mib: 10500
+    peak_vram_mib: 6144
+    floor_4300_mib_compliant: true
+    wddm_8gb_compliant: true
+    min_observed_free_vram_mib: 9216
+    max_wall_seconds: 5400
+    disk_gb_estimate: 6
+    goal_ids: ["G0", "G4"]
+    entrypoint: "Oncology/NBI-DNA-2 (compact NTv3_8M or HyenaDNA-tiny LoRA continual JEPA with VICReg/LeJEPA)"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/jepa_gene_g2/"
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/receipts/"
+    kill_criterion: "Do not launch unless G1 beats PLAIN_GC_CPG_KMER under Guard F3b and owner approves; abort if chr20-22 AUROC fails to improve over G1 frozen or RankMe <= 20."
+    note: "Compact 8M LoRA adaptation only; full 100M+ continual pretraining (49.4-71.8 GiB) is strictly excluded on T4."
+
+  - workload_id: "onco-p2c-lean4-dec2026-modules-cpu"
+    nbi_plane: "B"
+    nbi_layer: "C5"
+    priority: "P2c"
+    status: "READY"
+    owner_approval_required: false
+    requires_gpu: false
+    hardware_class: "cpu_only"
+    requires_gpu_lease: false
+    sets_cellgemma_lock: false
+    bf16_enabled: false
+    precision: "lean4_kernel_cpu"
+    start_free_vram_mib: 0
+    peak_vram_mib: 0
+    floor_4300_mib_compliant: true
+    min_observed_free_vram_mib: 15360
+    max_wall_seconds: 3600
+    disk_gb_estimate: 2
+    goal_ids: ["G0", "G2", "G4"]
+    entrypoint: "Oncology/sim/lean_gate_file.py (lake env lean + #print axioms)"
+    target_files:
+      - "lean/BioAlgorithms.lean"
+      - "lean/AlcoholCancerModel.lean"
+      - "lean/ExposomeCancerModel.lean"
+      - "lean/JepaGeneInvariants.lean"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/lean_gates/"
+    kill_criterion: "Emit NOT_ESTABLISHED if any theorem uses sorryAx, native_decide, or non-standard axioms outside {propext, Classical.choice, Quot.sound}."
+    note: "Compiles the 4 December 2026 Tier X Lean 4 drafts (87 theorems, 0 sorry) on a host with elan/lake/Mathlib v4.34.1."

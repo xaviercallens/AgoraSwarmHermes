@@ -44,6 +44,21 @@ Phase actuelle : **stabilisation et amélioration modeste**. Cibles : JEPA-X ≈
   ré-entraîner sur ces candidats réels ; distiller le générateur ; préparer la pile complète GWAYA + JEPA-X² pour la boucle 2,
   où une règle pré-enregistrée pourra alléger la revue des candidats `AGREED` au-dessus du seuil du juge, sous un garde-fou
   sur le taux de faux accepts. Chaque étape a son petit pré-enregistrement, seuils modestes.
+- **Boucle 2 (décision du 25/12, ~22:05 UTC)** : outils de format et de correction automatique **activés**. Proposition :
+  `docs/junior_pr_loops/LOOP2_PROPOSAL.md` ; plan d'implémentation : `docs/junior_pr_loops/IMPLEMENTATION_PLAN_LOOP2.md`.
+  Améliorations de la plus simple à la plus complexe, chacune derrière un interrupteur gelé avec le fichier de tâches
+  (la boucle 1 n'en a aucun et ne change pas) :
+  1. heuristiques de prompt : liste de contrôle finale, conventions Rust, Lean et Python ;
+  2. squelette de test tiré d'un fichier de test existant, un exemple réussi du même dépôt et de la même catégorie ;
+  3. tirages par catégorie (3 en maintenance, 5 en tests et améliorations) ;
+  4. défauts du harnais : bloc sans sa ligne `FILE:` rattaché ou refusé, liste d'autorisations de lint limitée aux
+     fichiers de la base, avertissement quand un guide demande un commentaire de doc que l'acceptation ne teste pas ;
+  5. outils déterministes après l'édition (`ruff`, `cargo fmt`), mesure « junior seul » et « junior + outils » ;
+  6. auto-réparation mécanique (tentatives 2 à 4 avec la sortie des portes visibles, puis la revue et une tentative
+     avec le retour du frontier, au plus 5).
+  Vérification avant la boucle 2 sur les 10 tâches de réserve de la boucle 1 (bras 0 = harnais de la boucle 1,
+  bras 1 = tout activé, revue à l'aveugle) ; gain mesuré dans la boucle 2 sur les 20 tâches d'ancrage (+5 points).
+  La distillation LoRA du générateur attend les boucles 1 et 2.
 
 ## Évolution retenue (23/12) — modèle en boucle à profondeur fixe + cache KV terminal
 - Résultat E7b-2 (100M tokens, 120M paramètres) : les deux bras en boucle ont une perplexité **7 à 12 % plus basse** que le modèle

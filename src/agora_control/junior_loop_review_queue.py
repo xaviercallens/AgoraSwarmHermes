@@ -102,7 +102,7 @@ def pending_reviews(view: RunView) -> list[tuple[jl.Task, int, dict[str, Any]]]:
 
 def review_due_since(view: RunView, task_id: str, attempt: int) -> dt.datetime | None:
     """When the review became possible: the last gate time of the attempt's draws (the runner's own record)."""
-    times = [parse_time(d.get("gated_at")) for d in view.draws(task_id, attempt)]
+    times = [parse_time(d.get("gated_at")) for d in view.reviewed_draws(task_id, attempt)]
     known = [t for t in times if t is not None]
     return max(known) if known else None
 
@@ -121,7 +121,7 @@ def build_packet(view: RunView, task: jl.Task, attempt: int, selection: Mapping[
     Inputs: the task's guide and public fields, the gates' one-line details, the agreement groups, the
     selected draw's title, description and diff.  Never an input: acceptance and agreement files, the
     output tail of a check, ``draws/<task>/frontier.json``, the mutation."""
-    draws = view.draws(task.id, attempt)
+    draws = view.reviewed_draws(task.id, attempt)  # with self-repair (loop 2): the selected round of attempt 1
     selected = selection.get("selected")
     core = jl.review_markdown(task, attempt, draws, selection)
     sha = jl.sha256_bytes(core.encode())
@@ -241,7 +241,8 @@ def check_verdict(view: RunView, data: Any, sender: str, cfg: Config, now: dt.da
         raise VerdictRefused("no_review_is_due_for_this_task_and_attempt")
     if review.candidate != selection.get("selected"):
         raise VerdictRefused("candidate_is_not_the_selected_one")
-    packet = jl.sha256_bytes(jl.review_markdown(task, review.attempt, view.draws(task.id, review.attempt), selection).encode())
+    packet = jl.sha256_bytes(jl.review_markdown(task, review.attempt, view.reviewed_draws(task.id, review.attempt),
+                                                selection).encode())
     if data.get("packet_sha256") not in (None, packet):
         raise VerdictRefused("verdict_is_for_another_packet")
     if jl.parse_utc(review.reviewed_at) > now + dt.timedelta(minutes=5):

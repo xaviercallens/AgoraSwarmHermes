@@ -71,6 +71,7 @@ NO_CI_GRACE_MINUTES = 30        # a PR whose CI reported nothing for this long i
 MAX_OUTBOX = 200
 _WINDOW_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
 _SENDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._*?-]{0,63}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 class ConfigError(ValueError):
@@ -127,10 +128,21 @@ class Config:
     frontier_senders: Sequence[str] = ("agy-*", "claude-code-*")
     accept_remote_after_hours: float | None = None  # None: remote verdicts are advisory (the default)
     max_requests_per_tick: int = 25
+    # v1.0.0 (lessons of loops 1 and 2).  Off by default: a run registered before keeps the steps it had, and a
+    # launcher of an older checkout never gets a flag it does not know (the flags are passed only when on).
+    kill4_preexisting: bool = False       # collect / merge-reviewed --kill4-preexisting
+    kill4_rerun: bool = False             # collect --kill4-rerun (owner decision (e) of PREREG_LOOP2)
+    owner_policy_file: str | None = None  # merge-reviewed --owner-policy (repositories whose loop PRs get no CI)
+    strict_update_repos: Sequence[str] = ()  # plan the runner's 'update-branch' step for these repositories
 
 
 _RUNNER_ARG_KEYS = ("common", "sandbox", "attempt", "prs")
-_NULLABLE = ("deadline", "gpu_window_utc", "private_names_file", "dryrun_receipt", "draft", "accept_remote_after_hours")
+# Settings added in v1.0.0: written into supervisor_config.json only when they differ from their default, so that
+# a configuration written by this version is still read by a supervisor of an older checkout (it refuses unknown keys).
+LATE_KEYS = ("kill4_preexisting", "kill4_rerun", "owner_policy_file", "strict_update_repos")
+POLLING_STEPS = ("merge-reviewed", "update-branch", "collect")
+_NULLABLE = ("deadline", "gpu_window_utc", "private_names_file", "dryrun_receipt", "draft", "accept_remote_after_hours",
+             "owner_policy_file")
 
 
 def parse_config(obj: Any) -> Config:  # noqa: C901 - one flat list of rules
@@ -156,6 +168,10 @@ def parse_config(obj: Any) -> Config:  # noqa: C901 - one flat list of rules
             if not isinstance(value, list) or not all(isinstance(x, str) and _SENDER_RE.match(x) for x in value):
                 raise ConfigError(f"{name} must be a list of sender names or patterns such as 'agy-*'")
             out[name] = tuple(value)
+        elif name == "strict_update_repos":
+            if not isinstance(value, list) or not all(isinstance(x, str) and _REPO_RE.match(x) for x in value):
+                raise ConfigError("strict_update_repos must be a list of repositories owner/name")
+            out[name] = tuple(sorted(set(value)))
         elif isinstance(default, bool) or name == "draft":
             if not isinstance(value, bool):
                 raise ConfigError(f"{name} must be true or false")
@@ -191,6 +207,11 @@ def config_dict(cfg: Config) -> dict[str, Any]:
     out = asdict(cfg)
     out["runner_args"] = {k: list(v) for k, v in cfg.runner_args.items()}
     out["remote_senders"], out["frontier_senders"] = list(cfg.remote_senders), list(cfg.frontier_senders)
+    out["strict_update_repos"] = list(cfg.strict_update_repos)
+    defaults = asdict(Config())
+    for key in LATE_KEYS:
+        if out[key] == defaults[key] or (key == "strict_update_repos" and not out[key]):
+            del out[key]
     return out
 
 
@@ -321,6 +342,11 @@ class RunView:
         self._facts: dict[str, TaskFacts] | None = None
         self._counted: dict[str, Any] | None = None
         self.run_config = self.read_json("run_config.json") or {}
+        try:  # the switches of loop 2, read from the lock: they are known before run_config.json exists
+            self.switches = jl.switches_from_lock(self.lock)
+        except jl.SwitchError as exc:
+            self.switches = jl.LOOP1_SWITCHES
+            self.problems.append(f"tasks.lock.json: {exc}")
         self.prepare = self.read_json("prepare.json")
         self.stop_merging = (self.run_dir / "STOP_MERGING").exists()
         self.receipt_name = (f"receipt_loop{self.loop}_dryrun.json" if self.shape == "dryrun"
@@ -350,6 +376,10 @@ class RunView:
     def k(self) -> int:
         return int(self.run_config.get("k", jl.DEFAULT_K))
 
+    def k_for(self, task: jl.Task) -> int:
+        """K of one task (the switch ``draws_by_category`` of loop 2, else the run's K)."""
+        return jl.draws_for(task, self.switches, self.k())
+
     def selection(self, tid: str, attempt: int) -> dict[str, Any] | None:
         return self.read_json(f"selection/a{attempt}/{tid}.json")
 
@@ -361,6 +391,39 @@ class RunView:
             rows = [self.read_json(str(p.relative_to(self.run_dir))) for p in paths]
             self._draws[key] = [r for r in rows if isinstance(r, dict)]
         return self._draws[key]
+
+    def round_draws(self, tid: str, rnd: int) -> list[dict[str, Any]]:
+        """Draws of one round of attempt 1: round 0 is attempt 1, round r the mechanical attempt r + 1 (loop 2)."""
+        if not rnd:
+            return self.draws(tid, 1)
+        d = self.run_dir / "draws" / tid
+        paths = sorted(d.glob(f"a1r{rnd}-c*.json"), key=lambda p: int(p.stem.split("-c")[1])) if d.is_dir() else []
+        rows = [self.read_json(str(p.relative_to(self.run_dir))) for p in paths]
+        return [r for r in rows if isinstance(r, dict)]
+
+    def rounds(self, tid: str) -> list[list[dict[str, Any]]]:
+        out = [self.draws(tid, 1)]
+        while self.switches.self_repair is not None and (more := self.round_draws(tid, len(out))):
+            out.append(more)
+        return out
+
+    def reviewed_draws(self, tid: str, attempt: int) -> list[dict[str, Any]]:
+        """The draws a review of this attempt is about (with self-repair: the selected round of attempt 1)."""
+        if attempt != 1:
+            return self.draws(tid, attempt)
+        return self.round_draws(tid, int((self.selection(tid, 1) or {}).get("repair_round") or 0))
+
+    def all_draws(self, tid: str) -> list[dict[str, Any]]:
+        return [d for rnd in self.rounds(tid) for d in rnd] + self.draws(tid, 2)
+
+    def repair_due(self, tid: str) -> bool:
+        """A mechanical attempt is decided and not drawn yet (``repairs/<task>.json`` of the runner)."""
+        rows = (self.read_json(f"repairs/{tid}.json") or {}).get("decisions", [])
+        last = max(rows, key=lambda r: int(r.get("round", 0)), default=None)
+        if not last or not last.get("due"):
+            return False
+        nxt = int(last["round"]) + 1
+        return len(self.round_draws(tid, nxt)) < (self.switches.self_repair.draws if self.switches.self_repair else 1)
 
     def reviews(self, attempt: int) -> dict[str, jl.Review]:
         if attempt not in self._reviews:
@@ -394,10 +457,11 @@ class RunView:
                 sel1, sel2 = self.selection(t.id, 1), self.selection(t.id, 2)
                 r1, r2 = self._checked(t, 1, sel1), self._checked(t, 2, sel2)
                 frontier = self.read_json(f"draws/{t.id}/frontier.json")
+                repair = int((sel1 or {}).get("repair_round") or 0) if self.switches.self_repair is not None else None
                 o = jl.task_outcome(selected1=sel1["selected"] if sel1 else None, review1=r1,
                                     attempt2_done=sel2 is not None, selected2=sel2["selected"] if sel2 else None,
                                     review2=r2, frontier_passed=bool(frontier and frontier.get("passed")),
-                                    anchor=t.role == "anchor")
+                                    anchor=t.role == "anchor", repair_round1=repair)
                 owed = "attempt 1" if sel1 is None else o["owed"]
                 out[t.id] = TaskFacts(t, sel1, sel2, r1, r2, frontier, o["outcome"], o["complete"], owed,
                                       self.read_json(f"prs/{t.id}.json"))
@@ -418,7 +482,7 @@ class RunView:
         """Which tasks count, by the runner's rule (the harness fingerprints of the draws)."""
         if self._counted is None:
             prints = {t.id: sorted({str(d.get("harness")) + ":" + str(d.get("gate_harness", ""))
-                                    for n in (1, 2) for d in self.draws(t.id, n)}) for t in self.tasks}
+                                    for d in self.all_draws(t.id)}) for t in self.tasks}
             self._counted = jl.counted_tasks(self.tasks, prints)
         return self._counted
 
@@ -439,7 +503,7 @@ class RunView:
             d = self.run_dir / rel
             return sum(1 for _ in d.rglob("*.json")) if d.is_dir() else 0
 
-        gated = sum(1 for t in self.tasks for n in (1, 2) for d in self.draws(t.id, n) if d.get("gated"))
+        gated = sum(1 for t in self.tasks for d in self.all_draws(t.id) if d.get("gated"))
         digest = hashlib.sha256()
         names = ["selfcheck.json", "merges.jsonl", self.receipt_name]
         prs = self.run_dir / "prs"
@@ -463,7 +527,7 @@ class RunView:
             prs_with_ci_infra=sorted(tid for tid, r in recs if not r.get("merged") and (r.get("ci") or {}).get("infra")))
 
     def gpu_seconds(self) -> dict[str, float]:
-        model = sum(float(x.get("model_seconds", 0.0)) for t in self.tasks for n in (1, 2) for x in self.draws(t.id, n))
+        model = sum(float(x.get("model_seconds", 0.0)) for t in self.tasks for x in self.all_draws(t.id))
         return {"lease_seconds": round(sum(float(p.get("lease_seconds", 0)) for p in self._phases()), 1),
                 "model_seconds": round(model, 1)}
 
@@ -583,11 +647,18 @@ def _review_item(attempt: int, only: str, ids: list[str]) -> WorkItem:
 def _plan_set(view: RunView, facts: Mapping[str, TaskFacts], name: str, tasks: Sequence[jl.Task],
               p: Plan, reviews_ok: bool) -> bool:
     """Steps and items of one task set.  Returns whether the set is finished."""
-    k = view.k()
     todo1 = [t for t in tasks if facts[t.id].sel1 is None]
     if todo1:
-        gpu = any(len(view.draws(t.id, 1)) < k for t in todo1)
-        p.steps.append(Step(f"attempt-1-{name}", "attempt", ("--attempt", "1", "--only", name), gpu=gpu,
+        first = [t for t in todo1 if len(view.draws(t.id, 1)) < view.k_for(t)]
+        repairs = [t for t in todo1 if view.repair_due(t.id)]
+        if not first and repairs:  # loop 2: only mechanical attempts are left; no frontier wait before them
+            p.steps.append(Step(f"repair-1-{name}", "attempt", ("--attempt", "1", "--only", name), gpu=True,
+                                why=f"{len(repairs)} task(s) of '{name}' owe a mechanical attempt (attempts 2 to 4)"))
+            p.phase = p.phase or f"{name}: mechanical repair"
+            return False
+        # with self-repair a gated attempt 1 can lead to a mechanical attempt in the same command: a GPU step
+        p.steps.append(Step(f"attempt-1-{name}", "attempt", ("--attempt", "1", "--only", name),
+                            gpu=bool(first) or view.switches.self_repair is not None,
                             why=f"{len(todo1)} task(s) of '{name}' have no selection for attempt 1"))
         p.phase = p.phase or f"{name}: attempt 1"
         return False
@@ -602,7 +673,7 @@ def _plan_set(view: RunView, facts: Mapping[str, TaskFacts], name: str, tasks: S
     need2 = [t for t in tasks if not (facts[t.id].sel1["selected"] is not None and facts[t.id].review1.verdict == "ok")]
     todo2 = [t for t in need2 if facts[t.id].sel2 is None]
     if todo2:
-        gpu = any(len(view.draws(t.id, 2)) < k for t in todo2)
+        gpu = any(len(view.draws(t.id, 2)) < view.k_for(t) for t in todo2)
         p.steps.append(Step(f"attempt-2-{name}", "attempt", ("--attempt", "2", "--only", name), gpu=gpu,
                             why=f"{len(todo2)} task(s) of '{name}' reviewed 'defect' have no second attempt"))
         p.phase = p.phase or f"{name}: attempt 2"
@@ -747,7 +818,7 @@ def plan(view: RunView, cfg: Config, *, adopted_at: dt.datetime, acks: Mapping[s
             p.phase = p.phase or "seal"
 
     # a one-time step is never starved by the polling of CI: selfcheck, attempts, prs, seal, then merges, then collect
-    order = {"selfcheck": 0, "attempt": 1, "prs": 2, "seal": 3, "merge-reviewed": 4, "collect": 5}
+    order = {"selfcheck": 0, "attempt": 1, "prs": 2, "seal": 3, "merge-reviewed": 4, "update-branch": 5, "collect": 6}
     p.steps.sort(key=lambda step: order[step.command])
     # read last: reading the tasks, reviews and PR records may have found an unreadable file
     p.blockers = [*view.problems, *([blocker] if blocker else []), *p.blockers]
@@ -799,6 +870,7 @@ def _plan_ci_and_merges(view: RunView, cfg: Config, scored: Sequence[jl.Task],  
     poll_fast = poll_slow = False
     candidates: dict[str, str] = {}  # one PR per repository and call: the next one waits for the default branch
     need_review: list[str] = []
+    strict: set[str] = set()         # strict repositories with an open PR that has an ok merge row (any head)
     old_merges = 0
     for t in scored:
         rec = records[t.id]
@@ -847,6 +919,8 @@ def _plan_ci_and_merges(view: RunView, cfg: Config, scored: Sequence[jl.Task],  
             p.notes.append(f"PR of {t.id}: merging is off for this run (left to the owner)")
             continue
         review = view.merge_reviews.get(t.id)
+        if t.repo in cfg.strict_update_repos and review is not None and review.verdict == "ok":
+            strict.add(t.repo)
         if review is not None and review.head_sha == head:
             if review.verdict != "ok":
                 p.notes.append(f"PR of {t.id}: merge review 'defect', not merged (left to the owner)")
@@ -871,6 +945,12 @@ def _plan_ci_and_merges(view: RunView, cfg: Config, scored: Sequence[jl.Task],  
                                                                          else cfg.collect_idle_minutes),
                             why="read the state and CI of the loop's PRs"))
         p.waiting_ci = p.waiting_ci or poll_fast
+    if strict and reviews_ok and not view.merge_review_error and not view.stop_merging:
+        # v1.0.0: one GitHub "Update branch" at a time on repositories that require up-to-date branches, and the
+        # carry-over of an ok merge row when the change is unchanged (the runner's 'update-branch')
+        p.steps.append(Step("update-branch", "update-branch", ("--loop", str(view.loop), "--repos", ",".join(sorted(strict))),
+                            interval_minutes=float(cfg.merge_minutes),
+                            why=f"open PR(s) with an ok merge review on strict repositories {sorted(strict)}"))
     if candidates and reviews_ok and not view.merge_review_error:
         if view.stop_merging:
             p.notes.append("STOP_MERGING is present: nothing is merged until the owner removes it")
@@ -1067,6 +1147,12 @@ def step_argv(run_dir: Path, cfg: Config, step: Step, hard_stop: dt.datetime | N
         argv += ["--private-names-file", cfg.private_names_file] if cfg.private_names_file else []
     if step.command == "prs":
         argv += list(extra.get("prs", ()))
+    if step.command in ("collect", "merge-reviewed") and cfg.kill4_preexisting:
+        argv += ["--kill4-preexisting"]
+    if step.command == "collect" and cfg.kill4_rerun:
+        argv += ["--kill4-rerun"]
+    if step.command == "merge-reviewed" and cfg.owner_policy_file:
+        argv += ["--owner-policy", cfg.owner_policy_file]
     return argv
 
 
@@ -1087,9 +1173,19 @@ def attempt_hard_stop(cfg: Config, now: dt.datetime, *, gpu: bool) -> tuple[dt.d
 
 def choose_step(p: Plan, state: Mapping[str, Any], cfg: Config, now: dt.datetime,
                 ) -> tuple[Step | None, dt.datetime | None, list[str], str | None]:
-    """(the first due step that may run now, its hard stop, why the others wait, a harness mismatch)."""
+    """(the first due step that may run now, its hard stop, why the others wait, a harness mismatch).
+
+    With an ``update-branch`` step in the plan (v1.0.0, setting ``strict_update_repos``) three polling steps share
+    the ticks, so among due polling steps the one run least recently goes first: ``collect`` (which reads kill
+    criterion 4) is never starved.  Without it the order is the plan's, as before."""
     waits: list[str] = []
-    for step in p.steps:
+    steps = list(p.steps)
+    if any(s.command == "update-branch" for s in steps):
+        def last(step: Step) -> str:
+            return str((state["steps"].get(step.key) or {}).get("last_at") or "")
+        polling = sorted((s for s in steps if s.command in POLLING_STEPS), key=last)  # stable: ties keep plan order
+        steps = [s for s in steps if s.command not in POLLING_STEPS] + polling
+    for step in steps:
         retry = state["retry"].get(step.key)
         not_before = parse_time(retry.get("not_before")) if retry else None
         if not_before is not None and now < not_before:

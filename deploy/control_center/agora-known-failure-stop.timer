@@ -1,0 +1,10 @@
+# Template (v1.0.0): see README.md here.
+[Unit]
+Description=Every 5 minutes: lift a STOP_MERGING caused only by known failures of the owner policy
+
+[Timer]
+OnCalendar=*:1/5
+Persistent=false
+
+[Install]
+WantedBy=timers.target

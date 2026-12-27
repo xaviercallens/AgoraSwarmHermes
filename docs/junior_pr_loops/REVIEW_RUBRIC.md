@@ -72,6 +72,14 @@ Bad feedback is the patch in other words. The rule cannot catch every case; keep
 
 Do not paste the output of a hidden acceptance check. The runner tells the junior only that it failed.
 
+## Loop 2: mechanical attempts and tools
+
+In a run with the switch `self_repair` the review of attempt 1 may be about a later round: the review file says which
+attempt its draws come from and lists the earlier attempts with the gate that stopped them. They had no reviewer:
+the junior saw only the output of visible gates. The row is written as before (`attempt: 1`, the selected candidate
+of that round); an `ok` there is a success after mechanical repair, never a direct success. With the switch
+`post_edit_tools` the diff is the tool-fixed one; the review judges that diff, as it will be in the PR.
+
 ## Merge review (after a PR is open)
 
 A different file, `reviews_merge.jsonl`, read only by `merge-reviewed`:
