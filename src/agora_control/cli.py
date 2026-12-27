@@ -130,10 +130,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Check, plan, or execute the P0 null-space proxy step (2,048-parameter adapter, no base model) on a free Tesla T4",
     )
     p_t4.add_argument("--mode", choices=("check", "plan", "execute"), default="check")
-    p_t4.add_argument("--job", choices=("all", "jepa_x", "gwaya", "gwen", "quantumlm", "biolm"), default="all")
+    p_t4.add_argument("--job", choices=("all", "jepa_x", "gwaya", "gwen", "quantumlm", "biolm", "seclm"), default="all")
     p_t4.add_argument("--dream-dir", type=Path, default=None, help="Override Dream datasets directory")
     p_t4.add_argument("--quantum-repo", type=Path, default=None, help="Path to SocrateAI-Scientific-QuantumComputing checkout")
     p_t4.add_argument("--oncology-repo", type=Path, default=None, help="Path to SocrateAI-Scientific-Oncology-Epigenetics checkout")
+    p_t4.add_argument("--crypto-repo", type=Path, default=None, help="Path to SocrateAI-Scientific-CryptoShield checkout")
     p_t4.add_argument("--steps", type=int, default=24, help="Optimization steps per proxy job")
     p_t4.add_argument(
         "--allow-cpu-fallback",
@@ -318,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
                 dream_dir=args.dream_dir,
                 quantum_repo=args.quantum_repo,
                 oncology_repo=args.oncology_repo,
+                crypto_repo=args.crypto_repo,
                 job_filter=args.job,
             )
             _print_json(
@@ -334,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
             dream_dir=args.dream_dir,
             quantum_repo=args.quantum_repo,
             oncology_repo=args.oncology_repo,
+            crypto_repo=args.crypto_repo,
             job_filter=args.job,
             steps=args.steps,
             require_cuda=not bool(args.allow_cpu_fallback),

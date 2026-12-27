@@ -1,0 +1,125 @@
+# JEPA-SecLM (CryptoShield) — Tesla T4 GPU & Zero-GPU CPU Resource Demand Manifest (2026-12-26)
+# Written by Antigravity / Gemini. Not human-checked. Research & defensive security engineering only.
+# Amended 2026-12-27 by Claude Code: the T4 workload is described as the P0 null-space proxy step that t4-exec runs.
+name: "seclm_t4_gpu_demand_manifest"
+schema_version: "agora.resource_demand.v1"
+date: "2026-12-26"
+research_only: true
+human_checked: false
+source_repository: "xaviercallens/SocrateAI-Scientific-CryptoShield"
+companion_repositories:
+  - "xaviercallens/HiveMind"
+  - "xaviercallens/AgoraSwarmHermes"
+companion_doc: "docs/SECLM_T4_GPU_REQUIREMENTS_2026_12_26.md"
+prereg_id: "JEPA-SECLM-T4-01"
+goal_ids: ["G0", "G1", "G2", "G4", "G5"]
+
+pinned_digests:
+  candidate_set_sha256: "29e32aa555a0c1d4ae04eb536376fe8a834c24c7ff45c2e8487e0259fcd012a1"
+  jepa_seclm_unified_v4_sha256: "55030a6227401531a5b453c795c55bf9a3eed2a1f6d7c184c1fa26ac64153703"
+  lora_sft_seclm_sha256: "bec8d7fe6f2802da9e4ea35ec557931ee57c98385008d771a313bc9de7fc86b9"
+  rl_dpo_seclm_pairs_sha256: "101eec03b291262d5b3669b3a22d11073fdbcdbecc152f1febc6965297195f53"
+  heldout_seclm_eval_sha256: "8fae92c726b24ab2357c1c184d3fdcd3ce3c4cede7292c63e711742089576f96"
+  jepa_seclm_cpu_model_v1_sha256: "43c30a907ef2708eb29dcedfcd17cecc9205303bfa5060a7f653fbc022e370e1"
+  prereg_jepa_seclm_t4_01_sha256: "641943538f9430a9a56e27595d746db3cfd46c0d6f1d8aa993381f080ea05ca5"
+
+hardware_envelope:
+  target_gpu: "NVIDIA Tesla T4 (SM 7.5 Turing)"
+  t4_total_vram_mib: 15360
+  t4_min_free_headroom_mib: 4300
+  t4_max_admitted_mib: 11060
+  bf16_allowed: false
+  daytime_window_utc: "07:00-16:59"
+  require_gpu_fail_closed: true
+  cloud_run_min_instances: 0
+  finops_monthly_cap_usd: 150.0
+  incremental_monthly_cost_usd: 0.0
+  exclusive_lease_tool: "/mnt/disks/disk-socrateai-local-1/gpu_lease/gpu_lease.py"
+  storage_root: "/mnt/disks/disk-socrateai-local-1/agora_control"
+  protected_read_only_prefixes:
+    - "/opt/hivemind/t4/"
+    - ".claude/settings.json"
+    - "agora-wiki/raw/"
+    - "corpus/manifest.json"
+  lean_spec_references:
+    - "AgoraSpec.HardwareFinOpsNightly.vramAdmit"
+    - "AgoraSpec.HardwareFinOpsNightly.t4_vram_headroom_preserved"
+    - "AgoraSpec.HardwareFinOpsNightly.t4_local_training_requires_unlock_and_headroom"
+
+workloads:
+  - workload_id: "seclm-p1-p0-proxy-ker-v0-t4"
+    priority: "P1"
+    status: "READY"
+    owner_approval_required: false
+    requires_gpu: true
+    hardware_class: "tesla_t4_15360"
+    requires_gpu_lease: true
+    bf16_enabled: false
+    precision: "fp32_params_fp16_autocast"
+    start_free_vram_mib: 7800
+    peak_vram_mib: 20
+    floor_4300_mib_compliant: true
+    min_observed_free_vram_mib: 4300
+    max_wall_seconds: 3600
+    disk_gb_estimate: 1
+    goal_ids: ["G0", "G1", "G4", "G5"]
+    entrypoint: "agora-ctl t4-exec --mode execute --job seclm --crypto-repo /mnt/disks/disk-socrateai-local-1/SocrateAI-Scientific-CryptoShield"
+    entrypoint_note: "This entrypoint is the P0 null-space proxy step (job id dream-job-6-jepa-seclm-p0-proxy-ker-v0): a 2,048-parameter adapter on 64-dim hashed features. No base model is loaded, no quantization is applied and no ratchet is evaluated. start_free_vram_mib is the admission threshold in t4_gpu_execution.py. peak_vram_mib is the figure README.md gives for this kind of run (some 20 MiB of CUDA, about a second), not a measurement of this job. max_wall_seconds is the default timeout of the PR watcher."
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/t4_checkpoints/jepa_seclm_p0_proxy_ker_v0/"
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/receipts/"
+    dependencies:
+      - "SocrateAI-Scientific-CryptoShield PR #58 merged (unified v3+v4 272-candidate split-isolated shards + prereg/JEPA-SECLM-T4-01.json)"
+      - "AgoraSwarmHermes seclm T4 PR merged into watcher checkout"
+    kill_criterion: "Not a pass if P0 leakage >= 1e-5, if free T4 VRAM drops below 4,300 MiB, or if the job ran without CUDA (LL-42-e)."
+    note: "Reads train rows only (68 SFT + 136 DPO pairs). It measures no AUROC, so it is no evidence for or against H2 or H3 of JEPA-SECLM-T4-01. The 7B DPO training that H2 describes is not implemented in this repository."
+
+  - workload_id: "seclm-p1-cpu-native-scorer"
+    priority: "P1"
+    status: "READY"
+    owner_approval_required: false
+    requires_gpu: false
+    hardware_class: "cpu_only"
+    requires_gpu_lease: false
+    bf16_enabled: false
+    precision: "stdlib_fp64_p0_cpu"
+    start_free_vram_mib: 0
+    peak_vram_mib: 0
+    floor_4300_mib_compliant: true
+    min_observed_free_vram_mib: 15360
+    max_wall_seconds: 60
+    disk_gb_estimate: 1
+    goal_ids: ["G0", "G1", "G2"]
+    entrypoint: "socrate-crypto jepa-sec --eval-heldout --backend cpu-native --format md"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/receipts/"
+    dependencies:
+      - "SocrateAI-Scientific-CryptoShield PR #58 (zero external packages, immediate CPU inference)"
+    kill_criterion: "Reject if held-out AUROC < 0.68, NC2 shuffled-label AUROC > 0.60, or P0 length-orthogonality residual >= 1e-12."
+    note: "Already verified on CPU at 0.7026 held-out AUROC (+0.1529 vs length baseline 0.5497, NC2 0.5495, 0 MiB VRAM, < 20 MiB RAM)."
+
+  - workload_id: "seclm-p2-gguf-q4km-cpu-ollama"
+    priority: "P2"
+    status: "NOT_READY"
+    owner_approval_required: false
+    requires_gpu: false
+    hardware_class: "cpu_only"
+    requires_gpu_lease: false
+    bf16_enabled: false
+    precision: "gguf_q4_k_m_cpu_num_gpu_0"
+    start_free_vram_mib: 0
+    peak_vram_mib: 0
+    floor_4300_mib_compliant: true
+    min_observed_free_vram_mib: 15360
+    max_wall_seconds: 1800
+    disk_gb_estimate: 5
+    goal_ids: ["G0", "G1", "G4"]
+    entrypoint: "bash scripts/deploy_jepa_seclm_cpu.sh --mode ollama --model hivemind-jepa-seclm:v4"
+    writes_to:
+      - "/mnt/disks/disk-socrateai-local-1/hivemind_lean4_jepa/gguf_jepa_x_v2/"
+      - "/mnt/disks/disk-socrateai-local-1/agora_control/nightly/receipts/"
+    dependencies:
+      - "a 7B seclm adapter (H2 of JEPA-SECLM-T4-01) trained and promoted by an independent V2 verifier; that training is not implemented in this repository"
+      - "CPU GGUF Q4_K_M export via HiveMind/scripts/deploy_jepa_x_hivemind_inference.py (CUDA_VISIBLE_DEVICES='')"
+    kill_criterion: "Reject if Q4_K_M CPU held-out AUROC drops > 0.03 below FP16 T4 adapter or allocates > 0 MiB GPU VRAM."
+    note: "Runs strictly loopback-only (127.0.0.1:11434) with OLLAMA_NUM_GPU=0, options.num_gpu=0, keep_alive=0; falls back cleanly to hivemind-jepa-seclm:v2 or cpu-native."

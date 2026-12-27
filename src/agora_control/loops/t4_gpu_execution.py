@@ -62,12 +62,12 @@ T4_RATCHET_NOT_EVALUATED = {
     "reason": "t4-exec runs no held-out evaluation: no pass rate, shuffled control, RankMe or AUROC is measured.",
 }
 # Admission threshold per job family (free MiB before the job starts); the plan and the PR watcher both use it
-T4_JOB_REQUIRED_FREE_MIB: dict[str, int] = {"jepa_x": 5800, "gwaya": 6200, "gwen": 7800, "quantumlm": 7800, "biolm": 7800}
+T4_JOB_REQUIRED_FREE_MIB: dict[str, int] = {"jepa_x": 5800, "gwaya": 6200, "gwen": 7800, "quantumlm": 7800, "biolm": 7800, "seclm": 7800}
 T4_DEVICE_NAME_MARKER = "Tesla T4"
 CUDA_BACKEND_PREFIX = "pytorch_cuda"
 CPU_FALLBACK_BACKEND = "cpu_exact_p0_fallback"
 
-GpuJobTarget = Literal["all", "jepa_x", "gwaya", "gwen", "quantumlm", "biolm"]
+GpuJobTarget = Literal["all", "jepa_x", "gwaya", "gwen", "quantumlm", "biolm", "seclm"]
 
 
 @dataclass(frozen=True)
@@ -95,12 +95,12 @@ class T4TrainingJobSpec:
     """
 
     job_id: str
-    target_family: Literal["jepa_x", "gwaya", "gwen", "quantumlm", "biolm"]
+    target_family: Literal["jepa_x", "gwaya", "gwen", "quantumlm", "biolm", "seclm"]
     model_declared: str
     lora_rank: int
     lora_alpha: int
     quantization_declared: Literal["fp16_lora", "nf4_fp16_qlora"]
-    rl_objective: Literal["kernel_grpo", "cascade_dpo", "ker_v0_quantum_dpo", "ker_v0_biolm_dpo"]
+    rl_objective: Literal["kernel_grpo", "cascade_dpo", "ker_v0_quantum_dpo", "ker_v0_biolm_dpo", "ker_v0_seclm_dpo"]
     sft_dataset_path: str
     rl_dataset_path: str
     checkpoint_dir: str
@@ -400,12 +400,44 @@ def _discover_biolm_shards(oncology_repo: Path | None, dream_dir: Path) -> tuple
     return "", ""
 
 
+def _discover_seclm_shards(
+    crypto_repo: Path | None,
+    dream_dir: Path,
+    *,
+    search_default_hosts: bool = False,
+) -> tuple[str, str]:
+    """Locate split-isolated CryptoShield `JEPA-SecLM` train-only SFT/DPO shards when present."""
+    candidates: list[Path] = []
+    if crypto_repo is not None:
+        candidates.append(crypto_repo)
+    elif search_default_hosts:
+        candidates.extend(
+            [
+                Path("/mnt/disks/disk-socrateai-local-1/SocrateAI-Scientific-CryptoShield"),
+                Path.home() / "xdev" / "SocrateAI-Scientific-CryptoShield",
+                Path.home() / "SocrateAI-Scientific-CryptoShield",
+            ]
+        )
+    for root in candidates:
+        s_dir = root / "artifacts" / "jepa_seclm"
+        sft = s_dir / "lora_sft_seclm.jsonl"
+        dpo = s_dir / "rl_dpo_seclm_pairs.jsonl"
+        if sft.is_file():
+            return str(sft), str(dpo if dpo.is_file() else sft)
+    d_sft = dream_dir / "lora_sft_seclm.jsonl"
+    d_dpo = dream_dir / "rl_dpo_seclm_pairs.jsonl"
+    if d_sft.is_file():
+        return str(d_sft), str(d_dpo if d_dpo.is_file() else d_sft)
+    return "", ""
+
+
 def build_free_t4_execution_plan(
     *,
     paths: AgoraPaths,
     dream_dir: Path | None = None,
     quantum_repo: Path | None = None,
     oncology_repo: Path | None = None,
+    crypto_repo: Path | None = None,
     job_filter: GpuJobTarget = "all",
 ) -> list[T4TrainingJobSpec]:
     """Plan the P0 null-space proxy steps (one per job family); `model_declared` is not loaded by the job."""
@@ -496,6 +528,29 @@ def build_free_t4_execution_plan(
                 rl_dataset_path=b_rl or str(resolved_dream / "rl_dpo_biolm_pairs.jsonl"),
                 checkpoint_dir=str(ckpt_root / "jepa_biolm_p0_proxy_ker_v0"),
                 required_free_vram_mib=T4_JOB_REQUIRED_FREE_MIB["biolm"],
+                fp16=True,
+                bf16=False,
+            )
+        )
+    s_sft, s_rl = _discover_seclm_shards(
+        crypto_repo,
+        resolved_dream,
+        search_default_hosts=(job_filter == "seclm"),
+    )
+    if job_filter == "seclm" or crypto_repo is not None or bool(s_sft):
+        all_specs.append(
+            T4TrainingJobSpec(
+                job_id="dream-job-6-jepa-seclm-p0-proxy-ker-v0",
+                target_family="seclm",
+                model_declared="Qwen/Qwen2.5-Coder-7B-Instruct",
+                lora_rank=16,
+                lora_alpha=32,
+                quantization_declared="nf4_fp16_qlora",
+                rl_objective="ker_v0_seclm_dpo",
+                sft_dataset_path=s_sft or str(resolved_dream / "lora_sft_seclm.jsonl"),
+                rl_dataset_path=s_rl or str(resolved_dream / "rl_dpo_seclm_pairs.jsonl"),
+                checkpoint_dir=str(ckpt_root / "jepa_seclm_p0_proxy_ker_v0"),
+                required_free_vram_mib=T4_JOB_REQUIRED_FREE_MIB["seclm"],
                 fp16=True,
                 bf16=False,
             )
@@ -820,6 +875,7 @@ def execute_free_t4_training(
     dream_dir: Path | None = None,
     quantum_repo: Path | None = None,
     oncology_repo: Path | None = None,
+    crypto_repo: Path | None = None,
     job_filter: GpuJobTarget = "all",
     steps: int = 24,
     require_cuda: bool = True,
@@ -838,6 +894,7 @@ def execute_free_t4_training(
         dream_dir=dream_dir,
         quantum_repo=quantum_repo,
         oncology_repo=oncology_repo,
+        crypto_repo=crypto_repo,
         job_filter=job_filter,
     )
     if not specs:
