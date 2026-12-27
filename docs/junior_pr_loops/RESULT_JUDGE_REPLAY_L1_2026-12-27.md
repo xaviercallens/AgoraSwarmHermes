@@ -5,8 +5,8 @@ Receipt: [receipt_judge_replay_L1_2026-12-27.json](receipts/receipt_judge_replay
 
 ## Verdict: NOT_MET
 
-The judge does not rank the junior's real candidates usefully. **Its order is inverted: it prefers the failed ones**, because its
-score rises with the length of the change, and long changes fail more often. The DPO training changes nothing measurable: the
+The judge does not rank the junior's real candidates usefully. **Its order is inverted: it prefers the failed ones.** This
+is consistent with a score that rises with the length of the change, when long changes fail more often. The DPO training changes nothing measurable: the
 adapter ranks like the untrained base model.
 
 | arm (primary: 4,828 pairs scored by the same adapter) | AUROC | 95 % interval |
@@ -50,10 +50,17 @@ The instrument was right: the 12 stored benchmark items came back within 0.00003
 - By repository the judge gives 0.27 (HiveMind), 0.53 (LeanMaster), 0.00 (Oncology), 0.26 (QuantumComputing), 0.40 (rusty-SUNDIALS).
 - Without the two tasks that overlap the bio training data: 0.274.
 
+Two items that step 3 of section 5.1 of the protocol asks for, not listed in section 9 of the pre-registration:
+
+- `ok` rate of the reviewed candidates, no judge needed (main tasks of the export): `AGREED` 36 of 44, 82 % [68, 90];
+  `SINGLE` 25 of 55, 45 % [33, 58] (Wilson 95 %).
+- Reliability of the score at a threshold: **not measured**. No threshold is set, and the order is inverted.
+
 ## Post hoc, after the verdict (three readings, computed once from the receipt)
 
 - Inside each adapter the judge's score follows the completion length: rank correlation 0.61 (bio), 0.33 (Lean), 0.69 (quantum), 0.69
-  (Rust). This is the mechanism of the inversion.
+  (Rust). This is consistent with length driving the inversion; it does not prove it. Length also goes with the type of change: the
+  4 bio positives are all maintenance tasks, and the long completions include whole new test files.
 - The judge and the base model order the rows almost alike: rank correlation 0.93 to 0.94.
 - The difference *adapter − base*, used as the score, is no better: 0.309 [0.224, 0.402], and 0.434 [0.321, 0.574] at similar length.
 
@@ -63,6 +70,11 @@ The instrument was right: the 12 stored benchmark items came back within 0.00003
 - Not that the judge fails on its benchmark. There the candidates have equal length and at most 512 tokens; here 284 of 331 rows are longer.
 - Not that every way to show a change to the judge fails. One rendering was tested, without the shown files. Another one needs its own
   pre-registration and fresh draws.
+- The scored text holds unchanged context lines that the junior did not write, and in a short edit they are the larger part. Accepted
+  candidates are mostly short, so their score is partly a score of existing repository code. This limits what the result says about the
+  judge in general, not the verdict on the registered score.
+- Two thirds of the primary pairs (3,248 of 4,828) come from the quantum adapter, and 90 of its 141 rows are outside the quantum
+  repository. The inversion is not uniform: Lean gives 0.603 [0.387, 0.851], undecided.
 - Within a task, `AGREED`, `SINGLE`, held-out, single repositories: not decidable at these sizes, as registered.
 - Length is not a filter either: it mostly sees which task is hard. Inside a task it points the other way (0.37 to 0.40).
 
