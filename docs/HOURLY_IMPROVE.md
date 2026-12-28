@@ -51,7 +51,7 @@ with the label `agora:review` or with an `agora_task:` block in its body; anythi
 | Finding | What the coach does |
 |---|---|
 | structuring files (CI, deployment, dependencies and toolchains, agent rules, roadmap, licence, schemas, `.claude/`, `.agents/`) | no merge; asks for the owner's word; label `agora:changes-requested` |
-| more than 300 changed lines or 15 files | no merge; asks to split it |
+| more than 400 changed lines of code or 15 code files (data, receipts and documentation do not count) | no merge; asks to split it or to ask the owner |
 | a secret, or a machine path, home path or e-mail address added to a public repository | no merge; says where |
 | such a path in the description of a public repository | **replaces it** (the only text the coach edits) |
 | CI failed | no merge; names the failing checks |
@@ -62,7 +62,7 @@ with the label `agora:review` or with an `agora_task:` block in its body; anythi
 | otherwise | merges at the pinned head and posts what it checked |
 
 Every comment ends with the rules it applies (one concern per pull request, size limits, structuring files need the owner, no private text in a public repository, tests and green CI, a
-description that says what the diff does). One comment per head and verdict. AgoraSwarmHermes itself is **review-only** (the verifier does not merge changes to itself), and so are the
+description that says what the diff does). One comment per head and verdict, at most 5 new comments per pass. AgoraSwarmHermes itself is **review-only** (the verifier does not merge changes to itself), and so are the
 draft-only repositories; the coach coaches them but never merges. The coach does not read the meaning of a change: a pull request whose description is false but whose diff is small and green
 would be merged. That is the limit of a verifier without a model, and the reason why the size and structure rules are strict.
 

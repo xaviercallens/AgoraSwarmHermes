@@ -6,6 +6,7 @@ pull requests on GitHub.
 ## Unreleased
 
 ### Added
+- **Coach calibration** (after a dry run on 17 real pull requests): the size limit counts only lines of code (400 lines, 15 code files; data, receipts and documentation do not count), and one pass posts at most 5 new comments, the rest at the next passes.
 - **Coach for pull requests of other projects** (`agora_control/hourly_improve/coach.py`, run by `agora-ctl autonomy listen`): pull requests that ask for it (label `agora:review` or an
   `agora_task:` block) are verified; structuring or large ones are sent back with the rules (label `agora:changes-requested`), private paths in a public description are removed, a branch behind
   its base is updated, and small green ones are merged at the pinned head. AgoraSwarmHermes is review-only. Every decision of the loop, the listener and the coach goes, scrubbed, to the Redis
