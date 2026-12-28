@@ -52,6 +52,9 @@ def only(out: dict[str, Any]) -> dict[str, Any]:
     (view(files=[{"path": ".github/workflows/ci.yml"}]), DIFF, "structuring files"),
     (view(files=[{"path": "pyproject.toml"}, {"path": "src/a.py"}]), DIFF, "structuring files"),
     (view(files=[{"path": "AGENTS.md"}]), DIFF, "structuring files"),
+    (view(files=[{"path": "docs/E_JEPAX_SADL_INTACT_DEC29_PREREGISTRATION.md"}]), DIFF, "structuring files"),
+    (view(files=[{"path": "artifacts/experiments/PREREG_E_X.json"}]), DIFF, "structuring files"),
+    (view(files=[{"path": "docs/E_X4_AMENDMENT_S2.md"}]), DIFF, "structuring files"),
     (view(files=[{"path": "src/a.py", "additions": 390, "deletions": 20}]), DIFF, "too large"),
     (view(files=[{"path": f"src/f{i}.py"} for i in range(16)]), DIFF, "too large"),
     (view(), DIFF + f"+key = '{FAKE_KEY}'\n", "secret patterns"),
@@ -260,3 +263,7 @@ def test_a_dry_run_of_the_coach_leaves_the_pull_request_new_for_the_live_pass(tm
     assert deps.ledger.rows("coach") == [] and deps.memory_rows == [] and gh.called("pr", "comment") == []
     coach.coach_once(deps, policy())
     assert len(gh.called("pr", "comment")) == 1
+
+
+def test_code_named_protocol_is_not_a_pre_registration() -> None:
+    assert not coach.STRUCTURAL.search("src/amcp/protocol.py") and coach.STRUCTURAL.search("docs/E_X_PROTOCOL.md")

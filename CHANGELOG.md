@@ -6,6 +6,7 @@ pull requests on GitHub.
 ## Unreleased
 
 ### Added
+- **Pre-registrations are structuring for the coach**: a file whose name says pre-registration, protocol or amendment (or a `prereg/` folder) needs the owner's word; on 28 Dec the coach merged HiveMind #1288, a pre-registration, because documentation does not count in the size rule.
 - **Fixes after the first live passes**: a dry run of the listener or the coach no longer writes decisions (the first dry run had filled the ledger with 17 rows the live coach would have taken as done); `agora-ctl autonomy void` retracts rows without erasing them; dry-run attempts use no tries; a file where the junior failed twice is skipped for a week; checks that GitHub never started for a billing reason count as no CI, so the coach's own checks apply.
 - **Coach calibration** (after a dry run on 17 real pull requests): the size limit counts only lines of code (400 lines, 15 code files; data, receipts and documentation do not count), and one pass posts at most 5 new comments, the rest at the next passes.
 - **Coach for pull requests of other projects** (`agora_control/hourly_improve/coach.py`, run by `agora-ctl autonomy listen`): pull requests that ask for it (label `agora:review` or an
