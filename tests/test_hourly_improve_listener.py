@@ -386,5 +386,5 @@ def test_checks_that_github_never_started_for_billing_count_as_no_ci(tmp_path: P
     gh.routes[("api",)] = (0, '["Process completed with exit code 1."]', "")
     assert listener.effective_ci(deps, "o/r", rollup) == "failed"
     assert listener.effective_ci(deps, "o/r", [{"status": "COMPLETED", "conclusion": "FAILURE"}]) == "failed"  # no job link: a real failure
-    assert listener.effective_ci(deps, "o/r", rollup * 6) == "failed"
+    assert listener.effective_ci(deps, "o/r", rollup * 7) == "none" and listener.effective_ci(deps, "o/r", rollup * 13) == "failed"
     assert listener.effective_ci(deps, "o/r", []) == "none"
