@@ -401,14 +401,73 @@ agora_task:
     assert p_sum["target_metric_honest"]["vram_mib_allocated"] == 0
 
 
+def test_runux_kv_client_cas_nonce_retry_on_multi_agent_contention(tmp_path: Path) -> None:
+    """CI-portable test covering RunuxKvClient._execute_signed CAS retry & cross-process clock leap."""
+    import socket as _socket
+    import threading as _threading
+    from agora_control.second_brain.version_c import RunuxCapabilityError, RunuxKvClient
+
+    sock_path = tmp_path / "cas_retry.sock"
+    srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(8)
+    srv.settimeout(0.2)
+    stop_flag = _threading.Event()
+    state = {"puts": 0, "reject_until": 3}
+
+    def _serve() -> None:
+        while not stop_flag.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            with conn:
+                line = conn.recv(65536).decode("utf-8").strip()
+                if line == "PING":
+                    resp = f"OK PONG {SPEC_SHA} 10"
+                elif line.startswith("PUT "):
+                    state["puts"] += 1
+                    sent_nonce = int(line.split()[1])
+                    if state["puts"] <= state["reject_until"]:
+                        resp = f"ERR REPLAY_NONCE_REJECTED:{sent_nonce}_le_{sent_nonce + 2}"
+                    else:
+                        resp = f"OK {sent_nonce}"
+                else:
+                    resp = "ERR UNKNOWN"
+                conn.sendall((resp + "\n").encode("utf-8"))
+
+    t = _threading.Thread(target=_serve, daemon=True)
+    t.start()
+    try:
+        cli = RunuxKvClient(sock_path, b"cas-retry-cap-key", SPEC_SHA)
+        accepted_nonce = cli.put(b"k:retry", b"v:ok")
+        assert state["puts"] == 4  # 3 collisions (attempt 0, 1, 2 -> clock leap) + 1 accepted!
+        assert accepted_nonce > 10
+
+        # Exhausted retries fail closed cleanly
+        state["puts"] = 0
+        state["reject_until"] = 100
+        with pytest.raises(RunuxCapabilityError, match="REPLAY_NONCE_REJECTED"):
+            cli._execute_signed(lambda n: f"PUT {n} {SPEC_SHA} 00000000 00 6b 76", max_retries=3)
+    finally:
+        stop_flag.set()
+        t.join(timeout=2)
+        srv.close()
+
+
 def test_live_three_way_python_ash_rust_runux_kv_and_private_cabi_core(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Live 3-way end-to-end test: Python ASH <-> Rust runux-brain-kv (rusty-leveldb) <-> Private libattention_matter_core.so."""
-    kv_bin = Path(os.environ.get("RUNUX_BRAIN_KV_BIN", "/home/antigravity/xaviercallens/rusty-leveldb/target/release/runux-brain-kv"))
-    core_so = Path(os.environ.get("AGORA_ATTENTION_CORE_LIB", "/home/antigravity/xaviercallens/runux-ai-runtime/target/release/libattention_matter_core.so"))
+    default_kv = REPO_ROOT.parent / "rusty-leveldb" / "target" / "release" / "runux-brain-kv"
+    default_so = REPO_ROOT.parent / "runux-ai-runtime" / "target" / "release" / "libattention_matter_core.so"
+    kv_bin = Path(os.environ.get("RUNUX_BRAIN_KV_BIN", str(default_kv)))
+    core_so = Path(os.environ.get("AGORA_ATTENTION_CORE_LIB", str(default_so)))
     if not (kv_bin.is_file() and core_so.is_file()):
         pytest.skip("Optional compiled sibling binaries (runux-brain-kv / private libattention_matter_core.so) not present on CI")
+
+    from concurrent.futures import ThreadPoolExecutor
+    from agora_control.second_brain.version_c import RunuxKvClient
 
     _VERSION_C_RUNTIMES.clear()
     ctrl = tmp_path / "ctrl"
@@ -416,34 +475,47 @@ def test_live_three_way_python_ash_rust_runux_kv_and_private_cabi_core(
     (ctrl / "repo").symlink_to(REPO_ROOT)
     paths = AgoraPaths.resolve(control_root=ctrl)
 
-    # Probe real compiled private Rust .so
+    # Probe real compiled private Rust .so + raw C-ABI null-pointer safety check
     probed = probe_protected_core(core_so)
     assert probed["available"] is True
     assert probed["abi_version"] == "2.0.1"
     assert probed["info"]["feature_count"] == 14
     assert probed["info"]["solver"] == "14f_alibi_mckp_v2"
 
+    raw_lib = ctypes.CDLL(str(core_so))
+    raw_lib.am_core_assemble_json.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    raw_lib.am_core_assemble_json.restype = ctypes.c_int32
+    written_sz = ctypes.c_size_t(0)
+    out_buf = ctypes.create_string_buffer(256)
+    assert raw_lib.am_core_assemble_json(None, 8, out_buf, 256, ctypes.byref(written_sz)) == -1
+    assert raw_lib.am_core_assemble_json(b"\xff\xfe", 2, out_buf, 256, ctypes.byref(written_sz)) == AM_ERR_INVALID_JSON
+
     # Spawn live Rust runux-brain-kv daemon bound to active Lean 4 certificate SHA-256
     active_sha = json.loads((REPO_ROOT / "lean4" / "AGORA_SPEC_CERTIFICATE.json").read_text(encoding="utf-8"))["certificate_sha256"]
     db_dir = tmp_path / "leveldb"
     sock_path = tmp_path / "runux-brain-kv.sock"
     key_file = tmp_path / "cap.key"
-    key_file.write_bytes(b"live-three-way-test-capability-key-32b")
+    cap_key = b"live-three-way-test-capability-key-32b"
+    key_file.write_bytes(cap_key)
     key_file.chmod(0o600)
 
-    proc = subprocess.Popen(
-        [str(kv_bin), "--db", str(db_dir), "--socket", str(sock_path), "--spec-sha256", active_sha, "--cap-key-file", str(key_file)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
-    )
-    try:
+    def _spawn() -> subprocess.Popen[bytes]:
+        if sock_path.exists():
+            sock_path.unlink()
+        p = subprocess.Popen(
+            [str(kv_bin), "--db", str(db_dir), "--socket", str(sock_path), "--spec-sha256", active_sha, "--cap-key-file", str(key_file)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        )
         for _ in range(100):
             if sock_path.exists():
-                break
+                return p
             time.sleep(0.02)
-        assert sock_path.exists(), f"runux-brain-kv failed to bind socket: {proc.stderr.read() if proc.stderr else ''}"
+        raise AssertionError(f"runux-brain-kv failed to bind socket: {p.stderr.read() if p.stderr else ''}")
 
+    proc = _spawn()
+    try:
         monkeypatch.setenv("AGORA_RUNUX_KV_SOCKET", str(sock_path))
         monkeypatch.setenv("RUNUX_KV_CAP_KEY_FILE", str(key_file))
         monkeypatch.setenv("AGORA_ATTENTION_CORE_LIB", str(core_so))
@@ -457,7 +529,7 @@ def test_live_three_way_python_ash_rust_runux_kv_and_private_cabi_core(
         assert st["attention_core"]["available"] is True
         assert st["vram_budget"]["vram_mib_allocated"] == 0
 
-        # 2. Live CE-1 & CE-2 benchmark on 200 candidates through compiled Rust .so
+        # 2. Live CE-1 & CE-2 benchmark across all 6 ContextModes on 200 candidates through compiled Rust .so
         cands = [
             ContextCandidate(
                 ref_id="ep:tierA",
@@ -481,29 +553,29 @@ def test_live_three_way_python_ash_rust_runux_kv_and_private_cabi_core(
             for i in range(199)
         ]
         live_adapter = AttentionMatterAdapter(core_lib_path=core_so)
-        res = live_adapter.assemble(
-            query="AsimovElenchusSpec Lean 4 theorem",
-            lane0_invariants=["AGENTS.md: Producer != Verifier"],
-            candidates=cands,
-            mode=ContextMode.LEAN_PROVER,
-            target_num_ctx=1500,
-            headroom_tokens=256,
-            now_ts=1000,
-        )
-        assert res.engine_backend == "protected_core_cabi"
-        assert res.used_tokens <= 1500
-        assert res.latency_ms < 50.0  # Typical < 5ms in release LTO Rust
-        assert len(res.omitted_refs) > 100
-        assert any("Producer != Verifier" in b for b in res.stable_prefix)
-        stm_turns = [int(b.split("Turn ")[1].split()[0]) for b in res.stm_blocks if "Turn " in b]
-        assert stm_turns == sorted(stm_turns)
+        for mode in ContextMode:
+            res = live_adapter.assemble(
+                query="AsimovElenchusSpec Lean 4 theorem",
+                lane0_invariants=["AGENTS.md: Producer != Verifier"],
+                candidates=cands,
+                mode=mode,
+                target_num_ctx=1500,
+                headroom_tokens=256,
+                now_ts=1000,
+            )
+            assert res.engine_backend == "protected_core_cabi"
+            assert res.used_tokens <= 1500
+            assert res.latency_ms < 50.0
+            assert len(res.omitted_refs) > 100
+            assert any("Producer != Verifier" in b for b in res.stable_prefix)
+            stm_turns = [int(b.split("Turn ")[1].split()[0]) for b in res.stm_blocks if "Turn " in b]
+            assert stm_turns == sorted(stm_turns)
 
         # 3. Live SSRL-1.0 gate directly enforced inside compiled Rust .so
         saas_bad = AttentionMatterAdapter(
             core_lib_path=core_so,
             license_guard=IpLicenseGuard(usage_class=UsageClass.HOSTED_SERVICE_OR_SAAS, commercial_license_token="BAD"),
         )
-        # Python guard allows non-empty string, but Rust core enforces SSRL1-COMM-* prefix & length!
         with pytest.raises(PermissionError, match="SSRL_1_0_CORE_LICENSE_DENIED"):
             saas_bad.assemble(query="test", lane0_invariants=["AGENTS.md"], candidates=cands[:2], now_ts=1000)
 
@@ -516,7 +588,27 @@ def test_live_three_way_python_ash_rust_runux_kv_and_private_cabi_core(
         )
         assert saas_ok.assemble(query="test", lane0_invariants=["AGENTS.md"], candidates=cands[:2], now_ts=1000).engine_backend == "protected_core_cabi"
 
-        # 4. Live 3-way `agora-ctl brain` CLI over BOTH Rust runux-brain-kv AND Rust libattention_matter_core.so
+        # 4. Concurrent multi-client storm + abrupt SIGKILL crash & WAL durability recovery
+        def _put_worker(wid: int) -> None:
+            c = RunuxKvClient(sock_path, cap_key, active_sha)
+            for j in range(10):
+                c.put(f"storm:w{wid}:{j:02d}".encode(), f"v{wid}-{j}".encode())
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(_put_worker, range(6)))
+
+        kv_check = RunuxKvClient(sock_path, cap_key, active_sha)
+        assert len(kv_check.scan_prefix(b"storm:", limit=100)) == 60
+        kv_check.flush()
+
+        # Abrupt SIGKILL crash -> restart broker -> verify all 60 keys survive WAL replay
+        proc.kill()
+        proc.wait(timeout=5)
+        proc = _spawn()
+        kv_recovered = RunuxKvClient(sock_path, cap_key, active_sha)
+        assert len(kv_recovered.scan_prefix(b"storm:", limit=100)) == 60
+
+        # 5. Live 3-way `agora-ctl brain` CLI over BOTH Rust runux-brain-kv AND Rust libattention_matter_core.so
         _VERSION_C_RUNTIMES.clear()
         assert cli_main([
             "--control-root", str(ctrl), "brain", "mutate",
@@ -535,9 +627,10 @@ def test_live_three_way_python_ash_rust_runux_kv_and_private_cabi_core(
         assert cli_asm["used_tokens"] <= 2048
         assert any(r["ref_id"] == "receipt:live_e1" for r in cli_asm["selected_refs"])
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
