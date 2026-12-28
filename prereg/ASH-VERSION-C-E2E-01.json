@@ -1,0 +1,67 @@
+{
+  "id": "ASH-VERSION-C-E2E-01",
+  "title": "Version C Light Sovereign 4-Plane Memory, RunuX/rusty-leveldb UDS Broker & Private AttentionMatter v2 C-ABI Verification",
+  "date_utc": "2026-12-28",
+  "scope": "Verify CE-1..CE-5 end-to-end across Python ASH Control Center, Rust runux-brain-kv (rusty-leveldb), private Rust libattention_matter_core.so (SSRL-1.0), and Lean 4 MemoryContextVersionC.lean (Tier A discrete kernel model).",
+  "hypotheses": [
+    {
+      "id": "CE-1",
+      "claim": "Context assembly latency stays <= 15 ms CPU on 200 candidates in release protected_core_cabi mode with 0 MiB GPU VRAM allocated."
+    },
+    {
+      "id": "CE-2",
+      "claim": "Multi-resolution MCKP assembly achieves >= 45% token reduction vs raw concatenation while preserving 100% of Voie 0 governance invariants, Prefix-Cache stability, and chronological STM order."
+    },
+    {
+      "id": "CE-3",
+      "claim": "Cross-agent handoff and AccessPolicyV2 enforce Producer != Verifier, non-expired grants, secret scrubbing, and SSRL-1.0 commercial usage gating fail-closed."
+    },
+    {
+      "id": "CE-4",
+      "claim": "Multi-language CodeNib manifest indexes Python, Rust, and Lean 4 with L1 <= L2 <= L3 size monotonicity and Light PPR relevance propagation."
+    },
+    {
+      "id": "CE-5",
+      "claim": "Single-writer runux-brain-kv UDS (0600) serves concurrent multi-agent reads/writes without LevelDB fs2 lock errors while rejecting replay nonces, forged HMACs, spec digest mismatches, and corrupted CRC32C frames."
+    }
+  ],
+  "negative_controls": [
+    {
+      "id": "NC-1",
+      "description": "Replay nonce and forged HMAC frames sent to runux-brain-kv must be rejected fail-closed."
+    },
+    {
+      "id": "NC-2",
+      "description": "Tier A/B memory records without a cryptographic receipt_sha256, superseded records, anchor holdouts, and secret tokens must be excluded."
+    },
+    {
+      "id": "NC-3",
+      "description": "Hosted SaaS or large-enterprise usage_class without a valid SSRL1-COMM-* token must be rejected with PermissionError / AM_ERR_LICENSE_DENIED (-3)."
+    },
+    {
+      "id": "NC-4",
+      "description": "Producer requesting its own producer_to_verifier handoff packet or requesting expired grants must fail closed."
+    }
+  ],
+  "kill_criteria": [
+    {
+      "id": "KC-1",
+      "threshold": "Any live GPU VRAM allocation > 0 MiB by runux-brain-kv or attention_matter_core, or any mutation under /opt/hivemind/t4/."
+    },
+    {
+      "id": "KC-2",
+      "threshold": "Any secret leak, unreceipted Tier A/B admission, Voie 0 pruning, or budget overflow beyond target_num_ctx."
+    },
+    {
+      "id": "KC-3",
+      "threshold": "Any leakage of proprietary attention_matter_core Rust source into public AgoraSwarmHermes or HiveMind repositories."
+    }
+  ],
+  "target_metric_honest": {
+    "vram_mib_allocated": 0,
+    "pytest_coverage_min_pct": 95.0,
+    "lean4_sorry_count": 0,
+    "lean4_classical_choice_in_version_c_theorems": 0,
+    "elenchus_gate_findings": 0
+  }
+}

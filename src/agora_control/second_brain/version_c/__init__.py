@@ -11,6 +11,7 @@ from agora_control.second_brain.version_c.attention_adapter import (
     FeedbackLedgerV2,
     IpLicenseGuard,
     UsageClass,
+    probe_protected_core,
 )
 from agora_control.second_brain.version_c.code_manifest import (
     CodeManifestEngine,
@@ -33,6 +34,7 @@ from agora_control.second_brain.version_c.runux_kv_client import (
     crc32c_hex,
     resolve_active_spec_sha256,
 )
+from agora_control.second_brain.version_c.service import inspect_version_c_service
 
 __all__ = [
     "AccessGrant",
@@ -58,6 +60,8 @@ __all__ = [
     "extract_lean4_symbols",
     "extract_python_symbols",
     "extract_rust_symbols",
+    "inspect_version_c_service",
+    "probe_protected_core",
     "resolve_active_spec_sha256",
     "run_light_ppr",
 ]

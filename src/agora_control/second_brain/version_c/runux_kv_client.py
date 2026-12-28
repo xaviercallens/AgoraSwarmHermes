@@ -16,6 +16,8 @@ import json
 from pathlib import Path
 import socket
 import threading
+import time
+from typing import Any
 
 
 class RunuxCapabilityError(PermissionError):
@@ -73,6 +75,20 @@ def resolve_active_spec_sha256(lean4_dir: Path) -> str:
     return hashlib.sha256(b"agora-version-c-default-spec").hexdigest()
 
 
+_SOCKET_LOCKS_GUARD = threading.Lock()
+_SOCKET_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_socket_lock(socket_path: Path) -> threading.Lock:
+    key = str(socket_path.expanduser())
+    with _SOCKET_LOCKS_GUARD:
+        lock = _SOCKET_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SOCKET_LOCKS[key] = lock
+        return lock
+
+
 class RunuxKvClient:
     """Unix Domain Socket client for the Rust `runux-brain-kv` single-writer `rusty-leveldb` daemon."""
 
@@ -92,13 +108,38 @@ class RunuxKvClient:
         self._cap_key = cap_key
         self.spec_sha256 = spec_sha256
         self._timeout_s = timeout_s
-        self._lock = threading.Lock()
+        self._lock = _get_socket_lock(self.socket_path)
         self._nonce = 0
 
     def _next_nonce(self) -> int:
-        _spec, server_last = self.ping()
-        self._nonce = max(self._nonce, server_last) + 1
+        if self._nonce == 0:
+            _spec, server_last = self.ping()
+            self._nonce = server_last + 1
+        else:
+            self._nonce += 1
         return self._nonce
+
+    def _execute_signed(self, build_frame: Any, *, max_retries: int = 64) -> int:
+        """Sign and transmit a mutating frame, re-signing with a strictly higher nonce on multi-agent contention."""
+        with self._lock:
+            for attempt in range(max_retries):
+                nonce = self._next_nonce()
+                try:
+                    self._rpc(build_frame(nonce))
+                    return nonce
+                except RunuxCapabilityError as exc:
+                    msg = str(exc)
+                    if not msg.startswith("ERR REPLAY_NONCE_REJECTED:") or attempt + 1 >= max_retries:
+                        raise
+                    tail = msg.split("_le_", 1)[-1].split()[0]
+                    srv_last = int(tail) if tail.isdigit() else self.ping()[1]
+                    if attempt >= 2:
+                        # Cross-process contention leap using monotonic 100ns epoch clock (fits safely in u64)
+                        self._nonce = max(self._nonce, srv_last, time.time_ns() // 100)
+                        time.sleep(0.0001 * ((hash((id(self), attempt, time.perf_counter_ns())) & 0x7) + 1))
+                    else:
+                        self._nonce = max(self._nonce, srv_last)
+            raise RunuxCapabilityError("ERR REPLAY_NONCE_RETRY_EXHAUSTED")
 
     def _rpc(self, line: str) -> str:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -140,51 +181,54 @@ class RunuxKvClient:
         return out
 
     def put(self, key: bytes, value: bytes) -> int:
-        with self._lock:
-            nonce = self._next_nonce()
-            payload = key + b"\xff" + value
-            crc_h = crc32c_hex(payload)
-            kh, vh = key.hex(), value.hex()
+        payload = key + b"\xff" + value
+        crc_h = crc32c_hex(payload)
+        kh, vh = key.hex(), value.hex()
+
+        def _frame(nonce: int) -> str:
             mac = compute_capability_hmac(self._cap_key, "PUT", nonce, self.spec_sha256, crc_h, f"{kh}|{vh}")
-            self._rpc(f"PUT {nonce} {self.spec_sha256} {crc_h} {mac} {kh} {vh}")
-            return nonce
+            return f"PUT {nonce} {self.spec_sha256} {crc_h} {mac} {kh} {vh}"
+
+        return self._execute_signed(_frame)
 
     def delete(self, key: bytes) -> int:
-        with self._lock:
-            nonce = self._next_nonce()
-            crc_h = crc32c_hex(key)
-            kh = key.hex()
+        crc_h = crc32c_hex(key)
+        kh = key.hex()
+
+        def _frame(nonce: int) -> str:
             mac = compute_capability_hmac(self._cap_key, "DEL", nonce, self.spec_sha256, crc_h, kh)
-            self._rpc(f"DEL {nonce} {self.spec_sha256} {crc_h} {mac} {kh}")
-            return nonce
+            return f"DEL {nonce} {self.spec_sha256} {crc_h} {mac} {kh}"
+
+        return self._execute_signed(_frame)
 
     def write_batch(self, ops: list[tuple[str, bytes, bytes | None]]) -> int:
         """Atomically commit a batch of `("put", k, v)` / `("del", k, None)` operations."""
-        with self._lock:
-            nonce = self._next_nonce()
-            payload_parts: list[bytes] = []
-            wire_items: list[str] = []
-            for op, k, v in ops:
-                if op == "put":
-                    val = v or b""
-                    payload_parts.extend([b"P", k, b"\xff", val])
-                    wire_items.append(f"P:{k.hex()}:{val.hex()}")
-                elif op == "del":
-                    payload_parts.extend([b"D", k, b"\xff"])
-                    wire_items.append(f"D:{k.hex()}")
-                else:
-                    raise ValueError(f"Unsupported batch op: {op}")
-            crc_h = crc32c_hex(b"".join(payload_parts))
-            canonical_payload = ";".join(wire_items)
+        payload_parts: list[bytes] = []
+        wire_items: list[str] = []
+        for op, k, v in ops:
+            if op == "put":
+                val = v or b""
+                payload_parts.extend([b"P", k, b"\xff", val])
+                wire_items.append(f"P:{k.hex()}:{val.hex()}")
+            elif op == "del":
+                payload_parts.extend([b"D", k, b"\xff"])
+                wire_items.append(f"D:{k.hex()}")
+            else:
+                raise ValueError(f"Unsupported batch op: {op}")
+        crc_h = crc32c_hex(b"".join(payload_parts))
+        canonical_payload = ";".join(wire_items)
+        items_str = " ".join(wire_items)
+
+        def _frame(nonce: int) -> str:
             mac = compute_capability_hmac(
                 self._cap_key, "BATCH", nonce, self.spec_sha256, crc_h, canonical_payload
             )
-            items_str = " ".join(wire_items)
             frame = f"BATCH {nonce} {self.spec_sha256} {crc_h} {mac} {len(wire_items)}"
             if items_str:
                 frame = f"{frame} {items_str}"
-            self._rpc(frame)
-            return nonce
+            return frame
+
+        return self._execute_signed(_frame)
 
     def open_snapshot(self) -> int:
         resp = self._rpc("SNAP_OPEN")
@@ -203,13 +247,15 @@ class RunuxKvClient:
         self._rpc("FLUSH")
 
     def shutdown(self) -> None:
-        with self._lock:
-            nonce = self._next_nonce()
-            crc_h = crc32c_hex(b"SHUTDOWN")
+        crc_h = crc32c_hex(b"SHUTDOWN")
+
+        def _frame(nonce: int) -> str:
             mac = compute_capability_hmac(
                 self._cap_key, "SHUTDOWN", nonce, self.spec_sha256, crc_h, "SHUTDOWN"
             )
-            self._rpc(f"SHUTDOWN {nonce} {self.spec_sha256} {mac}")
+            return f"SHUTDOWN {nonce} {self.spec_sha256} {mac}"
+
+        self._execute_signed(_frame)
 
 
 class InProcessRunuxKvStore:

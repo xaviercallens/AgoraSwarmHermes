@@ -40,8 +40,9 @@ from agora_control.loops.t4_gpu_execution import (
 )
 from agora_control.ratchet import run_ratchet
 from agora_control.routing import route_task
-from agora_control.second_brain.mcp_server import serve_stdio
+from agora_control.second_brain.mcp_server import dispatch_tool, serve_stdio
 from agora_control.second_brain.tri_store import compile_wiki_to_cypher
+from agora_control.second_brain.version_c.service import inspect_version_c_service
 from agora_control.second_brain.wiki_engine import ingest_page, lint_wiki, query_wiki, seal_raw_manifest
 
 
@@ -156,6 +157,49 @@ def main(argv: list[str] | None = None) -> int:
     p_egm.add_argument("--allow-cpu-dry-run", action="store_true", help="Allow CPU dry-run when no GPU is present")
 
     sub.add_parser("mcp", help="Start unified agora-brain-mcp JSON-RPC 2.0 stdio server")
+
+    p_brain = sub.add_parser("brain", help="Operate Version C 4-Plane Sovereign Memory, CodeNib, and AttentionMatter v2")
+    bsub = p_brain.add_subparsers(dest="brain_cmd", required=True)
+    b_stat = bsub.add_parser("status", help="Inspect RunuX/rusty-leveldb UDS broker, C-ABI core, Lean cert & 0 MiB VRAM")
+    b_stat.add_argument("--socket", type=Path, default=None, help="Override runux-brain-kv Unix socket path")
+    b_stat.add_argument("--key-file", type=Path, default=None, help="Override RUNUX_KV_CAP_KEY_FILE path")
+    b_stat.add_argument("--core-lib", type=Path, default=None, help="Override AGORA_ATTENTION_CORE_LIB path")
+
+    b_mut = bsub.add_parser("mutate", help="Add, supersede, forget, or undo a Version C memory record")
+    b_mut.add_argument("--op", choices=("add", "supersede", "forget", "undo"), required=True)
+    b_mut.add_argument("--plane", default="long_term")
+    b_mut.add_argument("--content", default="")
+    b_mut.add_argument("--record-id", default="")
+    b_mut.add_argument("--tier", default="X")
+    b_mut.add_argument("--receipt", default="")
+    b_mut.add_argument("--supersedes-id", default="")
+    b_mut.add_argument("--mutation-id", default="")
+
+    b_idx = bsub.add_parser("index", help="Index a Python, Rust, or Lean 4 file into CodeNib manifest")
+    b_idx.add_argument("file", type=Path)
+    b_idx.add_argument("--repo", default="AgoraSwarmHermes")
+
+    b_qry = bsub.add_parser("query", help="Query indexed Python/Rust/Lean 4 CodeNib symbols with Light PPR")
+    b_qry.add_argument("query")
+    b_qry.add_argument("--lang", default="all")
+    b_qry.add_argument("--level", choices=("L1", "L2", "L3"), default="L1")
+    b_qry.add_argument("--top-k", type=int, default=8)
+
+    b_asm = bsub.add_parser("assemble", help="Assemble Voie 0 + 4-plane Prefix-Cache context via AttentionMatterAdapter")
+    b_asm.add_argument("query")
+    b_asm.add_argument("--mode", default="SURGICAL")
+    b_asm.add_argument("--num-ctx", type=int, default=8192)
+    b_asm.add_argument("--min-tier", default="X")
+    b_asm.add_argument("--lane0", action="append", default=None)
+
+    b_ho = bsub.add_parser("handoff", help="Publish or fetch a signed cross-agent ContextHandoffPacket")
+    b_ho.add_argument("--action", choices=("publish", "fetch"), required=True)
+    b_ho.add_argument("--task-id", required=True)
+    b_ho.add_argument("--from-agent", default="producer")
+    b_ho.add_argument("--to-agent", default="verifier")
+    b_ho.add_argument("--requester-agent", default=None)
+    b_ho.add_argument("--role-boundary", default="producer_to_verifier")
+    b_ho.add_argument("--ttl", type=int, default=600)
 
     add_node_parser(sub)
 
@@ -364,6 +408,82 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "mcp":
         serve_stdio(paths=paths)
         return 0
+
+    if args.cmd == "brain":
+        if args.brain_cmd == "status":
+            rep_brain = inspect_version_c_service(
+                paths,
+                socket_path=args.socket,
+                cap_key_file=args.key_file,
+                core_lib_path=args.core_lib,
+            )
+            _print_json(rep_brain)
+            return 0 if rep_brain["ready_for_t4_coexistence"] else 1
+        if args.brain_cmd == "mutate":
+            out_mut = dispatch_tool(
+                "brain_memory_mutate",
+                {
+                    "op": args.op,
+                    "plane": args.plane,
+                    "content": args.content,
+                    "record_id": args.record_id,
+                    "epistemic_tier": args.tier,
+                    "receipt_sha256": args.receipt,
+                    "supersedes_id": args.supersedes_id,
+                    "mutation_id": args.mutation_id,
+                },
+                paths=paths,
+            )
+            _print_json(out_mut)
+            return 0 if out_mut.get("ok") else 1
+        if args.brain_cmd == "index":
+            out_idx = dispatch_tool(
+                "brain_code_manifest_query",
+                {"action": "index_file", "file": str(args.file), "repo": args.repo},
+                paths=paths,
+            )
+            _print_json(out_idx)
+            return 0
+        if args.brain_cmd == "query":
+            out_qry = dispatch_tool(
+                "brain_code_manifest_query",
+                {
+                    "action": "query",
+                    "query": args.query,
+                    "lang": args.lang,
+                    "level": args.level,
+                    "top_k": args.top_k,
+                },
+                paths=paths,
+            )
+            _print_json(out_qry)
+            return 0
+        if args.brain_cmd == "assemble":
+            asm_args: dict[str, object] = {
+                "query": args.query,
+                "mode": args.mode,
+                "target_num_ctx": args.num_ctx,
+                "min_tier": args.min_tier,
+            }
+            if args.lane0:
+                asm_args["lane0_invariants"] = list(args.lane0)
+            out_asm = dispatch_tool("brain_context_assemble", asm_args, paths=paths)
+            _print_json(out_asm)
+            return 0
+        if args.brain_cmd == "handoff":
+            ho_args: dict[str, object] = {
+                "action": args.action,
+                "task_id": args.task_id,
+                "from_agent": args.from_agent,
+                "to_agent": args.to_agent,
+                "role_boundary": args.role_boundary,
+                "ttl_seconds": args.ttl,
+            }
+            if args.requester_agent is not None:
+                ho_args["requester_agent"] = args.requester_agent
+            out_ho = dispatch_tool("brain_handoff", ho_args, paths=paths)
+            _print_json(out_ho)
+            return 0 if out_ho.get("ok") else 1
 
     if args.cmd == "node":
         return run_node(args)

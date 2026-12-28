@@ -10,6 +10,7 @@ IP Encapsulation Boundary (Theorem 7.17):
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 import hashlib
@@ -19,11 +20,89 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 
 from agora_control.scrubber import scan_secrets, scrub_text
 from agora_control.second_brain.version_c.ltm_hygiene import TIER_RANKS
 from agora_control.second_brain.version_c.runux_kv_client import InProcessRunuxKvStore, RunuxKvClient
+
+AM_OK: int = 0
+AM_ERR_INVALID_ARG: int = -1
+AM_ERR_INVALID_JSON: int = -2
+AM_ERR_LICENSE_DENIED: int = -3
+AM_ERR_BUFFER_TOO_SMALL: int = -4
+
+
+def _decode_abi_version(packed: int) -> str:
+    major = (packed >> 16) & 0xFFFF
+    minor = (packed >> 8) & 0xFF
+    patch = packed & 0xFF
+    return f"{major}.{minor}.{patch}"
+
+
+def probe_protected_core(
+    lib_path: str | Path | None = None,
+    *,
+    cdll_loader: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Probe the optional private `libattention_matter_core.so` C-ABI shared library safely."""
+    raw = str(lib_path).strip() if lib_path is not None else os.environ.get("AGORA_ATTENTION_CORE_LIB", "").strip()
+    if not raw:
+        return {
+            "available": False,
+            "backend": "open_baseline_fallback",
+            "path": "",
+            "abi_version": None,
+            "info": None,
+        }
+    p = Path(raw).expanduser()
+    if cdll_loader is None and not p.is_file():
+        return {
+            "available": False,
+            "backend": "open_baseline_fallback",
+            "path": str(p),
+            "abi_version": None,
+            "info": None,
+        }
+    loader = cdll_loader or ctypes.CDLL
+    try:
+        lib = loader(str(p))
+        ver_fn = lib.am_core_version
+        ver_fn.argtypes = []
+        ver_fn.restype = ctypes.c_uint32
+        packed = int(ver_fn())
+        info_doc: dict[str, Any] | None = None
+        if hasattr(lib, "am_core_abi_info"):
+            info_fn = lib.am_core_abi_info
+            info_fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+            info_fn.restype = ctypes.c_int32
+            cap = 512
+            buf = ctypes.create_string_buffer(cap)
+            written = ctypes.c_size_t(0)
+            rc = int(info_fn(buf, cap, ctypes.byref(written)))
+            if rc == AM_ERR_BUFFER_TOO_SMALL and written.value > 0:
+                cap = int(written.value) + 16
+                buf = ctypes.create_string_buffer(cap)
+                rc = int(info_fn(buf, cap, ctypes.byref(written)))
+            if rc == AM_OK and written.value > 0:
+                info_doc = json.loads(buf.raw[: int(written.value)].decode("utf-8"))
+        return {
+            "available": True,
+            "backend": "protected_core_cabi",
+            "path": str(p),
+            "abi_version": _decode_abi_version(packed),
+            "abi_version_packed": packed,
+            "info": info_doc,
+        }
+    except (OSError, AttributeError, ValueError, json.JSONDecodeError) as exc:
+        return {
+            "available": False,
+            "backend": "open_baseline_fallback",
+            "path": str(p),
+            "abi_version": None,
+            "info": None,
+            "error": str(exc),
+        }
 
 
 class ContextMode(str, Enum):
@@ -185,7 +264,7 @@ def _lexical_overlap(query: str, text: str) -> float:
 
 
 class AttentionMatterAdapter:
-    """Public IP-encapsulated context assembly adapter with open `BaselineWindowFallback`."""
+    """Public IP-encapsulated context assembly adapter with optional C-ABI protected core and open fallback."""
 
     def __init__(
         self,
@@ -193,16 +272,115 @@ class AttentionMatterAdapter:
         license_guard: IpLicenseGuard | None = None,
         feedback: FeedbackLedgerV2 | None = None,
         decay_factor: float = 0.95,
+        core_lib_path: str | Path | None = None,
+        cdll_loader: Callable[[str], Any] | None = None,
     ) -> None:
         self.license_guard = license_guard or IpLicenseGuard()
         self.feedback = feedback or FeedbackLedgerV2()
         self.decay_factor = decay_factor
-        self._core_lib_path = os.environ.get("AGORA_ATTENTION_CORE_LIB", "").strip()
+        raw_lib = (
+            str(core_lib_path).strip()
+            if core_lib_path is not None
+            else os.environ.get("AGORA_ATTENTION_CORE_LIB", "").strip()
+        )
+        self._core_lib_path = raw_lib
+        self._cdll_loader = cdll_loader
+        self._cached_lib: Any = None
+
+    def _load_core_lib(self) -> Any | None:
+        if self._cached_lib is not None:
+            return self._cached_lib
+        if not self._core_lib_path:
+            return None
+        if self._cdll_loader is None and not Path(self._core_lib_path).is_file():
+            return None
+        loader = self._cdll_loader or ctypes.CDLL
+        lib = loader(self._core_lib_path)
+        fn = lib.am_core_assemble_json
+        fn.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        fn.restype = ctypes.c_int32
+        self._cached_lib = lib
+        return lib
 
     def _detect_backend(self) -> str:
-        if self._core_lib_path and Path(self._core_lib_path).is_file():
+        if self._core_lib_path and (self._cdll_loader is not None or Path(self._core_lib_path).is_file()):
             return "protected_core_cabi"
         return "open_baseline_fallback"
+
+    def _assemble_via_protected_core(
+        self,
+        *,
+        lib: Any,
+        query: str,
+        query_history: list[str],
+        lane0_invariants: list[str],
+        candidates: list[ContextCandidate],
+        mode: ContextMode,
+        effective_budget: int,
+        headroom_tokens: int,
+        min_tier: str,
+        now_ts: int,
+        t0: float,
+    ) -> AssembledPromptResult:
+        payload = {
+            "license": {
+                "usage_class": self.license_guard.usage_class.value,
+                "cla_signed": self.license_guard.cla_signed,
+                "commercial_license_token": self.license_guard.commercial_license_token,
+                "public_repo_exposes_core_source": self.license_guard.public_repo_exposes_core_source,
+            },
+            "query": query,
+            "query_history": query_history,
+            "lane0_invariants": lane0_invariants,
+            "candidates": [asdict(c) for c in candidates],
+            "mode": mode.value,
+            "effective_budget": effective_budget,
+            "headroom_tokens": headroom_tokens,
+            "min_tier": min_tier,
+            "now_ts": now_ts,
+            "decay_factor": self.decay_factor,
+            "plane_weights": {
+                "short_term": self.feedback.weight_for("short_term"),
+                "long_term": self.feedback.weight_for("long_term"),
+                "semantic": self.feedback.weight_for("semantic"),
+                "epistemic": 1.0,
+            },
+        }
+        in_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        out_cap = max(8192, len(in_bytes) * 3)
+        out_buf = ctypes.create_string_buffer(out_cap)
+        out_written = ctypes.c_size_t(0)
+        rc = int(lib.am_core_assemble_json(in_bytes, len(in_bytes), out_buf, out_cap, ctypes.byref(out_written)))
+        if rc == AM_ERR_BUFFER_TOO_SMALL and out_written.value > 0:
+            out_cap = max(out_cap * 2, int(out_written.value) + 64)
+            out_buf = ctypes.create_string_buffer(out_cap)
+            rc = int(lib.am_core_assemble_json(in_bytes, len(in_bytes), out_buf, out_cap, ctypes.byref(out_written)))
+        if rc == AM_ERR_LICENSE_DENIED:
+            raise PermissionError("SSRL_1_0_CORE_LICENSE_DENIED")
+        if rc != AM_OK:
+            raise RuntimeError(f"AM_CORE_CABI_ERROR:{rc}")
+        data = json.loads(out_buf.raw[: int(out_written.value)].decode("utf-8"))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return AssembledPromptResult(
+            engine_backend="protected_core_cabi",
+            mode=str(data["mode"]),
+            effective_budget=int(data["effective_budget"]),
+            used_tokens=int(data["used_tokens"]),
+            headroom_tokens=int(data["headroom_tokens"]),
+            stable_prefix=list(data["stable_prefix"]),
+            dynamic_blocks=list(data["dynamic_blocks"]),
+            stm_blocks=list(data["stm_blocks"]),
+            selected_refs=list(data["selected_refs"]),
+            omitted_refs=list(data["omitted_refs"]),
+            rejected_count=int(data["rejected_count"]),
+            latency_ms=round(elapsed_ms, 3),
+        )
 
     def assemble(
         self,
@@ -228,6 +406,22 @@ class AttentionMatterAdapter:
         effective_budget = min(mode_budget, max(headroom_tokens, target_num_ctx))
         usable_budget = max(0, effective_budget - headroom_tokens)
         min_rank = TIER_RANKS.get(min_tier.upper(), 0)
+
+        core_lib = self._load_core_lib()
+        if core_lib is not None:
+            return self._assemble_via_protected_core(
+                lib=core_lib,
+                query=query,
+                query_history=list(query_history or []),
+                lane0_invariants=lane0_invariants,
+                candidates=candidates,
+                mode=mode,
+                effective_budget=effective_budget,
+                headroom_tokens=headroom_tokens,
+                min_tier=min_tier,
+                now_ts=ts,
+                t0=t0,
+            )
 
         # Segment 1a: Voie 0 pinned invariants (never pruned, anti-Governance Decay — Theorem 7.11)
         pinned_lane0 = [f"[LANE0_GOVERNANCE] {item}" for item in lane0_invariants if item.strip()]
