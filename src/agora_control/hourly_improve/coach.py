@@ -110,12 +110,12 @@ def decide(deps: Deps, policy: Policy, view: dict[str, Any], a: dict[str, Any], 
     age = _age_minutes(view["createdAt"], now)
     if ci == "pending":
         return "wait", ["CI is still running"]
-    if ci == "none" and age < policy.no_ci_grace_minutes:
+    if ci == "none" and age < policy.no_ci_grace_minutes and not policy.ignore_ci:
         return "wait", ["no CI reported yet"]
     if age < policy.cooldown_minutes:
         return "wait", [f"cool-down: {policy.cooldown_minutes - age:.0f} more minutes"]
     if ci == "none":
-        return "local_checks", ["no CI after the grace period: the coach runs the checks on its own copy"]
+        return "local_checks", ["GitHub CI not considered (owner's policy) or absent: the coach runs the checks on its own copy" if policy.ignore_ci else "no CI after the grace period: the coach runs the checks on its own copy"]
     return "merge", ["small, no structuring file, CI green"]
 
 
@@ -199,7 +199,7 @@ def coach_once(deps: Deps, policy: Policy, *, dry_run: bool = False, max_merges_
         info = json.loads(meta or "{}") if rc3 == 0 else {}
         public = not (isinstance(info, dict) and info.get("isPrivate"))  # unknown is treated as public, the stricter case
         a = assess(view, diff, public=public, home=deps.home)
-        ci = effective_ci(deps, nwo, view.get("statusCheckRollup") or [])
+        ci = effective_ci(deps, nwo, view.get("statusCheckRollup") or [], ignore=policy.ignore_ci)
         if a["body_leak"] and not dry_run:
             deps.gh("pr", "edit", str(number), "-R", nwo, "--body", clean_body(view.get("body") or "", deps.home))
             d["fixed"] = [f"a {a['body_leak']} removed from the description"]

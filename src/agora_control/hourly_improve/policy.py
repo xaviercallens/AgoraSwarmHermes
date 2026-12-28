@@ -21,7 +21,7 @@ DEFAULT_RULES = ("F541", "E703", "PIE790", "C408")
 ALLOWED = {
     "schema", "approved_by", "approved_at", "authorised_until", "owner", "excluded_repos", "draft_only_repos", "rules", "recent_repos",
     "max_repos_per_run", "max_prs_per_day", "max_open_prs", "max_prs_per_repo_per_day", "max_merges_per_day", "cooldown_minutes",
-    "no_ci_grace_minutes", "max_changed_lines", "model", "num_ctx", "draws", "ruff_bin", "ollama_url", "note", "dream_hours_utc", "review_only_repos",
+    "no_ci_grace_minutes", "max_changed_lines", "model", "num_ctx", "draws", "ruff_bin", "ollama_url", "note", "dream_hours_utc", "review_only_repos", "ignore_ci", "public_only",
 }
 # Frozen or special repositories, excluded unless the owner removes them from the list on purpose.
 DEFAULT_EXCLUDED = (
@@ -73,12 +73,21 @@ class Policy:
     ollama_url: str = "http://127.0.0.1:11434"
     dream_hours_utc: tuple[int, int] = (0, 5)  # the T4 is kept for the night retraining: no junior run in this window
     review_only_repos: tuple[str, ...] = ("xaviercallens/AgoraSwarmHermes",)
+    ignore_ci: bool = False  # owner, 28 Dec 2026: GitHub CI is not considered; the sandboxed checks of the listener and the coach decide
+    public_only: bool = False  # the hourly loop works on public repositories only
 
 
 def _int(doc: dict[str, Any], key: str, default: int, low: int, high: int) -> int:
     value = doc.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
         raise PolicyError(f"{key} must be an integer between {low} and {high}")
+    return value
+
+
+def _bool(doc: dict[str, Any], key: str) -> bool:
+    value = doc.get(key, False)
+    if not isinstance(value, bool):
+        raise PolicyError(f"{key} must be true or false")
     return value
 
 
@@ -135,7 +144,7 @@ def parse_policy(doc: Any, now: dt.datetime) -> Policy:
         cooldown_minutes=_int(doc, "cooldown_minutes", 30, 0, 1440), no_ci_grace_minutes=_int(doc, "no_ci_grace_minutes", 15, 0, 1440),
         max_changed_lines=_int(doc, "max_changed_lines", 20, 1, 100), model=model, num_ctx=_int(doc, "num_ctx", 8192, 2048, 32768),
         draws=_int(doc, "draws", 2, 1, 5), ruff_bin=str(doc.get("ruff_bin", "ruff")), ollama_url=ollama_url, dream_hours_utc=(dream[0], dream[1]),
-        review_only_repos=_repos(doc, "review_only_repos", ("xaviercallens/AgoraSwarmHermes",)),
+        review_only_repos=_repos(doc, "review_only_repos", ("xaviercallens/AgoraSwarmHermes",)), ignore_ci=_bool(doc, "ignore_ci"), public_only=_bool(doc, "public_only"),
     )
 
 
