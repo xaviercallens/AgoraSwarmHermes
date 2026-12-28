@@ -389,3 +389,10 @@ def test_checks_that_github_never_started_for_billing_count_as_no_ci(tmp_path: P
     gh.routes[("api",)] = (0, '["The job was not started because recent account payments have failed or your spending limit needs to be increased."]', "")
     assert listener.effective_ci(deps, "o/r", rollup * 7) == "none" and listener.effective_ci(deps, "o/r", rollup * 13) == "failed"
     assert listener.effective_ci(deps, "o/r", []) == "none"
+
+
+def test_when_the_policy_ignores_ci_a_red_ci_does_not_block_a_verified_pull_request(opened: tuple[Path, dict]) -> None:
+    root, row = opened
+    red = view_of(root, row, statusCheckRollup=[{"status": "COMPLETED", "conclusion": "FAILURE"}], createdAt="2026-12-28T13:00:00Z")
+    out, _, _ = listen(root, row, view=red, pol=policy(ignore_ci=True))
+    assert out["decisions"][0]["verdict"] == "merge" and out["decisions"][0]["ci"] == "none"

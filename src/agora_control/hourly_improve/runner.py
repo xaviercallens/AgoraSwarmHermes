@@ -98,7 +98,7 @@ def candidate_repos(repos: Sequence[dict[str, Any]], policy: Policy, ledger: Led
     for r in recent:
         nwo = r.get("nameWithOwner") or f"{policy.owner}/{r['name']}"
         r = {**r, "nameWithOwner": nwo}
-        if nwo in policy.excluded_repos or nwo in busy or not (r.get("defaultBranchRef") or {}).get("name"):
+        if nwo in policy.excluded_repos or nwo in busy or not (r.get("defaultBranchRef") or {}).get("name") or (policy.public_only and r.get("isPrivate")):
             continue
         if sum(1 for a in day if a["repo"] == nwo and a.get("outcome") == "draft_pr_opened") >= policy.max_prs_per_repo_per_day:
             continue
