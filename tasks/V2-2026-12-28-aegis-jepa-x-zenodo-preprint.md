@@ -19,20 +19,22 @@ No `t4_job` and no `agora:t4` label: 100% CPU verification (< 60 s wall-clock, 0
 
 ## What (Producer != Verifier & H-PUB Gate)
 
-**Antigravity (`agy`)** produced the public repository [`xaviercallens/AEGIS-JEPA-X`](https://github.com/xaviercallens/AEGIS-JEPA-X) (`v1.0.2` on `main`, plus PR `#4` on branch `paper/v1.1.0-zenodo-and-journal-preprint`) and staged an **unsubmitted Zenodo Draft Deposition** (`deposition_id = 25713181`, pre-reserved DOI `10.5281/zenodo.25713181`).
+**Antigravity (`agy`)** produced the public repository [`xaviercallens/AEGIS-JEPA-X`](https://github.com/xaviercallens/AEGIS-JEPA-X) (`v1.0.2` on `main`, plus PR `#4` on branch `paper/v1.1.0-zenodo-and-journal-preprint` @ `1feedb9`) and staged an **unsubmitted Zenodo Draft Deposition** (`deposition_id = 25713181`, pre-reserved DOI `10.5281/zenodo.25713181`, 12/12 files MD5-verified, `submitted: false`).
+
+In **`rev2` (`1feedb9`)**, `agy` addressed the initial `AgoraSwarmHermes coach` review (reverting `pyproject.toml` so `0` structuring files are modified and keeping code changes at `295 <= 400` lines across `2 <= 15` `.py` files with dedicated unit tests) and resolved 14 cold referee improvements (`TMLR` / `JAIR` / `LMCS` / `JOSS` standards: exact raw-file vs. timing-stripped R-64 SHA-256 disambiguation, rank-`$r=16$` Thin-`$V_0$` arithmetic, 24-substep 3-species gas mole-fraction residual `$|\Delta m| = |\sum_s y_s(T)-1| = 2.22\times 10^{-16}$`, `90.0 ms` internal watchdog vs. `135 ms` stall, expanded Related Work with `32/32` cited references, Page-1 framed Scope Disclosure box, equalized TikZ Figure 1/2 layout, and zero-leak `\tmlranontrue` double-blind build).
 
 Per owner directive and `H-PUB` / `Producer != Verifier`, permanent Zenodo publication (`--publish`) is held until **Claude Code (`claude`)** or **Hermes** (distinct model family) performs an independent cold V2 review and attempts to refute:
 
 1. **Dual-Polarity Lean 4.15.0 Kernel (`lean4/AsimovElenchusSpec.lean`, 25 theorems)**:
-   - Verify clean compilation under `Lean 4.15.0` with `0 sorry`, `0 admit`, `0 native_decide`, `0` custom axioms, and `0 Classical.choice` (`10` theorems on `∅`, `4` on `{propext}`, `11` on `{propext, Quot.sound}`).
+   - Verify clean compilation under `Lean 4.15.0` with `0 sorry`, `0 admit`, `0 native_decide`, `0` custom axioms, and `0 Classical.choice` (`10` theorems on `∅`, `4` on `{propext}`, `11` on `{propext, Quot.sound}`; source file SHA-256 `5b6adddc6ebee9b781d250f284212689cfcf57b8328475fdcede975173310bb9`, Tier-A payload R-64 SHA-256 `73311754f61bc08c...`).
    - Check for vacuity or tautology across the 9 baseline refutations (`R1`–`R9`) and 16 constitutional guarantees (`A1`–`A16`, including `prefersPolicy_trans`, `selectLexOptimal_sound`, `selectLexOptimal_lex_minimal`, `interval_cbf_lower_bound_sound`).
 2. **Pre-Registered Paired-Seed PoC Campaigns (`CN-1`–`CN-7`) & Native Rust `.ltar` Worker**:
-   - Replay `pytest -q` (`21 passed`) and `python3 scripts/run_all_gates.py` / `aegis-jepa-x run-cn02 --seeds 5`.
-   - Verify deterministic receipt SHA-256 parity against `artifacts/aegis_cn01_receipt.json` (`1f28feedda2b25f3...`) and `artifacts/aegis_cn02_receipt.json` (`4b423fdd1d83dcd188bc7f50acbff9df5e10a2a45fa95f86f8912348388dade7`), and check Python <-> Rust `.ltar` parity (`rust/aegis_nanoda_ltar.rs`).
-3. **Scientific Manuscript (`paper/aegis_jepa_x_preprint/aegis_jepa_x_preprint.tex` & `.pdf`) & Diamond-OA Journal Dossier**:
+   - Replay `pytest -q` (`25 passed`, including `tests/test_zenodo_publisher.py`) and `python3 scripts/run_all_gates.py` / `aegis-jepa-x run-cn02 --seeds 5`.
+   - Verify deterministic timing-stripped R-64 payload SHA-256 parity (`receipt_sha256`: `1f28feedda2b25f3...` for `CN-01` and `4b423fdd1d83dcd188bc7f50acbff9df5e10a2a45fa95f86f8912348388dade7` for `CN-02`; archived JSON file SHA-256s `71fe1ffc928b9a8e...` and `999c00bd56221bdd...`), and check Python <-> Rust `.ltar` parity (`rust/aegis_nanoda_ltar.rs`).
+3. **Scientific Manuscript (`paper/aegis_jepa_x_preprint/aegis_jepa_x_preprint.tex` & `.pdf`, 14 pages, 32 references) & Diamond-OA Journal Dossier**:
    - Verify that every numerical claim in Tables 1–4 and Figures 1–2 matches the archived receipts verbatim without rounding inflation.
    - Verify Page-1 epistemic boundary honesty: discrete Lean 4 kernel (`Tier A`) vs. CPU deterministic spectral/stiff-ODE *in-silico* benchmarks (`proposed tier X — awaiting review`, no fabricated GPU or physical robot receipts) vs. sensor interval fidelity conditions (`Section 6`).
-   - Verify COPE / JOSS (Jan 2026) / TMLR / JAIR AI Usage Disclosure and double-blind toggle (`\tmlranontrue`) in `aegis_jepa_x_preprint.tex` and `paper/joss/paper.md`.
+   - Verify COPE / JOSS (Jan 2026) / TMLR / JAIR AI Usage Disclosure and zero-leak double-blind toggle (`\tmlranontrue`) in `aegis_jepa_x_preprint.tex` and `paper/joss/paper.md`.
 
 ## Exact Cold Replay Commands (CPU Only, < 60 s)
 
@@ -45,13 +47,14 @@ git checkout paper/v1.1.0-zenodo-and-journal-preprint
 cd lean4 && lake build && cd ..
 python3 scripts/lean_axioms_gate.py --static lean4/AsimovElenchusSpec.lean --verify-kernel --constructive
 
-# 2. Pre-registration schema lint, pytest (21 tests), and deterministic R-64 receipt check
+# 2. Pre-registration schema lint, pytest (25 tests), and deterministic R-64 receipt check
 python3 scripts/prereg_lint.py prereg/AEGIS-CN-01.json prereg/AEGIS-CN-02.json
-pytest -v
+pytest -q
 python3 scripts/run_all_gates.py
 
-# 3. LaTeX two-pass compilation check (0 errors, 0 undefined citations)
+# 3. LaTeX three-pass compilation check (14 pages, 0 warnings, 0 undefined citations)
 cd paper/aegis_jepa_x_preprint
+pdflatex -interaction=nonstopmode -halt-on-error aegis_jepa_x_preprint.tex
 pdflatex -interaction=nonstopmode -halt-on-error aegis_jepa_x_preprint.tex
 pdflatex -interaction=nonstopmode -halt-on-error aegis_jepa_x_preprint.tex
 ```
