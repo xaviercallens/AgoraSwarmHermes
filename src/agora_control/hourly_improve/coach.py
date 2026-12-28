@@ -40,12 +40,13 @@ CODE_SUFFIXES = frozenset({".py", ".pyi", ".rs", ".lean", ".ts", ".tsx", ".js", 
 STRUCTURAL = re.compile(
     r"(^\.github/|^\.gitlab-ci\.yml$|^deploy/|(^|/)third_party/|(^|/)ROADMAP\.md$|(^|/)(pyproject\.toml|setup\.(py|cfg)|requirements[^/]*\.txt|uv\.lock|poetry\.lock|"
     r"Cargo\.(toml|lock)|package(-lock)?\.json|lakefile\.(lean|toml)|lean-toolchain|lake-manifest\.json)$|(^|/)(Dockerfile|Makefile)$|(^|/)(AGENTS|CLAUDE|GEMINI)\.md$|"
-    r"(^|/)LICEN[CS]E|\.sql$|(^|/)\.claude/|(^|/)\.agents/)"
+    r"(^|/)LICEN[CS]E|\.sql$|(^|/)\.claude/|(^|/)\.agents/|(^|/)prereg/|(PREREG|AMENDMENT|PROTOCOL)[^/]*\.(md|json|tex|txt|ya?ml)$)",
+    re.IGNORECASE,  # merging a pre-registration, a protocol or an amendment registers it: that is the owner's decision (HiveMind #1288, 28 Dec 2026)
 )
 VIEW = "number,title,state,isDraft,headRefOid,headRefName,baseRefName,createdAt,body,labels,statusCheckRollup,mergeable,mergeStateStatus,author,additions,deletions,files"
 RULES = (
     "One concern per pull request, at most 400 changed lines of code in 15 code files; split anything larger (data, receipts and documentation do not count).",
-    "CI, deployment, dependency, toolchain and agent-rule files, the roadmap and the licence change only with the owner's explicit word.",
+    "CI, deployment, dependency, toolchain and agent-rule files, the roadmap, the licence, and any pre-registration, protocol or amendment change only with the owner's explicit word.",
     "No secret, machine path, home path or e-mail address in a public repository, in the code or in the text.",
     "A code change comes with a test, or says why none applies; CI must be green.",
     "The description says what the diff does, with its real counts; no claim that the checks do not support.",
