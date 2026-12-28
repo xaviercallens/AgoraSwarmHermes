@@ -59,6 +59,17 @@ EGM_JOBS: dict[str, tuple[str, ...]] = {
         "--prereg",
         "prereg/QC-W25-CODE-AUDIT-COVERAGE95.json",
     ),
+    "egm_version_c_ash": (
+        "egm-verify",
+        "--target-repo",
+        "/mnt/disks/disk-socrateai-local-1/agora_control/repo",
+        "--producer-model",
+        "gemini-2.5-pro",
+        "--verifier-model",
+        "qwen2.5-coder:7b",
+        "--prereg",
+        "prereg/ASH-VERSION-C-E2E-01.json",
+    ),
 }
 JOBS = tuple(j for j in get_args(GpuJobTarget) if j != "all") + tuple(EGM_JOBS)
 # Free VRAM each job needs before it starts (the same thresholds the jobs themselves admit with)
@@ -68,6 +79,7 @@ BUSY_REASON_PREFIXES = ("Fail-closed GPU admission refusal", "GPU lease not acqu
 REPOS = (
     "xaviercallens/AgoraSwarmHermes",
     "xaviercallens/HiveMind",
+    "xaviercallens/rusty-leveldb",
     "xaviercallens/SocrateAI-Scientific-QuantumComputing",
     "xaviercallens/SocrateAI-Scientific-CryptoShield",
 )
