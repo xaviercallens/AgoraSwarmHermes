@@ -21,6 +21,7 @@ from typing import Any
 
 from agora_control import ow_autonomy as ow
 from agora_control.hourly_improve import findings as fnd
+from agora_control.hourly_improve import stm
 from agora_control.hourly_improve.ledger import Ledger
 from agora_control.hourly_improve.policy import Policy
 from agora_control.scrubber import scrub_text
@@ -57,6 +58,7 @@ class Deps:
     dry_run: bool = False
     ruff_version: str = "?"
     env: dict[str, str] = field(default_factory=lambda: dict(os.environ))
+    memory: Callable[[str, str, dict[str, Any]], bool] = stm.record  # the short-term memory (Redis stream) the night dream reads
 
     @property
     def ledger(self) -> Ledger:
@@ -330,6 +332,7 @@ def attempt_repo(deps: Deps, policy: Policy, repo: dict[str, Any], run_id: str, 
         if wt.exists():
             cache.remove_worktree(nwo, wt)
         ledger.append("attempt", deps.now(), **rec)
+        deps.memory("agora_hourly_improve", rec["attempt_id"], {k: rec.get(k) for k in ("repo", "outcome", "reason", "finding", "pr_url", "draws", "model")})
 
 
 def _evaluate_replay(deps: Deps, policy: Policy, wt: Path, sha: str, f: fnd.Finding, answer: str) -> None:
@@ -349,6 +352,10 @@ def run_once(deps: Deps, policy: Policy, repos_json: Sequence[dict[str, Any]] | 
     why = stop_reason(deps)
     if why:
         summary["reason"] = why
+        return _finish(deps, summary)
+    start, end = policy.dream_hours_utc
+    if start <= now.hour < end:
+        summary["reason"] = f"dream window {start:02d}:00-{end:02d}:00 UTC: the T4 is kept for the night retraining"
         return _finish(deps, summary)
     ledger = deps.ledger
     if len(ledger.since("attempt", now, 24, outcome="draft_pr_opened")) >= policy.max_prs_per_day:

@@ -137,7 +137,10 @@ def make_deps(root: Path, *, answers: list[str] | None = None, checks: list[dict
     gh = FakeGh()
     client = FakeClient(answers if answers is not None else [GOOD, GOOD], unload_fails=unload_fails)
     home = root / "home"
-    home.mkdir(exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
+    memory_rows: list = []
     deps = runner.Deps(wave=wave, gh=gh, ruff=fake_ruff, client_factory=lambda pol, log: client, now=lambda: now, state_dir=root / "state", cache_dir=root / "cache",
-                       home=home, remote_base=str(root / "remote"), allow_local_remote=True, use_unshare=False, dry_run=dry_run, ruff_version="9.9.9", env={})
+                       home=home, remote_base=str(root / "remote"), allow_local_remote=True, use_unshare=False, dry_run=dry_run, ruff_version="9.9.9", env={},
+                       memory=lambda harness, session, event: memory_rows.append((harness, session, event)) or True)
+    deps.memory_rows = memory_rows  # type: ignore[attr-defined]
     return deps, gh, client

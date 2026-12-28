@@ -21,7 +21,7 @@ DEFAULT_RULES = ("F541", "E703", "PIE790", "C408")
 ALLOWED = {
     "schema", "approved_by", "approved_at", "authorised_until", "owner", "excluded_repos", "draft_only_repos", "rules", "recent_repos",
     "max_repos_per_run", "max_prs_per_day", "max_open_prs", "max_prs_per_repo_per_day", "max_merges_per_day", "cooldown_minutes",
-    "no_ci_grace_minutes", "max_changed_lines", "model", "num_ctx", "draws", "ruff_bin", "ollama_url", "note",
+    "no_ci_grace_minutes", "max_changed_lines", "model", "num_ctx", "draws", "ruff_bin", "ollama_url", "note", "dream_hours_utc", "review_only_repos",
 }
 # Frozen or special repositories, excluded unless the owner removes them from the list on purpose.
 DEFAULT_EXCLUDED = (
@@ -71,6 +71,8 @@ class Policy:
     draws: int = 2
     ruff_bin: str = "ruff"
     ollama_url: str = "http://127.0.0.1:11434"
+    dream_hours_utc: tuple[int, int] = (0, 5)  # the T4 is kept for the night retraining: no junior run in this window
+    review_only_repos: tuple[str, ...] = ("xaviercallens/AgoraSwarmHermes",)
 
 
 def _int(doc: dict[str, Any], key: str, default: int, low: int, high: int) -> int:
@@ -121,6 +123,9 @@ def parse_policy(doc: Any, now: dt.datetime) -> Policy:
     ollama_url = str(doc.get("ollama_url", Policy.ollama_url))
     if not re.match(r"^http://(127\.0\.0\.1|localhost|\[::1\]):\d+$", ollama_url):
         raise PolicyError("ollama_url must be a loopback http URL")
+    dream = doc.get("dream_hours_utc", [0, 5])
+    if not (isinstance(dream, list) and len(dream) == 2 and all(isinstance(h, int) and not isinstance(h, bool) and 0 <= h <= 24 for h in dream) and dream[0] <= dream[1]):
+        raise PolicyError("dream_hours_utc must be [start, end] with 0 <= start <= end <= 24")
     return Policy(
         approved_by=str(doc["approved_by"]), approved_at=str(doc["approved_at"]), authorised_until=until, owner=owner,
         excluded_repos=_repos(doc, "excluded_repos", DEFAULT_EXCLUDED), draft_only_repos=_repos(doc, "draft_only_repos", DEFAULT_DRAFT_ONLY), rules=tuple(rules),
@@ -129,7 +134,8 @@ def parse_policy(doc: Any, now: dt.datetime) -> Policy:
         max_prs_per_repo_per_day=_int(doc, "max_prs_per_repo_per_day", 2, 1, 10), max_merges_per_day=_int(doc, "max_merges_per_day", 12, 1, 48),
         cooldown_minutes=_int(doc, "cooldown_minutes", 30, 0, 1440), no_ci_grace_minutes=_int(doc, "no_ci_grace_minutes", 15, 0, 1440),
         max_changed_lines=_int(doc, "max_changed_lines", 20, 1, 100), model=model, num_ctx=_int(doc, "num_ctx", 8192, 2048, 32768),
-        draws=_int(doc, "draws", 2, 1, 5), ruff_bin=str(doc.get("ruff_bin", "ruff")), ollama_url=ollama_url,
+        draws=_int(doc, "draws", 2, 1, 5), ruff_bin=str(doc.get("ruff_bin", "ruff")), ollama_url=ollama_url, dream_hours_utc=(dream[0], dream[1]),
+        review_only_repos=_repos(doc, "review_only_repos", ("xaviercallens/AgoraSwarmHermes",)),
     )
 
 

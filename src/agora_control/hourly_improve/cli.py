@@ -12,7 +12,7 @@ from typing import Any
 
 from agora_control import ow_autonomy as ow
 from agora_control.control_center.gh import Gh
-from agora_control.hourly_improve import listener, runner
+from agora_control.hourly_improve import coach, listener, runner
 from agora_control.hourly_improve.ledger import Ledger
 from agora_control.hourly_improve.policy import SCHEMA, PolicyError, load_policy
 
@@ -36,6 +36,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
         c.add_argument("--cache-dir", type=Path, default=CACHE_DIR)
         if name != "status":
             c.add_argument("--dry-run", action="store_true", help="Do everything except push, open or merge")
+        if name == "listen":
+            c.add_argument("--skip-coach", action="store_true", help="Only the loop's own pull requests, not those of other projects")
     i = s.add_parser("policy-init", help="Write the owner's policy file (never overwrites one)")
     i.add_argument("--state-dir", type=Path, default=STATE_DIR)
     i.add_argument("--approved-by", required=True, help="Who approved, and how (for example: the owner, instruction of 28 December 2026)")
@@ -93,6 +95,8 @@ def run(args: argparse.Namespace) -> int:
         out = runner.run_once(deps, policy)
     else:
         out = listener.listen_once(deps, policy, dry_run=args.dry_run)
+        if not args.skip_coach:
+            out["coach"] = coach.coach_once(deps, policy, dry_run=args.dry_run)
     _print(out)
     return 0
 

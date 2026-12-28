@@ -43,6 +43,37 @@ commit, so a pull request waiting for CI is not re-verified every ten minutes. A
 
 After each merge the listener watches the default branch: a failed run that follows the merge, where the run before it was not failed, writes `STOP` and ends all merging until the owner removes it.
 
+## The coach: pull requests from other projects
+
+Other sessions and projects (agy, other Claude sessions, Hermes, the junior loops) send pull requests to the owner's repositories. A pull request asks for the coach
+with the label `agora:review` or with an `agora_task:` block in its body; anything else is left alone. The coach then, in this order:
+
+| Finding | What the coach does |
+|---|---|
+| structuring files (CI, deployment, dependencies and toolchains, agent rules, roadmap, licence, schemas, `.claude/`, `.agents/`) | no merge; asks for the owner's word; label `agora:changes-requested` |
+| more than 300 changed lines or 15 files | no merge; asks to split it |
+| a secret, or a machine path, home path or e-mail address added to a public repository | no merge; says where |
+| such a path in the description of a public repository | **replaces it** (the only text the coach edits) |
+| CI failed | no merge; names the failing checks |
+| behind its base | **asks GitHub to update the branch**, then waits |
+| conflicts | no merge; asks to merge the base and resolve them |
+| CI running, no CI yet within the grace period, cool-down | waits |
+| no CI after the grace period | documentation merges; Python runs the sandboxed checks on the coach's own copy; anything else cannot be verified and is not merged |
+| otherwise | merges at the pinned head and posts what it checked |
+
+Every comment ends with the rules it applies (one concern per pull request, size limits, structuring files need the owner, no private text in a public repository, tests and green CI, a
+description that says what the diff does). One comment per head and verdict. AgoraSwarmHermes itself is **review-only** (the verifier does not merge changes to itself), and so are the
+draft-only repositories; the coach coaches them but never merges. The coach does not read the meaning of a change: a pull request whose description is false but whose diff is small and green
+would be merged. That is the limit of a verifier without a model, and the reason why the size and structure rules are strict.
+
+## Short-term memory and the night dream
+
+Every decision of the loop, the listener and the coach is written, scrubbed, to the Redis stream `agora:stm:conversations` (harnesses `agora_hourly_improve`, `agora_listener`, `agora_coach`),
+which the night dream reads to build its training sets. Writing is best effort: Redis being down never stops a decision, and the ledger stays the record.
+
+The policy keeps the T4 for the night retraining: no junior run between `dream_hours_utc` (default 00:00 to 05:00 UTC). The dream itself (`scripts/run_cron_agora_dream_posttrain.sh`) is
+scheduled by the operator in that window; the listener and the coach, which need no GPU, keep working.
+
 ## Files, switches, policy
 
 State directory `agora_control/hourly/`: `policy.json` (the owner's, required), `ledger.jsonl`, `last_run.json`, `listener_status.json`, `requests.jsonl` (every model call), `runs/<id>/` (answers and pull
@@ -51,7 +82,7 @@ request bodies), `STOP`. Stop everything: `touch ~/ops/PAUSE`, or `touch ~/ops/N
 ```bash
 agora-ctl autonomy policy-init --approved-by "the owner, instruction of 28 December 2026" --until 2027-01-27T00:00:00+00:00 --ruff-bin /path/to/ruff
 agora-ctl autonomy hourly-run --dry-run     # everything except the push
-agora-ctl autonomy listen --dry-run         # decide, change nothing
+agora-ctl autonomy listen --dry-run         # the loop's PRs, then the coach for the other projects; decide, change nothing (--skip-coach: the loop's only)
 agora-ctl autonomy status
 ```
 
