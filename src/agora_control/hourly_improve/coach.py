@@ -27,7 +27,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agora_control.hourly_improve.listener import _age_minutes, ci_state, merge_method
+from agora_control.hourly_improve.listener import _age_minutes, effective_ci, merge_method
 from agora_control.hourly_improve.policy import Policy
 from agora_control.hourly_improve.runner import Deps, public_text_problem, stop_reason
 from agora_control.scrubber import scan_secrets
@@ -198,7 +198,7 @@ def coach_once(deps: Deps, policy: Policy, *, dry_run: bool = False, max_merges_
         info = json.loads(meta or "{}") if rc3 == 0 else {}
         public = not (isinstance(info, dict) and info.get("isPrivate"))  # unknown is treated as public, the stricter case
         a = assess(view, diff, public=public, home=deps.home)
-        ci = ci_state(view.get("statusCheckRollup") or [])
+        ci = effective_ci(deps, nwo, view.get("statusCheckRollup") or [])
         if a["body_leak"] and not dry_run:
             deps.gh("pr", "edit", str(number), "-R", nwo, "--body", clean_body(view.get("body") or "", deps.home))
             d["fixed"] = [f"a {a['body_leak']} removed from the description"]
@@ -217,7 +217,7 @@ def coach_once(deps: Deps, policy: Policy, *, dry_run: bool = False, max_merges_
         d.update(verdict=verdict, reasons=reasons, ci=ci, size={"code_lines": a["lines"], "code_files": a["code_files"], "files": len(a["files"])})
         previous = [r for r in ledger.rows("coach") if r["repo"] == nwo and r["number"] == number]
         changed = not previous or (previous[-1]["verdict"], previous[-1]["head"]) != (verdict, view["headRefOid"])
-        if changed:
+        if changed and not dry_run:  # a dry run writes nothing: the live pass must still see this pull request as new
             ledger.append("coach", now, repo=nwo, number=number, head=view["headRefOid"], verdict=verdict, reasons=reasons, ci=ci, checks=checks, title=view.get("title", ""))
             deps.memory("agora_coach", f"{nwo}#{number}", {"verdict": verdict, "reasons": reasons, "ci": ci, "head": view["headRefOid"][:12], "title": view.get("title", "")})
         if dry_run:

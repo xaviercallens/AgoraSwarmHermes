@@ -264,9 +264,10 @@ def attempt_repo(deps: Deps, policy: Policy, repo: dict[str, Any], run_id: str, 
             rec.update(outcome="no_finding", reason="the repository pins every file by hash (SHA256SUMS): an edit would break its own check")
             return rec
         found = fnd.scan(deps.ruff, wt, policy.rules)
-        f = fnd.choose(found, policy.rules, ledger.tried())
+        blocked = {file for repo_, file in ledger.failed_files(deps.now()) if repo_ == nwo}
+        f = fnd.choose(found, policy.rules, ledger.tried(), blocked_files=blocked)
         if f is None:
-            rec.update(outcome="no_finding", reason="no untried finding of the allowed rules with a safe fix")
+            rec.update(outcome="no_finding", reason="no untried finding of the allowed rules with a safe fix (files where the junior failed twice this week are skipped)")
             return rec
         rec["finding"] = {"key": f.key, "file": f.file, "line": f.line, "code": f.code, "message": f.message}
         base_sel = sum(1 for x in found if x.file == f.file)
@@ -331,8 +332,11 @@ def attempt_repo(deps: Deps, policy: Policy, repo: dict[str, Any], run_id: str, 
         rec["seconds"] = round(time.time() - t0, 1)
         if wt.exists():
             cache.remove_worktree(nwo, wt)
+        if deps.dry_run:
+            rec["dry_run"] = True
         ledger.append("attempt", deps.now(), **rec)
-        deps.memory("agora_hourly_improve", rec["attempt_id"], {k: rec.get(k) for k in ("repo", "outcome", "reason", "finding", "pr_url", "draws", "model")})
+        if not deps.dry_run:
+            deps.memory("agora_hourly_improve", rec["attempt_id"], {k: rec.get(k) for k in ("repo", "outcome", "reason", "finding", "pr_url", "draws", "model")})
 
 
 def _evaluate_replay(deps: Deps, policy: Policy, wt: Path, sha: str, f: fnd.Finding, answer: str) -> None:

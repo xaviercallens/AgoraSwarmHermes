@@ -400,3 +400,40 @@ def test_an_edit_that_leaves_the_reported_finding_in_place_is_refused(tmp_path: 
     deps, _, _ = make_deps(tmp_path, answers=[elsewhere])
     runner.run_once(deps, policy(draws=1), repos_json(NWO))
     assert "still reports the finding" in deps.ledger.rows("attempt")[0]["draws"][0]["reason"]
+
+
+def test_void_retracts_rows_without_erasing_them_and_dry_runs_use_no_tries(tmp_path: Path) -> None:
+    led = Ledger(tmp_path / "s")
+    a = led.append("coach", NOW, repo="o/r", number=1, head="h", verdict="changes")
+    led.append("attempt", NOW, repo="o/r", outcome="junior_failed", finding={"key": "k", "file": "f.py"}, dry_run=True)
+    assert led.tried() == {} and led.failed_files(NOW) == set() and led.last_attempt() == {}
+    v = led.void([a["seq"]], "written by a dry run", NOW)
+    assert led.rows("coach") == [] and [r["seq"] for r in led.rows("coach", include_void=True)] == [a["seq"]] and v["kind"] == "void"
+    assert led.append("x", NOW)["seq"] == 4  # numbering counts every row, voided or not
+    for seqs, reason in (([], "r"), ([99], "r"), ([a["seq"]], " ")):
+        with pytest.raises(ValueError):
+            led.void(seqs, reason, NOW)
+
+
+def test_a_file_where_the_junior_failed_twice_is_left_alone_for_a_week(tmp_path: Path) -> None:
+    led = Ledger(tmp_path / "s")
+    for h in (30, 2):
+        led.append("attempt", NOW - dt.timedelta(hours=h), repo="o/r", outcome="junior_failed", finding={"key": f"k{h}", "file": "a.py"})
+    assert led.failed_files(NOW) == {("o/r", "a.py")} and led.failed_files(NOW, limit=3) == set() and led.failed_files(NOW, days=1) == set()
+    from collections import Counter
+
+    fs = [fnd.Finding("a.py", 1, 1, "F541", "m", "x"), fnd.Finding("b.py", 1, 1, "F541", "m", "y")]
+    assert fnd.choose(fs, ["F541"], Counter(), blocked_files={"a.py"}).file == "b.py"
+    make_remote(tmp_path, NWO, {"pkg/mod.py": MOD})
+    deps, _, client = make_deps(tmp_path)
+    for h in (3, 2):
+        deps.ledger.append("attempt", NOW - dt.timedelta(hours=h), repo=NWO, outcome="junior_failed", finding={"key": f"x{h}", "file": "pkg/mod.py"})
+    runner.run_once(deps, policy(), repos_json(NWO))
+    assert deps.ledger.rows("attempt")[-1]["outcome"] == "no_finding" and client.calls == []
+
+
+def test_a_dry_run_writes_no_memory(tmp_path: Path) -> None:
+    make_remote(tmp_path, NWO, {"pkg/mod.py": MOD})
+    deps, _, _ = make_deps(tmp_path, dry_run=True)
+    runner.run_once(deps, policy(), repos_json(NWO))
+    assert deps.ledger.rows("attempt")[0]["dry_run"] is True and deps.memory_rows == []

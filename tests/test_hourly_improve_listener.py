@@ -361,3 +361,30 @@ def test_the_branch_must_exist_the_text_must_be_public_and_the_linter_must_agree
     assert "did not go down" in _listen_with(root, row, lambda d: setattr(d, "ruff", sticky("all")))["reasons"][0]
     monkeypatch.setattr(listener.fnd, "target_gone", lambda before, after: False)  # the linter still flags the same text on the head
     assert "still reports the finding" in _listen_with(root, row, lambda d: None)["reasons"][0]
+
+
+def test_a_dry_run_of_the_listener_writes_no_verdict(opened: tuple[Path, dict]) -> None:
+    root, row = opened
+    out, deps, _ = listen(root, row, dry_run=True)
+    assert out["decisions"][0]["verdict"] == "merge" and deps.ledger.rows("verify") == []
+
+
+def test_void_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    s = tmp_path / "s"
+    led = runner.Ledger(s)
+    r = led.append("coach", NOW, repo="o/r", number=1, head="h", verdict="changes")
+    assert main(["autonomy", "void", "--state-dir", str(s), "--seq", str(r["seq"]), "--reason", "dry run"]) == 0
+    assert json.loads(capsys.readouterr().out)["row"]["seqs"] == [r["seq"]] and led.rows("coach") == []
+    assert main(["autonomy", "void", "--state-dir", str(s), "--seq", "999", "--reason", "x"]) == 2
+
+
+def test_checks_that_github_never_started_for_billing_count_as_no_ci(tmp_path: Path) -> None:
+    deps, gh, _ = make_deps(tmp_path)
+    rollup = [{"name": "t", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/1/job/11"}]
+    gh.routes[("api",)] = (0, '["The job was not started because recent account payments have failed or your spending limit needs to be increased."]', "")
+    assert listener.effective_ci(deps, "o/r", rollup) == "none"
+    gh.routes[("api",)] = (0, '["Process completed with exit code 1."]', "")
+    assert listener.effective_ci(deps, "o/r", rollup) == "failed"
+    assert listener.effective_ci(deps, "o/r", [{"status": "COMPLETED", "conclusion": "FAILURE"}]) == "failed"  # no job link: a real failure
+    assert listener.effective_ci(deps, "o/r", rollup * 6) == "failed"
+    assert listener.effective_ci(deps, "o/r", []) == "none"

@@ -38,6 +38,10 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
             c.add_argument("--dry-run", action="store_true", help="Do everything except push, open or merge")
         if name == "listen":
             c.add_argument("--skip-coach", action="store_true", help="Only the loop's own pull requests, not those of other projects")
+    v = s.add_parser("void", help="Retract ledger rows that should never have been written (they stay in the file, with the reason)")
+    v.add_argument("--state-dir", type=Path, default=STATE_DIR)
+    v.add_argument("--seq", type=int, action="append", required=True)
+    v.add_argument("--reason", required=True)
     i = s.add_parser("policy-init", help="Write the owner's policy file (never overwrites one)")
     i.add_argument("--state-dir", type=Path, default=STATE_DIR)
     i.add_argument("--approved-by", required=True, help="Who approved, and how (for example: the owner, instruction of 28 December 2026)")
@@ -77,6 +81,14 @@ def run(args: argparse.Namespace) -> int:
             _print({"status": "refused", "exit_code": 2, "why": str(exc)})
             return 2
         _print({"status": "written", "exit_code": 0, "policy": str(policy_path), "until": args.until})
+        return 0
+    if args.auto_cmd == "void":
+        try:
+            row = Ledger(args.state_dir).void(args.seq, args.reason, now)
+        except ValueError as exc:
+            _print({"status": "refused", "exit_code": 2, "why": str(exc)})
+            return 2
+        _print({"status": "voided", "exit_code": 0, "row": row})
         return 0
     try:
         policy = load_policy(policy_path, now)

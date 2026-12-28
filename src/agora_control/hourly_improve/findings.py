@@ -89,11 +89,11 @@ def count_all(ruff: RuffRunner, root: Path, paths: Sequence[str]) -> int | None:
         return None
 
 
-def choose(findings: Sequence[Finding], rules: Sequence[str], tried: Counter[str], *, max_tries: int = 2) -> Finding | None:
-    """The first finding in a fixed order (rule priority, file, line) that has not been tried `max_tries` times."""
+def choose(findings: Sequence[Finding], rules: Sequence[str], tried: Counter[str], *, max_tries: int = 2, blocked_files: set[str] | frozenset[str] = frozenset()) -> Finding | None:
+    """The first finding in a fixed order (rule priority, file, line) that has not been tried `max_tries` times, in a file that is not blocked."""
     order = {code: i for i, code in enumerate(rules)}
     for f in sorted(findings, key=lambda f: (order.get(f.code, 99), f.file, f.line)):
-        if tried[f.key] < max_tries:
+        if tried[f.key] < max_tries and f.file not in blocked_files:
             return f
     return None
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 from collections.abc import Sequence
@@ -39,6 +40,25 @@ def ci_state(rollup: Sequence[dict[str, Any]]) -> str:
         elif verdict not in {"SUCCESS", "NEUTRAL", "SKIPPED"}:
             return "failed"
     return state
+
+
+BILLING_MARKERS = ("recent account payments have failed", "spending limit needs to be increased")
+
+
+def effective_ci(deps: Deps, nwo: str, rollup: Sequence[dict[str, Any]]) -> str:
+    """`ci_state`, except that checks which GitHub never started for a billing reason count as no CI (the jobs did not run: nothing failed)."""
+    state = ci_state(rollup)
+    if state != "failed":
+        return state
+    failed = [c for c in rollup if str(c.get("conclusion") or c.get("state") or "").upper() not in {"SUCCESS", "NEUTRAL", "SKIPPED", "", "PENDING"}]
+    for c in failed[:5]:
+        m = re.search(r"/job/(\d+)", str(c.get("detailsUrl") or ""))
+        if not m:
+            return state
+        rc, out, _ = deps.gh("api", f"repos/{nwo}/check-runs/{m.group(1)}/annotations", "--jq", "[.[].message]")
+        if rc != 0 or not any(k in out.lower() for k in BILLING_MARKERS):
+            return state
+    return "none" if len(failed) <= 5 else state
 
 
 def _age_minutes(created: str, now: dt.datetime) -> float:
@@ -169,7 +189,7 @@ def listen_once(deps: Deps, policy: Policy, *, dry_run: bool = False) -> dict[st
         cached = next((r for r in reversed(last) if r["head"] == view["headRefOid"] and r.get("det_ok")), None)
         verdict, reasons, checks, ci, det_ok = decide(deps, policy, rec, view, now, cached)
         decision.update(verdict=verdict, reasons=reasons, ci=ci)
-        if not last or (last[-1]["verdict"], last[-1]["head"]) != (verdict, view["headRefOid"]):
+        if not dry_run and (not last or (last[-1]["verdict"], last[-1]["head"]) != (verdict, view["headRefOid"])):  # a dry run writes nothing
             ledger.append("verify", now, repo=nwo, number=number, head=view["headRefOid"], verdict=verdict, reasons=reasons, ci=ci, checks=checks, det_ok=det_ok)
             deps.memory("agora_listener", f"{nwo}#{number}", {"verdict": verdict, "reasons": reasons, "ci": ci, "head": view["headRefOid"][:12]})
         if verdict == "merge" and not dry_run:
@@ -183,7 +203,7 @@ def decide(deps: Deps, policy: Policy, rec: dict[str, Any], view: dict[str, Any]
 
     The expensive checks depend only on the head commit, so a result already recorded for this head (`cached`) is reused while the pull request waits."""
     nwo = rec["repo"]
-    ci = ci_state(view.get("statusCheckRollup") or [])
+    ci = effective_ci(deps, nwo, view.get("statusCheckRollup") or [])
     if cached is not None:
         ok, reasons, checks = True, [], cached.get("checks", [])
     else:
