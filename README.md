@@ -210,6 +210,9 @@ agora-ctl mcp
 
 # Fidelity tests for one node of a Lean proof (definitions to read, totalisation traps, mutants, replay, comparison table, record); see docs/NODE_FIDELITY.md
 agora-ctl node defs FILE.lean --root THEOREM
+
+# Hourly improvement loop (open-weight junior fixes one linter finding) and its listener (verifies and merges inside the owner's dated policy); see docs/HOURLY_IMPROVE.md
+agora-ctl autonomy status
 ```
 
 ### 3. Run the Verification Suite

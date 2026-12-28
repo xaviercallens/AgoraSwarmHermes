@@ -31,6 +31,7 @@ from agora_control.loops.nightly_distillation_loop import run_nightly_cycle
 from agora_control.loops.pr_swarm_loop import parse_pr_task_contract, plan_pr_dispatch
 from agora_control.loops.socrate_hermes_eval_loop import FOUR_STAGE_LADDER, OPENWEIGHT_CASCADE_ORDER
 from agora_control.node_fidelity.cli import add_parser as add_node_parser, run as run_node
+from agora_control.hourly_improve.cli import add_parser as add_autonomy_parser, run as run_autonomy
 from agora_control.loops.t4_gpu_execution import (
     T4_JOB_DESCRIPTION,
     T4_JOB_KIND,
@@ -158,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("mcp", help="Start unified agora-brain-mcp JSON-RPC 2.0 stdio server")
 
     add_node_parser(sub)
+    add_autonomy_parser(sub)
 
     p_loop = sub.add_parser("loop", help="PR task orchestration (plan only; never executes or merges)")
     lsub = p_loop.add_subparsers(dest="loop_cmd", required=True)
@@ -367,6 +369,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "node":
         return run_node(args)
+
+    if args.cmd == "autonomy":
+        return run_autonomy(args)
 
     if args.cmd == "loop" and args.loop_cmd == "plan":
         reg, errs = load_goal_register(paths.repo_root / "goals" / "goals.yaml")

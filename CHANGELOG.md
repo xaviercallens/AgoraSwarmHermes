@@ -6,6 +6,18 @@ pull requests on GitHub.
 ## Unreleased
 
 ### Added
+- **Pre-registrations are structuring for the coach**: a file whose name says pre-registration, protocol or amendment (or a `prereg/` folder) needs the owner's word; on 28 Dec the coach merged HiveMind #1288, a pre-registration, because documentation does not count in the size rule.
+- **Fixes after the first live passes**: a dry run of the listener or the coach no longer writes decisions (the first dry run had filled the ledger with 17 rows the live coach would have taken as done); `agora-ctl autonomy void` retracts rows without erasing them; dry-run attempts use no tries; a file where the junior failed twice is skipped for a week; checks that GitHub never started for a billing reason count as no CI, so the coach's own checks apply.
+- **Coach calibration** (after a dry run on 17 real pull requests): the size limit counts only lines of code (400 lines, 15 code files; data, receipts and documentation do not count), and one pass posts at most 5 new comments, the rest at the next passes.
+- **Coach for pull requests of other projects** (`agora_control/hourly_improve/coach.py`, run by `agora-ctl autonomy listen`): pull requests that ask for it (label `agora:review` or an
+  `agora_task:` block) are verified; structuring or large ones are sent back with the rules (label `agora:changes-requested`), private paths in a public description are removed, a branch behind
+  its base is updated, and small green ones are merged at the pinned head. AgoraSwarmHermes is review-only. Every decision of the loop, the listener and the coach goes, scrubbed, to the Redis
+  short-term memory read by the night dream; the junior does not run in the dream window (00:00 to 05:00 UTC by default).
+- **Hourly improvement loop and listener** (`agora-ctl autonomy …`, `src/agora_control/hourly_improve/`, `docs/HOURLY_IMPROVE.md`): once an hour, one of the ten most recently pushed repositories gets a draft
+  pull request in which a local open-weight junior fixes **one linter finding** (rules whose safe fix cannot change behaviour); the title and body are generated from the finding and the diff, never from
+  the model's words (lesson of the 21 December wave, 3 false descriptions out of 3). A listener re-verifies each such pull request on its own (recorded head, text and diff, linter, sandboxed checks, CI,
+  cool-down, caps) and merges inside the owner's dated policy; it watches the default branch after each merge and stops everything if it turns red. Kill switches: `STOP`, `~/ops/PAUSE`,
+  `~/ops/NO_AUTONOMY`. Frozen, research-ledger and verifier repositories are excluded by default; physical-safety repositories are draft-only. 100 % coverage; a dry run on real repositories passed.
 - **Node fidelity tools** (`agora-ctl node …`, `src/agora_control/node_fidelity/`, `docs/NODE_FIDELITY.md`): count the local definitions a human must read
   for a set of Lean statements; list totalisation traps (junk values) with a guard check for named functions; run preregistered mutants on a copy of a
   Lake project (predictions compared with outcomes, negative control, hash pin, removed-name case not counted as a kill); compare a replayed result with its
