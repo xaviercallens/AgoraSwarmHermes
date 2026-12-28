@@ -51,14 +51,14 @@ def effective_ci(deps: Deps, nwo: str, rollup: Sequence[dict[str, Any]]) -> str:
     if state != "failed":
         return state
     failed = [c for c in rollup if str(c.get("conclusion") or c.get("state") or "").upper() not in {"SUCCESS", "NEUTRAL", "SKIPPED", "", "PENDING"}]
-    for c in failed[:5]:
+    for c in failed[:12]:
         m = re.search(r"/job/(\d+)", str(c.get("detailsUrl") or ""))
         if not m:
             return state
         rc, out, _ = deps.gh("api", f"repos/{nwo}/check-runs/{m.group(1)}/annotations", "--jq", "[.[].message]")
         if rc != 0 or not any(k in out.lower() for k in BILLING_MARKERS):
             return state
-    return "none" if len(failed) <= 5 else state
+    return "none" if len(failed) <= 12 else state
 
 
 def _age_minutes(created: str, now: dt.datetime) -> float:
