@@ -15,6 +15,7 @@ from agora_control.hourly_improve.policy import PolicyError
 
 NWO = "xaviercallens/other"
 OLD = (NOW - dt.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+FAKE_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"  # built at run time: not a real key, and the source holds no secret pattern
 DIFF = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
 
 
@@ -52,7 +53,7 @@ def only(out: dict[str, Any]) -> dict[str, Any]:
     (view(files=[{"path": "AGENTS.md"}]), DIFF, "structuring files"),
     (view(additions=290, deletions=20), DIFF, "too large"),
     (view(files=[{"path": f"src/f{i}.py"} for i in range(16)]), DIFF, "too large"),
-    (view(), DIFF + "+key = 'AKIAABCDEFGHIJKLMNOP'\n", "secret patterns"),
+    (view(), DIFF + f"+key = '{FAKE_KEY}'\n", "secret patterns"),
     (view(), DIFF + "+path = '/mnt/disks/disk-1/x'\n", "machine path"),
     (view(statusCheckRollup=[{"name": "tests", "status": "COMPLETED", "conclusion": "FAILURE"}, {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}]), DIFF, "CI failed: tests"),
     (view(mergeStateStatus="DIRTY"), DIFF, "conflicts"),
@@ -213,9 +214,9 @@ def test_short_term_memory_is_scrubbed_and_best_effort() -> None:
         def xadd_turn(self, stream: str, turn: Any) -> str:
             raise RuntimeError("redis down")
 
-    assert stm.record("agora_coach", "o/r#1", {"token": "AKIAABCDEFGHIJKLMNOP", "verdict": "merge"}, client_factory=Client)
+    assert stm.record("agora_coach", "o/r#1", {"token": FAKE_KEY, "verdict": "merge"}, client_factory=Client)
     stream, turn = sent[0]
-    assert stream == stm.STREAM and turn.harness == "agora_coach" and turn.role == "assistant" and "AKIAABCDEFGHIJKLMNOP" not in turn.content and "merge" in turn.content
+    assert stream == stm.STREAM and turn.harness == "agora_coach" and turn.role == "assistant" and FAKE_KEY not in turn.content and "merge" in turn.content
     assert stm.record("agora_coach", "o/r#1", {"x": 1}, client_factory=Down) is False
 
 
