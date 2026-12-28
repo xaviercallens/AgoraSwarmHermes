@@ -24,6 +24,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -76,9 +77,9 @@ def key() -> bytes:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as fh:
                 fh.write(secrets.token_hex(32))
-    if path.stat().st_mode & 0o077:
+    if os.name != "nt" and (path.stat().st_mode & 0o077):
         raise ValueError(f"{path} is readable by other users; run: chmod 600 {path}")
-    data = path.read_text().strip().encode()
+    data = path.read_text(encoding="utf-8").strip().encode()
     if not data:
         raise ValueError(f"{path} is empty; {SECRET_HELP}")
     return data
@@ -118,8 +119,22 @@ def kafka(tool: str, args: list[str], stdin: str | None = None) -> str:
     return res.stdout
 
 
+def _gcloud_bin() -> str:
+    if os.name == "nt":
+        return shutil.which("gcloud.cmd") or shutil.which("gcloud") or "gcloud"
+    return shutil.which("gcloud") or "gcloud"
+
+
 def gcloud(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["gcloud", "storage", *args], input=stdin, capture_output=True, text=True, timeout=300)
+    return subprocess.run(
+        [_gcloud_bin(), "storage", *args],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
 
 
 def resolve_transport(choice: str | None = None) -> str:
@@ -142,7 +157,7 @@ def write_gcs_event(env: SignedAMCPEnvelope) -> bool:
     """Write the envelope unchanged as one JSON line. False if an object of that name already exists."""
     with tempfile.TemporaryDirectory() as tmp:
         local = Path(tmp) / "event.json"
-        local.write_text(json.dumps(env.__dict__) + "\n")
+        local.write_text(json.dumps(env.__dict__) + "\n", encoding="utf-8")
         res = gcloud(["cp", "--no-clobber", str(local), event_object(env)])
     if res.returncode != 0:
         raise RuntimeError(f"gcloud storage cp: {res.stderr.strip()[-400:]}")
@@ -168,7 +183,7 @@ def publish(sender: str, kind: str, summary: str, files: list[Path], transport: 
     for path, blob in blobs:
         digest = hashlib.sha256(blob).hexdigest()
         uri = f"{BUCKET}/{kind}/{digest[:16]}/{path.name}"
-        subprocess.run(["gcloud", "storage", "cp", "--quiet", str(path), uri], check=True, capture_output=True, timeout=300)
+        subprocess.run([_gcloud_bin(), "storage", "cp", "--quiet", str(path), uri], check=True, capture_output=True, timeout=300)
         entries.append({"name": path.name, "uri": uri, "sha256": digest})
     payload = {"kind": kind, "summary": summary[:500], "files": entries} | ({"data": extra} if extra is not None else {})
     env = sign_amcp_event(topic_key=TOPIC, event_type="io.hivemind.amcp.dev.share", sender_id=sender, sender_kind="ai_agent",
@@ -197,8 +212,10 @@ def gcs_names(since: float | None = None) -> list[str]:
     return sorted(out)
 
 
-def raw_gcs(since: float | None = None) -> list[str]:
+def raw_gcs(since: float | None = None, event_id: str | None = None) -> list[str]:
     uris = gcs_names(since)
+    if event_id is not None:
+        uris = [u for u in uris if u.endswith(f"_{event_id}.json")]
     if not uris:
         return []
     with tempfile.TemporaryDirectory() as tmp:
@@ -208,7 +225,7 @@ def raw_gcs(since: float | None = None) -> list[str]:
         out = []
         for f in sorted(Path(tmp).iterdir()):
             if f.is_file() and f.stat().st_size <= MAX_EVENT_BYTES:
-                out.append(f.read_text(errors="replace").strip())
+                out.append(f.read_text(encoding="utf-8", errors="replace").strip())
         return out
 
 
@@ -226,9 +243,9 @@ def verified(raw: list[str], secret: bytes, since: float | None = None) -> list[
     return sorted(seen.values(), key=lambda e: e.issued_at)
 
 
-def events(transport: str = "kafka", since: float | None = None) -> list[SignedAMCPEnvelope]:
+def events(transport: str = "kafka", since: float | None = None, event_id: str | None = None) -> list[SignedAMCPEnvelope]:
     secret = key()
-    return verified(raw_kafka() if transport == "kafka" else raw_gcs(since), secret, since)
+    return verified(raw_kafka() if transport == "kafka" else raw_gcs(since, event_id=event_id), secret, since)
 
 
 def inbox_root() -> Path:
@@ -239,12 +256,12 @@ def pull(env: SignedAMCPEnvelope, root: Path) -> Path:
     dest = root / env.event_id
     dest.mkdir(parents=True, exist_ok=False)
     if isinstance(env.payload.get("data"), dict):  # the event's own JSON, next to its files
-        (dest / "data.json").write_text(json.dumps(env.payload["data"], indent=1, sort_keys=True) + "\n")
+        (dest / "data.json").write_text(json.dumps(env.payload["data"], indent=1, sort_keys=True) + "\n", encoding="utf-8")
     for f in env.payload.get("files", []):
         name = Path(f["name"]).name
         if not f["uri"].startswith(BUCKET + "/"):
             raise ValueError(f"refusing URI outside the share prefix: {f['uri']}")
-        subprocess.run(["gcloud", "storage", "cp", "--quiet", f["uri"], str(dest / name)], check=True, capture_output=True, timeout=300)
+        subprocess.run([_gcloud_bin(), "storage", "cp", "--quiet", f["uri"], str(dest / name)], check=True, capture_output=True, timeout=300)
         if hashlib.sha256((dest / name).read_bytes()).hexdigest() != f["sha256"]:
             (dest / name).unlink()
             raise ValueError(f"hash mismatch for {name}")
@@ -284,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         transport = resolve_transport(a.transport)
         if a.cmd == "publish":
-            data = json.loads(a.data.read_text()) if a.data is not None else None
+            data = json.loads(a.data.read_text(encoding="utf-8")) if a.data is not None else None
             print(publish(a.sender, a.kind, a.summary, a.files, transport, data))
         elif a.cmd == "inbox":
             for e in events(transport, a.since):
@@ -293,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
                            "summary": e.payload.get("summary"), "files": [f.get("name") for f in e.payload.get("files", [])]}
                     print(json.dumps(row | ({"data": e.payload["data"]} if "data" in e.payload else {})))
         else:
-            match = [e for e in events(transport) if e.event_id == a.event_id]
+            match = [e for e in events(transport, event_id=a.event_id) if e.event_id == a.event_id]
             if not match:
                 print(f"no signed event with that id (transport {transport})", file=sys.stderr)
                 return 1

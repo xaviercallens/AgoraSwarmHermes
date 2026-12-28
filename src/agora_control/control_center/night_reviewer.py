@@ -29,7 +29,7 @@ effects (the supervisor's ``list`` and ``tick --dry-run``, the session itself, t
 from __future__ import annotations
 
 import datetime as dt
-import fcntl
+from agora_control import _flock as fcntl
 import hashlib
 import json
 import re

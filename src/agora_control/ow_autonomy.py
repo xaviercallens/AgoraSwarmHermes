@@ -27,7 +27,7 @@ tested with a fake model:
 
 from __future__ import annotations
 
-import fcntl
+from agora_control import _flock as fcntl
 import hashlib
 import ipaddress
 import json

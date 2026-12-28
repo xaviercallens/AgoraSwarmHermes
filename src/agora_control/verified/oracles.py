@@ -10,7 +10,10 @@ import ast
 import json
 import os
 import re
-import resource
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows
+    resource = None  # type: ignore[assignment]
 import shutil
 import subprocess
 import tempfile
@@ -54,6 +57,8 @@ def python_is_allowed(code: str) -> str | None:
 
 
 def _limits() -> None:
+    if resource is None:  # pragma: no cover - Windows
+        return
     resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
     resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, 1 << 20))
     resource.setrlimit(resource.RLIMIT_AS, (8 << 30, 8 << 30))
@@ -102,7 +107,8 @@ print('VERIFIED', n)
         try:
             proc = subprocess.run(
                 _isolate([python, "-I", "-B", str(path)]), capture_output=True, text=True, timeout=timeout,
-                cwd=tmp, env={"PATH": "/usr/bin:/bin", "HOME": tmp}, preexec_fn=_limits, check=False,
+                cwd=tmp, env={"PATH": "/usr/bin:/bin", "HOME": tmp},
+                preexec_fn=_limits if resource is not None else None, check=False,
             )
         except subprocess.TimeoutExpired:
             return False, "timeout"
