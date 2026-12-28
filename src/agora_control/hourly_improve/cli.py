@@ -38,6 +38,9 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
             c.add_argument("--dry-run", action="store_true", help="Do everything except push, open or merge")
         if name == "listen":
             c.add_argument("--skip-coach", action="store_true", help="Only the loop's own pull requests, not those of other projects")
+    e = s.add_parser("export-dream", help="Append the loop's passing answers and preference pairs to the night dream's training sets")
+    e.add_argument("--state-dir", type=Path, default=STATE_DIR)
+    e.add_argument("--dream-dir", type=Path, default=DISK2 / "agora_control" / "nightly" / "dream_datasets")
     v = s.add_parser("void", help="Retract ledger rows that should never have been written (they stay in the file, with the reason)")
     v.add_argument("--state-dir", type=Path, default=STATE_DIR)
     v.add_argument("--seq", type=int, action="append", required=True)
@@ -81,6 +84,11 @@ def run(args: argparse.Namespace) -> int:
             _print({"status": "refused", "exit_code": 2, "why": str(exc)})
             return 2
         _print({"status": "written", "exit_code": 0, "policy": str(policy_path), "until": args.until})
+        return 0
+    if args.auto_cmd == "export-dream":
+        from agora_control.hourly_improve.dream_export import export
+
+        _print({"status": "exported", "exit_code": 0, "added": export(args.state_dir, args.dream_dir)})
         return 0
     if args.auto_cmd == "void":
         try:

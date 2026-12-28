@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import importlib.util
+import json
 import os
 import shutil
 import tempfile
@@ -308,6 +309,7 @@ def attempt_repo(deps: Deps, policy: Policy, repo: dict[str, Any], run_id: str, 
         run_dir = deps.state_dir / "runs" / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / f"{attempt_id}-answers.txt").write_text("\n\n=====\n\n".join(answers), encoding="utf-8")
+        (run_dir / f"{attempt_id}-prompt.json").write_text(json.dumps({"system": fnd.SYSTEM, "user": user, "answers": answers}, ensure_ascii=False), encoding="utf-8")
         if best is None:
             rec.update(outcome="junior_failed", reason="; ".join(d["reason"] for d in draws if d["reason"])[:400] or "no answer")
             return rec
