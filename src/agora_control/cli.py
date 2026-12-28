@@ -41,6 +41,12 @@ from agora_control.loops.t4_gpu_execution import (
 )
 from agora_control.ratchet import run_ratchet
 from agora_control.routing import route_task
+from agora_control.rtx_monitor import (
+    DEFAULT_LOG_REL,
+    append_telemetry_jsonl,
+    collect_monitor_snapshot,
+    summarize_telemetry_jsonl,
+)
 from agora_control.second_brain.mcp_server import serve_stdio
 from agora_control.second_brain.tri_store import compile_wiki_to_cypher
 from agora_control.second_brain.wiki_engine import ingest_page, lint_wiki, query_wiki, seal_raw_manifest
@@ -56,6 +62,13 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("doctor", help="Inspect disk, T4 VRAM guard, installed cockpits, and live local services")
+    p_mon = sub.add_parser("gpu-monitor", help="Hardware-aware GPU (T4 / RTX 2070 SM 7.5), lease, and service telemetry")
+    p_mon.add_argument("--jsonl", type=Path, default=None, help="Append snapshot to JSONL telemetry log (default: <control-root>/logs/gpu_telemetry.jsonl)")
+    p_mon.add_argument("--no-log", action="store_true", help="Do not append snapshot to JSONL log")
+    p_mon.add_argument("--summary", action="store_true", help="Print rolling summary from the JSONL telemetry log instead of taking a new sample")
+    p_mon.add_argument("--window", type=int, default=100, help="Number of recent samples included in --summary")
+    p_mon.add_argument("--samples", type=int, default=1, help="Number of samples to record (default: 1)")
+    p_mon.add_argument("--interval-s", type=float, default=5.0, help="Seconds between samples when --samples > 1")
     sub.add_parser("goals", help="Validate and display the Elenchus Goal Register (GOALS.md / goals.yaml)")
 
     p_route = sub.add_parser("route", help="Route a prompt under the 40% local JEPA-X/GWEN/GWAYA policy")
@@ -174,6 +187,25 @@ def main(argv: list[str] | None = None) -> int:
         rep = run_doctor(paths=paths)
         _print_json(report_to_dict(rep))
         return 0
+
+    if args.cmd == "gpu-monitor":
+        import time
+
+        log_path = args.jsonl or (paths.control_root / DEFAULT_LOG_REL)
+        if args.summary:
+            _print_json(summarize_telemetry_jsonl(log_path, window=args.window))
+            return 0
+        last_snap = None
+        count = max(1, int(args.samples))
+        for idx in range(count):
+            last_snap = collect_monitor_snapshot(paths=paths)
+            if not args.no_log:
+                append_telemetry_jsonl(last_snap, log_path)
+            if idx + 1 < count:
+                time.sleep(max(0.1, float(args.interval_s)))
+        assert last_snap is not None
+        _print_json(asdict(last_snap))
+        return 2 if last_snap.status == "critical" else 0
 
     if args.cmd == "goals":
         reg, errs = load_goal_register(paths.repo_root / "goals" / "goals.yaml")

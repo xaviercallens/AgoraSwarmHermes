@@ -73,6 +73,8 @@ def run_doctor(*, paths: AgoraPaths | None = None) -> DoctorReport:
         "jepa_leanlm_8094": _check_tcp("127.0.0.1", 8094),
         "jepa_embed_cpu_8096": _check_tcp("127.0.0.1", 8096),
         "ollama_11434": _check_tcp("127.0.0.1", 11434),
+        "hivemind_shield_8787": _check_tcp("127.0.0.1", 8787),
+        "hivemind_crowd_v1_8791": _check_tcp("127.0.0.1", 8791),
         "chromadb_8098": _check_tcp("127.0.0.1", 8098),
         "neo4j_bolt_7687": _check_tcp("127.0.0.1", 7687),
     }
