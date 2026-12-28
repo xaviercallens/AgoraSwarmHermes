@@ -171,6 +171,7 @@ def listen_once(deps: Deps, policy: Policy, *, dry_run: bool = False) -> dict[st
         decision.update(verdict=verdict, reasons=reasons, ci=ci)
         if not last or (last[-1]["verdict"], last[-1]["head"]) != (verdict, view["headRefOid"]):
             ledger.append("verify", now, repo=nwo, number=number, head=view["headRefOid"], verdict=verdict, reasons=reasons, ci=ci, checks=checks, det_ok=det_ok)
+            deps.memory("agora_listener", f"{nwo}#{number}", {"verdict": verdict, "reasons": reasons, "ci": ci, "head": view["headRefOid"][:12]})
         if verdict == "merge" and not dry_run:
             decision["merged"] = merge(deps, policy, rec, view, checks, ci, now)
     return _write(deps, out)
@@ -225,6 +226,7 @@ def merge(deps: Deps, policy: Policy, rec: dict[str, Any], view: dict[str, Any],
     info = json.loads(raw or "{}") if rc == 0 else {}
     deps.ledger.append("merge", now, repo=nwo, number=number, head=head, method=method, merge_commit=(info.get("mergeCommit") or {}).get("oid", ""),
                        base_branch=rec["base_branch"])
+    deps.memory("agora_listener", f"{nwo}#{number}", {"merged": info.get("state") == "MERGED", "head": head[:12], "method": method, "finding": rec.get("finding")})
     return {"ok": info.get("state") == "MERGED", "method": method}
 
 

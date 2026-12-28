@@ -1,0 +1,231 @@
+"""The coach of pull requests from other projects, the short-term memory, and the dream window of the hourly loop."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hourly_world import NOW, git, make_deps, make_remote, policy
+
+from agora_control.hourly_improve import coach, runner, stm
+from agora_control.hourly_improve.policy import PolicyError
+
+NWO = "xaviercallens/other"
+OLD = (NOW - dt.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+FAKE_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"  # built at run time: not a real key, and the source holds no secret pattern
+DIFF = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+
+
+def view(**over: Any) -> dict[str, Any]:
+    base = {"number": 7, "title": "Small fix", "state": "OPEN", "isDraft": False, "headRefOid": "a" * 40, "headRefName": "agora/agy/fix", "baseRefName": "main",
+            "createdAt": OLD, "body": "Fix.\n\nagora_task:\n  id: T1", "labels": [], "statusCheckRollup": [{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "author": {"login": "xaviercallens"}, "additions": 1, "deletions": 1, "files": [{"path": "src/a.py"}]}
+    return {**base, **over}
+
+
+def run(tmp: Path, v: dict[str, Any] | None = None, *, diff: str = DIFF, private: bool = False, pol: Any = None, dry_run: bool = False, items: list | None = None,
+        routes: dict | None = None, **kw: Any) -> tuple[dict[str, Any], Any, Any]:
+    deps, gh, _ = make_deps(tmp, **kw)
+    v = v or view()
+    found = json.dumps(items if items is not None else [{"repository": {"nameWithOwner": NWO}, "number": v["number"], "isDraft": v["isDraft"]}])
+    gh.routes[("search", "prs")] = (0, found, "")
+    gh.routes[("pr", "view")] = (0, json.dumps(v), "")
+    gh.routes[("pr", "diff")] = (0, diff, "")
+    gh.routes[("repo", "view", NWO, "--json", "isPrivate")] = (0, json.dumps({"isPrivate": private}), "")
+    gh.routes[("repo", "view", NWO, "--json", "squashMergeAllowed,mergeCommitAllowed")] = (0, json.dumps({"squashMergeAllowed": True}), "")
+    for k, val in (routes or {}).items():
+        gh.routes[k] = val
+    return coach.coach_once(deps, pol or policy()), deps, gh
+
+
+def only(out: dict[str, Any]) -> dict[str, Any]:
+    assert len(out["decisions"]) == 1
+    return out["decisions"][0]
+
+
+# ---------------------------------------------------------------------------------------------- what the coach refuses, and how it says it
+@pytest.mark.parametrize("v, diff, why", [
+    (view(files=[{"path": ".github/workflows/ci.yml"}]), DIFF, "structuring files"),
+    (view(files=[{"path": "pyproject.toml"}, {"path": "src/a.py"}]), DIFF, "structuring files"),
+    (view(files=[{"path": "AGENTS.md"}]), DIFF, "structuring files"),
+    (view(additions=290, deletions=20), DIFF, "too large"),
+    (view(files=[{"path": f"src/f{i}.py"} for i in range(16)]), DIFF, "too large"),
+    (view(), DIFF + f"+key = '{FAKE_KEY}'\n", "secret patterns"),
+    (view(), DIFF + "+path = '/mnt/disks/disk-1/x'\n", "machine path"),
+    (view(statusCheckRollup=[{"name": "tests", "status": "COMPLETED", "conclusion": "FAILURE"}, {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}]), DIFF, "CI failed: tests"),
+    (view(mergeStateStatus="DIRTY"), DIFF, "conflicts"),
+    (view(mergeable="CONFLICTING"), DIFF, "conflicts"),
+])
+def test_changes_are_requested_with_the_rules_and_nothing_is_merged(tmp_path: Path, v: dict, diff: str, why: str) -> None:
+    out, deps, gh = run(tmp_path, v, diff=diff)
+    d = only(out)
+    assert d["verdict"] == "changes" and why in d["reasons"][0] and gh.called("pr", "merge") == []
+    body = gh.called("pr", "comment")[0][-1]
+    assert "Changes requested by the AgoraSwarmHermes coach" in body and "One concern per pull request" in body and why in body
+    assert gh.called("pr", "edit", "7", "-R", NWO, "--add-label", coach.CHANGES_LABEL) and deps.ledger.rows("coach")[0]["verdict"] == "changes"
+    assert deps.memory_rows and deps.memory_rows[0][0] == "agora_coach"
+
+
+def test_one_comment_per_head_and_verdict(tmp_path: Path) -> None:
+    v = view(files=[{"path": ".github/x.yml"}])
+    _, deps, gh = run(tmp_path, v)
+    gh.calls.clear()
+    out = coach.coach_once(deps, policy())
+    assert only(out)["verdict"] == "changes" and gh.called("pr", "comment") == [] and len(deps.ledger.rows("coach")) == 1
+
+
+def test_a_private_repository_may_hold_machine_paths_in_its_code(tmp_path: Path) -> None:
+    out, _, gh = run(tmp_path, diff=DIFF + "+path = '/mnt/disks/disk-1/x'\n", private=True)
+    assert only(out)["verdict"] == "merge" and gh.called("pr", "merge")
+
+
+def test_a_path_in_the_description_of_a_public_repository_is_removed(tmp_path: Path) -> None:
+    v = view(body="Ran on /mnt/disks/disk-1/x and /home/someone/y, mail a@b.com.\nagora_task:\n  id: T")
+    out, deps, gh = run(tmp_path, v)
+    edit = [c for c in gh.called("pr", "edit") if "--body" in c][0]
+    new = edit[edit.index("--body") + 1]
+    assert "/mnt/" not in new and "/home/" not in new and "a@b.com" not in new and "<machine path>" in new and only(out)["fixed"]
+
+
+def test_waits_and_branch_updates(tmp_path: Path) -> None:
+    now = dt.datetime(2026, 12, 28, 12, 0, tzinfo=dt.timezone.utc)
+    cases = [(view(statusCheckRollup=[{"status": "IN_PROGRESS"}]), "wait", "CI is still running"),
+             (view(statusCheckRollup=[], createdAt="2026-12-28T11:55:00Z"), "wait", "no CI reported yet"),
+             (view(createdAt="2026-12-28T11:50:00Z"), "wait", "cool-down"),
+             (view(mergeStateStatus="BEHIND"), "update_branch", "behind its base")]
+    for i, (v, verdict, why) in enumerate(cases):
+        out, _, gh = run(tmp_path / str(i), v, now=now)
+        d = only(out)
+        assert d["verdict"] == verdict and why in d["reasons"][0] and gh.called("pr", "merge") == []
+        assert bool(gh.called("pr", "update-branch")) is (verdict == "update_branch")
+
+
+def test_a_small_green_pull_request_is_merged_at_its_pinned_head(tmp_path: Path) -> None:
+    out, deps, gh = run(tmp_path)
+    d = only(out)
+    assert d["verdict"] == "merge" and d["merged"] is True
+    merge = gh.called("pr", "merge")[0]
+    assert "--squash" in merge and merge[merge.index("--match-head-commit") + 1] == "a" * 40 and "--admin" not in merge
+    assert "Verified and merged" in gh.called("pr", "comment")[0][-1] and deps.ledger.rows("coach_merge")[0]["number"] == 7
+    assert [r[2].get("merged") for r in deps.memory_rows if r[2].get("merged")] == [True]
+
+
+def test_review_only_draft_only_and_the_daily_cap(tmp_path: Path) -> None:
+    out, _, gh = run(tmp_path / "a", pol=policy(review_only_repos=[NWO]))
+    assert only(out)["verdict"] == "review_only" and gh.called("pr", "merge") == [] and "the owner merges" in gh.called("pr", "comment")[0][-1]
+    out, _, gh = run(tmp_path / "b", pol=policy(draft_only_repos=[NWO]))
+    assert only(out)["verdict"] == "review_only"
+    deps, gh, _ = make_deps(tmp_path / "c")
+    deps.ledger.append("coach_merge", NOW, repo="o/r", number=1, head="h", method="--squash")
+    gh.routes[("search", "prs")] = (0, json.dumps([{"repository": {"nameWithOwner": NWO}, "number": 7, "isDraft": False}]), "")
+    gh.routes[("pr", "view")] = (0, json.dumps(view()), "")
+    gh.routes[("pr", "diff")] = (0, DIFF, "")
+    out = coach.coach_once(deps, policy(), max_merges_per_day=1)
+    assert only(out)["verdict"] == "wait" and "daily cap" in only(out)["reasons"][0]
+
+
+def test_merge_failures_are_reported(tmp_path: Path) -> None:
+    out, deps, _ = run(tmp_path, routes={("pr", "merge"): (1, "", "head moved")})
+    assert only(out)["merged"] is False and "head moved" in only(out)["why"] and deps.ledger.rows("coach_merge") == []
+    out, _, gh = run(tmp_path / "x", routes={("repo", "view", NWO, "--json", "squashMergeAllowed,mergeCommitAllowed"): (0, "{}", "")})
+    assert only(out)["merged"] is False and gh.called("pr", "merge") == []
+
+
+def test_what_the_coach_leaves_alone(tmp_path: Path) -> None:
+    out, _, _ = run(tmp_path / "a", view(isDraft=True))
+    assert only(out)["reasons"] == ["draft: waiting for the author"]
+    out, _, _ = run(tmp_path / "b", view(body="no contract", labels=[]))
+    assert "not asking for review" in only(out)["reasons"][0]
+    out, _, _ = run(tmp_path / "c", view(body="no contract", labels=[{"name": coach.REVIEW_LABEL}]))
+    assert only(out)["verdict"] == "merge"  # the label alone opts in
+    out, _, _ = run(tmp_path / "d", view(state="MERGED"))
+    assert "not open" in only(out)["reasons"][0]
+    out, _, _ = run(tmp_path / "e", routes={("pr", "view"): (1, "", "gone")})
+    assert only(out)["verdict"] == "error"
+    deps, gh, _ = make_deps(tmp_path / "f")
+    deps.ledger.append("attempt", NOW, repo=NWO, pr_number=7, outcome="draft_pr_opened")
+    gh.routes[("search", "prs")] = (0, json.dumps([{"repository": {"nameWithOwner": NWO}, "number": 7, "isDraft": False}]), "")
+    assert "hourly loop" in only(coach.coach_once(deps, policy()))["reasons"][0]
+    (deps.home / "ops").mkdir()
+    (deps.home / "ops" / "PAUSE").write_text("")
+    assert "PAUSE" in coach.coach_once(deps, policy())["skipped"]
+    out, _, _ = run(tmp_path / "g", items=[])
+    assert out["decisions"] == []
+
+
+def test_dry_run_decides_and_changes_nothing(tmp_path: Path) -> None:
+    deps, gh, _ = make_deps(tmp_path)
+    gh.routes[("search", "prs")] = (0, json.dumps([{"repository": {"nameWithOwner": NWO}, "number": 7, "isDraft": False}]), "")
+    gh.routes[("pr", "view")] = (0, json.dumps(view(body="see /mnt/disks/x\nagora_task:", mergeStateStatus="BEHIND")), "")
+    gh.routes[("pr", "diff")] = (0, DIFF, "")
+    out = coach.coach_once(deps, policy(), dry_run=True)
+    assert only(out)["verdict"] == "update_branch"
+    assert [c for c in gh.calls if c[:2] in (("pr", "edit"), ("pr", "comment"), ("pr", "merge"), ("pr", "update-branch"))] == []
+
+
+# ---------------------------------------------------------------------------------------------- no CI: the coach's own checks
+def test_without_ci_documentation_merges_other_code_does_not_and_python_runs_the_sandbox(tmp_path: Path) -> None:
+    out, _, _ = run(tmp_path / "a", view(statusCheckRollup=[], files=[{"path": "README.md"}]))
+    assert only(out)["verdict"] == "merge" and "documentation only" in only(out)["reasons"][-1]
+    out, _, _ = run(tmp_path / "b", view(statusCheckRollup=[], files=[{"path": "src/lib.rs"}]))
+    assert only(out)["verdict"] == "changes" and "cannot be verified without CI" in only(out)["reasons"][0]
+    # a real branch on a real remote, checked on the coach's own copy
+    root = tmp_path / "c"
+    root.mkdir()
+    bare = make_remote(root, NWO, {"src/a.py": "x = 1\n"})
+    work = root / "w"
+    git("clone", "-q", str(bare), str(work), cwd=root)
+    git("checkout", "-q", "-b", "agora/agy/fix", cwd=work)
+    (work / "src/a.py").write_text("x = 2\n", encoding="utf-8")
+    git("commit", "-q", "-am", "fix", cwd=work)
+    git("push", "-q", "origin", "agora/agy/fix", cwd=work)
+    head = git("rev-parse", "HEAD", cwd=work)
+    out, _, _ = run(root, view(statusCheckRollup=[], headRefOid=head))
+    assert only(out)["verdict"] == "merge" and only(out)["merged"] is True
+    out, _, _ = run(root, view(statusCheckRollup=[], headRefOid=head, number=8), checks=[{"name": "py_compile", "status": "failed", "detail": "x"}])
+    assert only(out)["verdict"] == "changes" and "checks failed" in only(out)["reasons"][0]
+    out, _, _ = run(root, view(statusCheckRollup=[], headRefOid=head, headRefName="no/such-branch", number=9))
+    assert "cannot be fetched" in only(out)["reasons"][0]
+
+
+# ---------------------------------------------------------------------------------------------- pieces
+def test_opted_in_clean_body_and_comment(tmp_path: Path) -> None:
+    assert coach.opted_in({"labels": [{"name": coach.REVIEW_LABEL}], "body": ""}) and coach.opted_in({"labels": [], "body": "x\nagora_task:\n"})
+    assert not coach.opted_in({"labels": None, "body": None})
+    home = tmp_path / "me"
+    assert coach.clean_body(f"at {home}/x", home) == "at <home>/x"
+    assert "<e-mail>" in coach.clean_body("mail a@b.co", home)
+    for verdict in ("changes", "merged", "review_only"):
+        assert "The rules it applies" in coach.comment(verdict, ["r"])
+
+
+def test_short_term_memory_is_scrubbed_and_best_effort() -> None:
+    sent: list[Any] = []
+
+    class Client:
+        def xadd_turn(self, stream: str, turn: Any) -> str:
+            sent.append((stream, turn))
+            return "1-0"
+
+    class Down:
+        def xadd_turn(self, stream: str, turn: Any) -> str:
+            raise RuntimeError("redis down")
+
+    assert stm.record("agora_coach", "o/r#1", {"token": FAKE_KEY, "verdict": "merge"}, client_factory=Client)
+    stream, turn = sent[0]
+    assert stream == stm.STREAM and turn.harness == "agora_coach" and turn.role == "assistant" and FAKE_KEY not in turn.content and "merge" in turn.content
+    assert stm.record("agora_coach", "o/r#1", {"x": 1}, client_factory=Down) is False
+
+
+def test_the_dream_window_keeps_the_t4_for_the_night_retraining(tmp_path: Path) -> None:
+    deps, gh, _ = make_deps(tmp_path, now=dt.datetime(2026, 12, 29, 2, 30, tzinfo=dt.timezone.utc))
+    out = runner.run_once(deps, policy(), [])
+    assert "dream window 00:00-05:00" in out["reason"] and gh.calls == []
+    deps2, _, _ = make_deps(tmp_path / "b", now=dt.datetime(2026, 12, 29, 2, 30, tzinfo=dt.timezone.utc))
+    assert "dream window" not in runner.run_once(deps2, policy(dream_hours_utc=[0, 0]), []).get("reason", "")
+    for bad in ([5, 0], [0], [0, 25], ["0", 5], [True, 5]):
+        with pytest.raises(PolicyError, match="dream_hours_utc"):
+            policy(dream_hours_utc=bad)

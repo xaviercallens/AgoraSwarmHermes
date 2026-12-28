@@ -313,9 +313,12 @@ def test_hourly_run_and_listen_build_their_dependencies_from_the_policy(tmp_path
     seen: dict[str, Any] = {}
     monkeypatch.setattr(acli.runner, "run_once", lambda deps, pol: seen.update(run=deps) or {"ran": True})
     monkeypatch.setattr(acli.listener, "listen_once", lambda deps, pol, dry_run=False: seen.update(listen=(deps, dry_run)) or {"listened": True})
+    monkeypatch.setattr(acli.coach, "coach_once", lambda deps, pol, dry_run=False: seen.setdefault("coach", []).append(dry_run) or {"coached": True})
     monkeypatch.setattr(acli.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="ruff 0.9.9\n", returncode=0))
     assert main(["autonomy", "hourly-run", "--dry-run", "--state-dir", str(s), "--cache-dir", str(tmp_path / "c")]) == 0
     assert main(["autonomy", "listen", "--state-dir", str(s), "--cache-dir", str(tmp_path / "c")]) == 0
+    assert main(["autonomy", "listen", "--skip-coach", "--state-dir", str(s), "--cache-dir", str(tmp_path / "c")]) == 0
+    assert seen["coach"] == [False]  # once: the second listen skipped the coach
     deps = seen["run"]
     assert deps.dry_run is True and deps.ruff_version == "0.9.9" and deps.state_dir == s and seen["listen"][1] is False
     client = deps.client_factory(policy(), tmp_path / "log.jsonl")

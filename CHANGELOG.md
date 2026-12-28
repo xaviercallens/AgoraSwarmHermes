@@ -6,6 +6,10 @@ pull requests on GitHub.
 ## Unreleased
 
 ### Added
+- **Coach for pull requests of other projects** (`agora_control/hourly_improve/coach.py`, run by `agora-ctl autonomy listen`): pull requests that ask for it (label `agora:review` or an
+  `agora_task:` block) are verified; structuring or large ones are sent back with the rules (label `agora:changes-requested`), private paths in a public description are removed, a branch behind
+  its base is updated, and small green ones are merged at the pinned head. AgoraSwarmHermes is review-only. Every decision of the loop, the listener and the coach goes, scrubbed, to the Redis
+  short-term memory read by the night dream; the junior does not run in the dream window (00:00 to 05:00 UTC by default).
 - **Hourly improvement loop and listener** (`agora-ctl autonomy …`, `src/agora_control/hourly_improve/`, `docs/HOURLY_IMPROVE.md`): once an hour, one of the ten most recently pushed repositories gets a draft
   pull request in which a local open-weight junior fixes **one linter finding** (rules whose safe fix cannot change behaviour); the title and body are generated from the finding and the diff, never from
   the model's words (lesson of the 21 December wave, 3 false descriptions out of 3). A listener re-verifies each such pull request on its own (recorded head, text and diff, linter, sandboxed checks, CI,
