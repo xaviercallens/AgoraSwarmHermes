@@ -6,6 +6,11 @@ pull requests on GitHub.
 ## Unreleased
 
 ### Added
+- **Hourly improvement loop and listener** (`agora-ctl autonomy …`, `src/agora_control/hourly_improve/`, `docs/HOURLY_IMPROVE.md`): once an hour, one of the ten most recently pushed repositories gets a draft
+  pull request in which a local open-weight junior fixes **one linter finding** (rules whose safe fix cannot change behaviour); the title and body are generated from the finding and the diff, never from
+  the model's words (lesson of the 21 December wave, 3 false descriptions out of 3). A listener re-verifies each such pull request on its own (recorded head, text and diff, linter, sandboxed checks, CI,
+  cool-down, caps) and merges inside the owner's dated policy; it watches the default branch after each merge and stops everything if it turns red. Kill switches: `STOP`, `~/ops/PAUSE`,
+  `~/ops/NO_AUTONOMY`. Frozen, research-ledger and verifier repositories are excluded by default; physical-safety repositories are draft-only. 100 % coverage; a dry run on real repositories passed.
 - **Node fidelity tools** (`agora-ctl node …`, `src/agora_control/node_fidelity/`, `docs/NODE_FIDELITY.md`): count the local definitions a human must read
   for a set of Lean statements; list totalisation traps (junk values) with a guard check for named functions; run preregistered mutants on a copy of a
   Lake project (predictions compared with outcomes, negative control, hash pin, removed-name case not counted as a kill); compare a replayed result with its
