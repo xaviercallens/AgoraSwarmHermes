@@ -22,7 +22,8 @@ DIFF = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 
 def view(**over: Any) -> dict[str, Any]:
     base = {"number": 7, "title": "Small fix", "state": "OPEN", "isDraft": False, "headRefOid": "a" * 40, "headRefName": "agora/agy/fix", "baseRefName": "main",
             "createdAt": OLD, "body": "Fix.\n\nagora_task:\n  id: T1", "labels": [], "statusCheckRollup": [{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "author": {"login": "xaviercallens"}, "additions": 1, "deletions": 1, "files": [{"path": "src/a.py"}]}
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "author": {"login": "xaviercallens"}, "additions": 1, "deletions": 1,
+            "files": [{"path": "src/a.py", "additions": 1, "deletions": 1}]}
     return {**base, **over}
 
 
@@ -51,7 +52,7 @@ def only(out: dict[str, Any]) -> dict[str, Any]:
     (view(files=[{"path": ".github/workflows/ci.yml"}]), DIFF, "structuring files"),
     (view(files=[{"path": "pyproject.toml"}, {"path": "src/a.py"}]), DIFF, "structuring files"),
     (view(files=[{"path": "AGENTS.md"}]), DIFF, "structuring files"),
-    (view(additions=290, deletions=20), DIFF, "too large"),
+    (view(files=[{"path": "src/a.py", "additions": 390, "deletions": 20}]), DIFF, "too large"),
     (view(files=[{"path": f"src/f{i}.py"} for i in range(16)]), DIFF, "too large"),
     (view(), DIFF + f"+key = '{FAKE_KEY}'\n", "secret patterns"),
     (view(), DIFF + "+path = '/mnt/disks/disk-1/x'\n", "machine path"),
@@ -229,3 +230,22 @@ def test_the_dream_window_keeps_the_t4_for_the_night_retraining(tmp_path: Path) 
     for bad in ([5, 0], [0], [0, 25], ["0", 5], [True, 5]):
         with pytest.raises(PolicyError, match="dream_hours_utc"):
             policy(dream_hours_utc=bad)
+
+
+def test_data_receipts_and_documentation_do_not_make_a_pull_request_large(tmp_path: Path) -> None:
+    files = [{"path": "results/out.json", "additions": 5000, "deletions": 0}, {"path": "docs/RESULT.md", "additions": 900, "deletions": 10}, {"path": "src/a.py", "additions": 3, "deletions": 1}]
+    out, _, _ = run(tmp_path, view(files=files))
+    assert only(out)["verdict"] == "merge" and only(out)["size"] == {"code_lines": 4, "code_files": 1, "files": 3}
+
+
+def test_the_comments_of_one_pass_are_capped(tmp_path: Path) -> None:
+    deps, gh, _ = make_deps(tmp_path)
+    items = [{"repository": {"nameWithOwner": NWO}, "number": n, "isDraft": False} for n in range(1, 8)]
+    gh.routes[("search", "prs")] = (0, json.dumps(items), "")
+    gh.routes[("pr", "view")] = (0, json.dumps(view(files=[{"path": ".github/x.yml", "additions": 1, "deletions": 0}])), "")
+    gh.routes[("pr", "diff")] = (0, DIFF, "")
+    out = coach.coach_once(deps, policy())
+    assert len(gh.called("pr", "comment")) == coach.MAX_NEW_COMMENTS and sum("deferred" in d for d in out["decisions"]) == 7 - coach.MAX_NEW_COMMENTS
+    gh.calls.clear()
+    coach.coach_once(deps, policy())  # the deferred ones get their comment at the next pass
+    assert len(gh.called("pr", "comment")) == 7 - coach.MAX_NEW_COMMENTS

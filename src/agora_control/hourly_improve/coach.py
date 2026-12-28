@@ -34,7 +34,9 @@ from agora_control.scrubber import scan_secrets
 
 REVIEW_LABEL = "agora:review"
 CHANGES_LABEL = "agora:changes-requested"
-MAX_LINES, MAX_FILES = 300, 15
+MAX_LINES, MAX_FILES = 400, 15  # counted on code files only: data, receipts and documentation do not make a pull request "large"
+MAX_NEW_COMMENTS = 5  # per pass, so that the first pass over many pull requests is not a burst
+CODE_SUFFIXES = frozenset({".py", ".pyi", ".rs", ".lean", ".ts", ".tsx", ".js", ".jsx", ".sh", ".c", ".h", ".cpp", ".hpp", ".go", ".java", ".kt", ".swift", ".jl", ".r", ".R", ".m", ".sql"})
 STRUCTURAL = re.compile(
     r"(^\.github/|^\.gitlab-ci\.yml$|^deploy/|(^|/)third_party/|(^|/)ROADMAP\.md$|(^|/)(pyproject\.toml|setup\.(py|cfg)|requirements[^/]*\.txt|uv\.lock|poetry\.lock|"
     r"Cargo\.(toml|lock)|package(-lock)?\.json|lakefile\.(lean|toml)|lean-toolchain|lake-manifest\.json)$|(^|/)(Dockerfile|Makefile)$|(^|/)(AGENTS|CLAUDE|GEMINI)\.md$|"
@@ -42,7 +44,7 @@ STRUCTURAL = re.compile(
 )
 VIEW = "number,title,state,isDraft,headRefOid,headRefName,baseRefName,createdAt,body,labels,statusCheckRollup,mergeable,mergeStateStatus,author,additions,deletions,files"
 RULES = (
-    "One concern per pull request, at most 300 changed lines and 15 files; split anything larger.",
+    "One concern per pull request, at most 400 changed lines of code in 15 code files; split anything larger (data, receipts and documentation do not count).",
     "CI, deployment, dependency, toolchain and agent-rule files, the roadmap and the licence change only with the owner's explicit word.",
     "No secret, machine path, home path or e-mail address in a public repository, in the code or in the text.",
     "A code change comes with a test, or says why none applies; CI must be green.",
@@ -58,13 +60,14 @@ def opted_in(view: dict[str, Any]) -> bool:
 def assess(view: dict[str, Any], diff: str, *, public: bool, home: Path) -> dict[str, Any]:
     """What the coach sees without running anything: structuring files, size, secrets and private text."""
     files = [f.get("path", "") for f in view.get("files") or []]
-    lines = int(view.get("additions") or 0) + int(view.get("deletions") or 0)
+    code = [f for f in view.get("files") or [] if Path(f.get("path", "")).suffix in CODE_SUFFIXES]
+    lines = sum(int(f.get("additions") or 0) + int(f.get("deletions") or 0) for f in code)
     structural = sorted(p for p in files if STRUCTURAL.search(p))
     added = [ln[1:] for ln in diff.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
     secrets = sorted({h for ln in added for h in scan_secrets(ln)})
     leaks = sorted({p for ln in added if (p := public_text_problem(ln, home))}) if public else []
     body_leak = public_text_problem(view.get("body") or "", home) if public else None
-    return {"files": files, "lines": lines, "structural": structural, "large": lines > MAX_LINES or len(files) > MAX_FILES, "secrets": secrets,
+    return {"files": files, "lines": lines, "code_files": len(code), "structural": structural, "large": lines > MAX_LINES or len(code) > MAX_FILES, "secrets": secrets,
             "leaks": leaks, "body_leak": body_leak}
 
 
@@ -90,7 +93,7 @@ def decide(deps: Deps, policy: Policy, view: dict[str, Any], a: dict[str, Any], 
     if a["structural"]:
         return "changes", [f"structuring files need the owner's word: {', '.join(a['structural'][:8])}"]
     if a["large"]:
-        return "changes", [f"too large to merge on checks alone: {a['lines']} changed lines in {len(a['files'])} files (limit {MAX_LINES} lines, {MAX_FILES} files): split it"]
+        return "changes", [f"too large to merge on checks alone: {a['lines']} changed lines of code in {a['code_files']} code files (limit {MAX_LINES} lines, {MAX_FILES} files): split it, or ask the owner"]
     if a["secrets"]:
         return "changes", [f"added lines match secret patterns: {', '.join(a['secrets'])}"]
     if a["leaks"]:
@@ -171,6 +174,7 @@ def coach_once(deps: Deps, policy: Policy, *, dry_run: bool = False, max_merges_
         out["skipped"] = why
         return out
     ledger = deps.ledger
+    comments = 0
     for item in _search(deps, policy):
         nwo, number = item["repository"]["nameWithOwner"], item["number"]
         d: dict[str, Any] = {"repo": nwo, "number": number, "verdict": "ignored", "reasons": []}
@@ -210,7 +214,7 @@ def coach_once(deps: Deps, policy: Policy, *, dry_run: bool = False, max_merges_
             verdict = "review_only"
         if verdict == "merge" and len(ledger.since("coach_merge", now, 24)) >= max_merges_per_day:
             verdict, reasons = "wait", [f"daily cap of {max_merges_per_day} coach merges reached"]
-        d.update(verdict=verdict, reasons=reasons, ci=ci, size={"lines": a["lines"], "files": len(a["files"])})
+        d.update(verdict=verdict, reasons=reasons, ci=ci, size={"code_lines": a["lines"], "code_files": a["code_files"], "files": len(a["files"])})
         previous = [r for r in ledger.rows("coach") if r["repo"] == nwo and r["number"] == number]
         changed = not previous or (previous[-1]["verdict"], previous[-1]["head"]) != (verdict, view["headRefOid"])
         if changed:
@@ -218,7 +222,12 @@ def coach_once(deps: Deps, policy: Policy, *, dry_run: bool = False, max_merges_
             deps.memory("agora_coach", f"{nwo}#{number}", {"verdict": verdict, "reasons": reasons, "ci": ci, "head": view["headRefOid"][:12], "title": view.get("title", "")})
         if dry_run:
             continue
+        if verdict in ("changes", "review_only") and changed and comments >= MAX_NEW_COMMENTS:
+            d["deferred"] = "comment cap of this pass reached: the comment comes at a later pass"
+            ledger.append("coach", now, repo=nwo, number=number, head="deferred", verdict="deferred", reasons=[], ci=ci, checks=[], title=view.get("title", ""))
+            continue
         if verdict in ("changes", "review_only") and changed:
+            comments += 1
             deps.gh("pr", "comment", str(number), "-R", nwo, "--body", comment(verdict, reasons))
             if verdict == "changes":
                 deps.gh("label", "create", CHANGES_LABEL, "-R", nwo, "--color", "d93f0b", "--description", "The AgoraSwarmHermes coach asks for changes")
