@@ -379,16 +379,19 @@ def test_a_non_local_model_endpoint_is_never_tolerated(tmp_path: Path) -> None:
     deps, _, _ = make_deps(tmp_path)
 
     class Bad:
+        unloaded = False
+
         def chat(self, *a: object, **k: object) -> None:
             raise ow.NonLocalEndpointError("http://elsewhere")
 
         def unload(self) -> None:
-            pass
+            self.unloaded = True
 
-    deps.client_factory = lambda pol, log: Bad()
+    bad = Bad()
+    deps.client_factory = lambda pol, log: bad
     with pytest.raises(ow.NonLocalEndpointError):
         runner.run_once(deps, policy(), repos_json(NWO))
-    assert FakeLease.held == [] and deps.ledger.rows("attempt")[0]["outcome"] == "error"
+    assert FakeLease.held == [] and bad.unloaded and deps.ledger.rows("attempt")[0]["outcome"] == "error"
 
 
 def test_an_edit_that_leaves_the_reported_finding_in_place_is_refused(tmp_path: Path) -> None:
