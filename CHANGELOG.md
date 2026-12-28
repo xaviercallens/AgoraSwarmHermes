@@ -6,6 +6,7 @@ pull requests on GitHub.
 ## Unreleased
 
 ### Added
+- **Dream export** (`agora-ctl autonomy export-dream`): the hourly loop's passing answers become supervised examples and a passing answer against a failing one on the same finding a preference pair, appended once to the night dream's training sets (tier C: deterministic gates, no proof). The loop now saves each attempt's prompt.
 - **Policy settings `ignore_ci` and `public_only`** (owner, 28 Dec 2026): GitHub CI is not considered, the sandboxed checks of the listener and the coach decide; the hourly loop works on public repositories only.
 - **Pre-registrations are structuring for the coach**: a file whose name says pre-registration, protocol or amendment (or a `prereg/` folder) needs the owner's word; on 28 Dec the coach merged HiveMind #1288, a pre-registration, because documentation does not count in the size rule.
 - **Fixes after the first live passes**: a dry run of the listener or the coach no longer writes decisions (the first dry run had filled the ledger with 17 rows the live coach would have taken as done); `agora-ctl autonomy void` retracts rows without erasing them; dry-run attempts use no tries; a file where the junior failed twice is skipped for a week; checks that GitHub never started for a billing reason count as no CI, so the coach's own checks apply.
