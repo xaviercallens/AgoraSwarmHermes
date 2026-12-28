@@ -45,8 +45,10 @@ def ci_state(rollup: Sequence[dict[str, Any]]) -> str:
 BILLING_MARKERS = ("recent account payments have failed", "spending limit needs to be increased")
 
 
-def effective_ci(deps: Deps, nwo: str, rollup: Sequence[dict[str, Any]]) -> str:
-    """`ci_state`, except that checks which GitHub never started for a billing reason count as no CI (the jobs did not run: nothing failed)."""
+def effective_ci(deps: Deps, nwo: str, rollup: Sequence[dict[str, Any]], *, ignore: bool = False) -> str:
+    """`none` when the owner's policy says GitHub CI is not considered. Otherwise `ci_state`, except that checks which GitHub never started for a billing reason count as no CI (the jobs did not run: nothing failed)."""
+    if ignore:
+        return "none"
     state = ci_state(rollup)
     if state != "failed":
         return state
@@ -203,7 +205,7 @@ def decide(deps: Deps, policy: Policy, rec: dict[str, Any], view: dict[str, Any]
 
     The expensive checks depend only on the head commit, so a result already recorded for this head (`cached`) is reused while the pull request waits."""
     nwo = rec["repo"]
-    ci = effective_ci(deps, nwo, view.get("statusCheckRollup") or [])
+    ci = effective_ci(deps, nwo, view.get("statusCheckRollup") or [], ignore=policy.ignore_ci)
     if cached is not None:
         ok, reasons, checks = True, [], cached.get("checks", [])
     else:
@@ -215,7 +217,7 @@ def decide(deps: Deps, policy: Policy, rec: dict[str, Any], view: dict[str, Any]
         return "refused", ["CI failed on this pull request"], checks, ci, True
     if ci == "pending":
         return "wait", ["CI is still running"], checks, ci, True
-    if ci == "none" and age < policy.no_ci_grace_minutes:
+    if ci == "none" and age < policy.no_ci_grace_minutes and not policy.ignore_ci:
         return "wait", [f"no CI reported yet; waiting {policy.no_ci_grace_minutes} minutes before treating the repository as having none"], checks, ci, True
     if age < policy.cooldown_minutes:
         return "wait", [f"cool-down: {policy.cooldown_minutes - age:.0f} more minutes"], checks, ci, True

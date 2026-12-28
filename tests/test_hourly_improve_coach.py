@@ -267,3 +267,22 @@ def test_a_dry_run_of_the_coach_leaves_the_pull_request_new_for_the_live_pass(tm
 
 def test_code_named_protocol_is_not_a_pre_registration() -> None:
     assert not coach.STRUCTURAL.search("src/amcp/protocol.py") and coach.STRUCTURAL.search("docs/E_X_PROTOCOL.md")
+
+
+def test_when_the_policy_ignores_ci_the_coach_decides_on_its_own_checks(tmp_path: Path) -> None:
+    red = view(statusCheckRollup=[{"name": "t", "status": "COMPLETED", "conclusion": "FAILURE"}], files=[{"path": "README.md", "additions": 1, "deletions": 0}])
+    out, _, _ = run(tmp_path / "a", red, pol=policy(ignore_ci=True))
+    assert only(out)["verdict"] == "merge" and only(out)["ci"] == "none" and "not considered" in only(out)["reasons"][0]
+    out, _, _ = run(tmp_path / "b", red)
+    assert only(out)["verdict"] == "changes"
+    with pytest.raises(PolicyError, match="ignore_ci"):
+        policy(ignore_ci="yes")
+
+
+def test_public_only_leaves_private_repositories_out_of_the_loop(tmp_path: Path) -> None:
+    from hourly_world import repo_row
+
+    led = runner.Ledger(tmp_path / "s")
+    rows = [repo_row("xaviercallens/pub", isPrivate=False), repo_row("xaviercallens/priv", isPrivate=True)]
+    assert [r["nameWithOwner"] for r in runner.candidate_repos(rows, policy(public_only=True), led, [], NOW)] == ["xaviercallens/pub"]
+    assert len(runner.candidate_repos(rows, policy(), led, [], NOW)) == 2

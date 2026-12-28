@@ -74,6 +74,10 @@ which the night dream reads to build its training sets. Writing is best effort: 
 The policy keeps the T4 for the night retraining: no junior run between `dream_hours_utc` (default 00:00 to 05:00 UTC). The dream itself (`scripts/run_cron_agora_dream_posttrain.sh`) is
 scheduled by the operator in that window; the listener and the coach, which need no GPU, keep working.
 
+## Owner settings of 28 December 2026
+
+`ignore_ci: true`: GitHub CI is not considered at all (private repositories cannot start jobs); the listener's and the coach's own sandboxed checks decide, so code other than Python and documentation is never merged by the coach. `public_only: true`: the hourly loop opens pull requests in public repositories only.
+
 ## Files, switches, policy
 
 State directory `agora_control/hourly/`: `policy.json` (the owner's, required), `ledger.jsonl`, `last_run.json`, `listener_status.json`, `requests.jsonl` (every model call), `runs/<id>/` (answers and pull
