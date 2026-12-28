@@ -249,3 +249,14 @@ def test_the_comments_of_one_pass_are_capped(tmp_path: Path) -> None:
     gh.calls.clear()
     coach.coach_once(deps, policy())  # the deferred ones get their comment at the next pass
     assert len(gh.called("pr", "comment")) == 7 - coach.MAX_NEW_COMMENTS
+
+
+def test_a_dry_run_of_the_coach_leaves_the_pull_request_new_for_the_live_pass(tmp_path: Path) -> None:
+    deps, gh, _ = make_deps(tmp_path)
+    gh.routes[("search", "prs")] = (0, json.dumps([{"repository": {"nameWithOwner": NWO}, "number": 7, "isDraft": False}]), "")
+    gh.routes[("pr", "view")] = (0, json.dumps(view(files=[{"path": ".github/x.yml", "additions": 1, "deletions": 0}])), "")
+    gh.routes[("pr", "diff")] = (0, DIFF, "")
+    coach.coach_once(deps, policy(), dry_run=True)
+    assert deps.ledger.rows("coach") == [] and deps.memory_rows == [] and gh.called("pr", "comment") == []
+    coach.coach_once(deps, policy())
+    assert len(gh.called("pr", "comment")) == 1
