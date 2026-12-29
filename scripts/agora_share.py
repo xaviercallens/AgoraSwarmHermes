@@ -118,8 +118,13 @@ def kafka(tool: str, args: list[str], stdin: str | None = None) -> str:
     return res.stdout
 
 
+def _gcloud_flags() -> list[str]:
+    bp = os.environ.get("AGORA_GCLOUD_BILLING_PROJECT", "").strip()
+    return [f"--project={bp}", f"--billing-project={bp}"] if bp else []
+
+
 def gcloud(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["gcloud", "storage", *args], input=stdin, capture_output=True, text=True, timeout=300)
+    return subprocess.run(["gcloud", "storage", *args, "--quiet", *_gcloud_flags()], input=stdin, capture_output=True, text=True, timeout=300)
 
 
 def resolve_transport(choice: str | None = None) -> str:
@@ -168,7 +173,7 @@ def publish(sender: str, kind: str, summary: str, files: list[Path], transport: 
     for path, blob in blobs:
         digest = hashlib.sha256(blob).hexdigest()
         uri = f"{BUCKET}/{kind}/{digest[:16]}/{path.name}"
-        subprocess.run(["gcloud", "storage", "cp", "--quiet", str(path), uri], check=True, capture_output=True, timeout=300)
+        subprocess.run(["gcloud", "storage", "cp", "--quiet", *_gcloud_flags(), str(path), uri], check=True, capture_output=True, timeout=300)
         entries.append({"name": path.name, "uri": uri, "sha256": digest})
     payload = {"kind": kind, "summary": summary[:500], "files": entries} | ({"data": extra} if extra is not None else {})
     env = sign_amcp_event(topic_key=TOPIC, event_type="io.hivemind.amcp.dev.share", sender_id=sender, sender_kind="ai_agent",
@@ -244,7 +249,7 @@ def pull(env: SignedAMCPEnvelope, root: Path) -> Path:
         name = Path(f["name"]).name
         if not f["uri"].startswith(BUCKET + "/"):
             raise ValueError(f"refusing URI outside the share prefix: {f['uri']}")
-        subprocess.run(["gcloud", "storage", "cp", "--quiet", f["uri"], str(dest / name)], check=True, capture_output=True, timeout=300)
+        subprocess.run(["gcloud", "storage", "cp", "--quiet", *_gcloud_flags(), f["uri"], str(dest / name)], check=True, capture_output=True, timeout=300)
         if hashlib.sha256((dest / name).read_bytes()).hexdigest() != f["sha256"]:
             (dest / name).unlink()
             raise ValueError(f"hash mismatch for {name}")

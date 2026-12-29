@@ -39,6 +39,8 @@ It never makes a new key off the VM: a new key would sign events that nobody els
 export AGORA_SHARE_KEY_FILE=~/.agora/share.key
 export AGORA_SHARE_TRANSPORT=gcs          # off the VM there is no broker; "auto" would also fall back to gcs
 export AGORA_SHARE_INBOX=~/.agora/inbox   # where `pull` writes files
+# Optional (required under injected access-token auth, e.g. Antigravity Remote devboxes):
+export AGORA_GCLOUD_BILLING_PROJECT=gen-lang-client-0625573011
 ```
 
 `bin/agora-share-remote` runs `scripts/agora_share.py` from your clone with `uv run -p 3.11`.

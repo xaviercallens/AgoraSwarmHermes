@@ -18,6 +18,7 @@ def _isolated(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("AGORA_CONTROL_ROOT", str(tmp_path))
     monkeypatch.delenv("AGORA_SHARE_KEY_FILE", raising=False)
     monkeypatch.delenv("AGORA_SHARE_INBOX", raising=False)
+    monkeypatch.delenv("AGORA_GCLOUD_BILLING_PROJECT", raising=False)
     monkeypatch.setenv("AGORA_SHARE_TRANSPORT", "kafka")
     monkeypatch.setattr(s, "on_home_vm", lambda: True)
 
@@ -229,3 +230,18 @@ def test_event_data_round_trip_new_kinds_and_refusals(tmp_path: Path, monkeypatc
     assert json.loads((tmp_path / "in" / verdict_id / "data.json").read_text())["task_id"] == "t1"
     assert s.main(["--transport", "gcs", "publish", "--from", "agy-x", "--kind", "review_verdict", "--summary", "x"]) == 2
     assert "nothing to publish" in capsys.readouterr().err
+
+
+def test_gcloud_billing_project_flags(monkeypatch) -> None:
+    assert s._gcloud_flags() == []
+    monkeypatch.setenv("AGORA_GCLOUD_BILLING_PROJECT", "my-proj-123")
+    assert s._gcloud_flags() == ["--project=my-proj-123", "--billing-project=my-proj-123"]
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        s.subprocess,
+        "run",
+        lambda cmd, **k: (seen.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1],
+    )
+    s.gcloud(["ls", "gs://b/p/"])
+    assert seen == [["gcloud", "storage", "ls", "gs://b/p/", "--quiet", "--project=my-proj-123", "--billing-project=my-proj-123"]]
+
