@@ -136,3 +136,20 @@ Source to open: Borchsenius and Jessen, *Mean motions and values of the Riemann 
 24. `LITERATURE.md`: is every attribution accurate (Borchsenius-Jessen 1948; Lee 2014; Gonek-Lee 2017; Lamzouri 2019;
     Lamzouri-Lester-Radziwill)? Is the proposition already in the literature in this mixed form (a factor in its critical
     strip times absolutely convergent factors), for instance as a remark in one of these papers?
+
+## Fifth part (added 29 Dec 2026): addenda 2 and 3 of the mixed-case proof
+
+Repository FrustratedOptimality, `main` at `66e3a456` (PR #74). sha256 of `experiments/L6_rarity_law/THEOREM_MIXED_CASE.md`: e5b62fae214f2e26520f74988f32fef0e4f65b0cba1600734f75cf1d258b7d26.
+Same source: Borchsenius and Jessen, Acta Math. 80 (1948), 97-166, pages 139-158.
+
+25. Addendum 2: check that, in the proof of their Theorem 5 (sections 29-31) and Theorem 6 (sections 34-36), the only
+    place where one power series l for every k is needed is estimate (54). Check the local factor
+    l_p(z) = -log(1-z) - log(1-p^-11 z) + log(1 - tau(p) p^-11 z + p^-11 z^2), its uniform convergence to -log(1-z) on
+    |z| <= rho_0 < 1, and the van der Corput argument for (54) with constants independent of p: the Cauchy bounds on
+    psi', psi'', psi''', the choice of rho_1, the four arcs, and the monotonicity of phi' on the arcs with |sin| >= sqrt(3)/2.
+    Try to break it: a prime where |a_p| < 1/2, R < 1, the finitely many small primes.
+26. Addendum 3: check that their Theorem 12 (pages 156-158) uses only the densities, their continuity in (x, sigma) and
+    the majorants K exp(-lambda |x|^2), so that it carries over to G_n; and that sections 45 and 50 only need the linear
+    independence of the log p.
+27. Say whether, if 25 and 26 hold, the conclusion "c_h(sigma_1, sigma_2) = integral of G_sigma(w_h) d sigma, for every
+    11.5 < sigma_1 < sigma_2" follows, and what is still missing for positivity (their Theorem 7, sections 38-40).
