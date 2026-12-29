@@ -43,10 +43,12 @@ def evaluate_5gate_ratchet(
     max_p0_bound: float = 1e-5,
     min_rankme: float = 20.0,
     min_trap_auroc: float = 0.80,
+    allow_tie: bool = False,
 ) -> RatchetPromotionDecision:
     """Promote a nightly open-weight adapter ONLY if all 5 Elenchus/HiveMind gates pass."""
     failed: list[str] = []
-    if metrics.candidate_pass_rate <= metrics.incumbent_pass_rate:
+    worse = metrics.candidate_pass_rate < metrics.incumbent_pass_rate if allow_tie else metrics.candidate_pass_rate <= metrics.incumbent_pass_rate
+    if worse:
         failed.append(
             f"gate1_monotone_improvement: candidate={metrics.candidate_pass_rate:.4f} <= incumbent={metrics.incumbent_pass_rate:.4f}"
         )

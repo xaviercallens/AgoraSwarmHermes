@@ -6,6 +6,7 @@ pull requests on GitHub.
 ## Unreleased
 
 ### Added
+- **Modest night-dream promotion gates** (owner, 29 Dec 2026): ties with the incumbent pass, shuffled-control margin 0.02 (was 0.08), trap AUROC 0.60 (was 0.80); the margin stays positive, so an adapter no better than shuffled-label training is still refused. A night whose adapters were trained and judged now ends `ok` (`promotion`: none/some/all) instead of `degraded`; the strict defaults stay for other callers.
 - **Dream export** (`agora-ctl autonomy export-dream`): the hourly loop's passing answers become supervised examples and a passing answer against a failing one on the same finding a preference pair, appended once to the night dream's training sets (tier C: deterministic gates, no proof). The loop now saves each attempt's prompt.
 - **Policy settings `ignore_ci` and `public_only`** (owner, 28 Dec 2026): GitHub CI is not considered, the sandboxed checks of the listener and the coach decide; the hourly loop works on public repositories only.
 - **Pre-registrations are structuring for the coach**: a file whose name says pre-registration, protocol or amendment (or a `prereg/` folder) needs the owner's word; on 28 Dec the coach merged HiveMind #1288, a pre-registration, because documentation does not count in the size rule.

@@ -181,6 +181,11 @@ def _count_jsonl_rows(path: Path) -> int:
     return sum(1 for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip())
 
 
+# Owner, 29 December 2026: modest promotion gates for the night dream (were: strict improvement, margin 0.08, trap AUROC 0.80).
+# The shuffled-control margin stays positive: an adapter no better than the same training on shuffled labels has learned nothing to promote.
+DREAM_PROMOTION_POLICY: dict[str, Any] = {"min_control_margin": 0.02, "min_trap_auroc": 0.60, "allow_tie": True}
+
+
 def harvest_live_redis_and_refresh_dream(
     paths: AgoraPaths,
     *,
@@ -448,7 +453,7 @@ def run_daily_dream_posttraining_cycle(
                 trap_auroc=float(cand["trap_auroc"]),
                 gwaya_zero_stub_passed=zero_stub_ok,
             )
-            verdict = evaluate_5gate_ratchet(eval_metrics)
+            verdict = evaluate_5gate_ratchet(eval_metrics, **DREAM_PROMOTION_POLICY)
             eval_rows = cand.get("eval_rows") or {}
             if not eval_rows or min(eval_rows.values()) < MIN_EVAL_ROWS:
                 verdict = replace(
@@ -494,17 +499,20 @@ def run_daily_dream_posttraining_cycle(
     post_vram_mib = int((vram_probe_fn or query_t4_free_vram_mib)())
     vram_guard_ok = (post_vram_mib >= TESLA_T4_VRAM_GUARD_MIB) or (hw_plan.selected_device == "cpu" and post_vram_mib == 0)
 
-    all_promoted = (
-        True
-        if mode == "consolidate-only" or training_skipped
-        else (len(adapter_decisions) > 0 and all(d["ratchet_verdict"]["promoted"] for d in adapter_decisions))
-    )
+    n_promoted = sum(1 for d in adapter_decisions if d["ratchet_verdict"]["promoted"])
+    trained = mode == "full-posttrain" and not training_skipped
+    # A night whose adapters were trained and judged is a successful night, promoted or not: refusing an adapter is the gates working.
+    # It is degraded only when training was due and produced nothing to judge.
+    all_promoted = (not trained) or len(adapter_decisions) > 0
+    promotion = "not_trained" if not trained else ("all" if adapter_decisions and n_promoted == len(adapter_decisions) else ("some" if n_promoted else "none"))
 
     receipt: dict[str, Any] = {
         "schema": "agora.dream.daily_posttrain_receipt/1.0",
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "mode": mode,
         "status": "ok" if (harvest_rep["wiki_lint_passed"] and all_promoted and vram_guard_ok) else "degraded",
+        "promotion": promotion,
+        "promotion_policy": DREAM_PROMOTION_POLICY,
         "hardware_plan": asdict(hw_plan),
         "post_run_free_vram_mib": post_vram_mib,
         "vram_headroom_guard_4300_mib_respected": vram_guard_ok,
