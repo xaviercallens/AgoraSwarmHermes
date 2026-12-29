@@ -77,3 +77,12 @@ nice -n 19 pytest -p no:cacheprovider -v tests/ \
   experiments/wp12_gpu_hodge_scale/ \
   experiments/wp13_parrinello_rahman_swarm/
 ```
+
+## Post-`v0.2.0-exploratory` Pre-Registered Extension PRs (`WP14` & `WP15`, Issues `#45` & `#46`)
+
+While `v0.2.0-exploratory` (`0ee3f13`) remains immutable for single-checkout cold replay above, two additional path-disjoint, coach-clean (`<= 400` Python LOC) pre-registered extensions resolving `LL-18` and `LL-17` are open for cross-model V2 review:
+
+| Lot & Tracking Issue | Prereg PR & Tag (Frozen Before Code) | Implementation PR & Head | Deterministic Summary SHA-256 & Key Findings |
+| :--- | :--- | :--- | :--- |
+| **`WP14`** (Issue `#45`) | `PR #47` (`d10884a`, tag `prereg/DSDL-WP14-GAUSS-BONNET-EISENSTEIN-01`) | `PR #49` (`b833500`, `feat/wp14-gauss-bonnet-eisenstein`, `315` Python LOC + `231` Lean LOC) | `573df58212c67e6c2747a16df909713a49eb5947103e357d6d7b63963d985577` — `14/14` constructive `0`-`Classical.choice` `Lean 4.26.0` theorems (`12/12` mutants killed), `240/240` flat-torus $\sum (6 - z_i) = 0$ vs `3/3` $S^2$ $\sum (6 - z_i) = 12$, and `96/96` 6-regular HNF variable-cell Yukawa convergence collapsing `LL-18` on non-Loeschian $N = 35$ and prime $N = 41$ to `0.0` (`<= 1e-12`). |
+| **`WP15`** (Issue `#46`) | `PR #48` (`86264c4`, tag `prereg/DSDL-WP15-IHARA-TAP-HIGHGIRTH-01`) | `PR #50` (`de045fe`, `feat/wp15-ihara-tap-highgirth`, `330` Python LOC) | `4aea72fbcd9afe9d59ce285d02d14a37700f49087c015f48cab815f2f62a07e6` — `0.0` $\mathbb{Z}_2$ gauge drift across `40` random gauges at $N = 512$, `5/5` strata improved over `WP12` (`86.25%` win rate), `+11.00` super-additive `Ihara + TAP` synergy closing `73.11%` of `LL-17` on $d=8$ girth-6 (`33.125 -> 8.9062` residual OGP gap), and `+6.06` superiority over 110-sweep `SA` on exact global BFS girth-8 cubic spin glasses (`12/12` Mattis ground states exact). |
