@@ -224,3 +224,16 @@ def test_cli_loop_plan(tmp_path: Path, capsys) -> None:
     assert cli_main(base) == 2
     capsys.readouterr()
     assert cli_main(["--control-root", str(tmp_path), "loop", "plan", "--pr-body", str(tmp_path / "missing.md")]) == 2
+
+
+def test_dream_promotion_policy_is_modest_but_still_needs_a_real_gain() -> None:
+    from agora_control.loops.daily_posttrain_engine import DREAM_PROMOTION_POLICY
+    from agora_control.loops.nightly_distillation_loop import CandidateEvalMetrics, evaluate_5gate_ratchet
+
+    def m(cand: float, inc: float, shuf: float, auroc: float) -> CandidateEvalMetrics:
+        return CandidateEvalMetrics(adapter_id="a", incumbent_pass_rate=inc, candidate_pass_rate=cand, shuffled_control_pass_rate=shuf, wiki_prose_delta_abs=0.0,
+                                    max_p0_annihilation=0.0, rankme=50.0, trap_auroc=auroc, gwaya_zero_stub_passed=True)
+    assert evaluate_5gate_ratchet(m(0.76, 0.76, 0.73, 0.62), **DREAM_PROMOTION_POLICY).promoted  # tie with the incumbent, 3 points over shuffled, AUROC 0.62
+    night = evaluate_5gate_ratchet(m(0.7240, 0.7634, 0.7251, 0.5639), **DREAM_PROMOTION_POLICY)  # gwaya, night of 29 Dec 2026
+    assert not night.promoted and len(night.failed_gates) == 3
+    assert not evaluate_5gate_ratchet(m(0.76, 0.76, 0.73, 0.62)).promoted  # the strict defaults are unchanged for other callers

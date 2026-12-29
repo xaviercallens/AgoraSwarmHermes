@@ -318,7 +318,7 @@ def test_full_posttrain_promotion_vs_ratchet_rejection_and_cli(tmp_path: Path) -
         ollama_ps_fn=lambda: [],
         worker_runner_fn=_bad_worker,
     )
-    assert bad_res["status"] == "degraded"
+    assert bad_res["status"] == "ok" and bad_res["promotion"] == "none"  # judged and refused: the gates worked
     assert bad_res["adapter_promotions"][0]["ratchet_verdict"]["promoted"] is False
     assert "gwaya" not in bad_res["promoted_symlinks"]
 
