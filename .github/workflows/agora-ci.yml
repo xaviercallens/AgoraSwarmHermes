@@ -55,9 +55,12 @@ jobs:
           from agora_control.elenchus_gate import run_gate_on_files
 
           root = Path(".")
+          # Statements without proofs, on purpose: comparator/README.md. Only this one file is left out.
+          statement_files = {Path("comparator/AmcpChallenge.lean")}
           targets = [
               p for p in sorted(root.rglob("*"))
               if p.is_file()
+              and p not in statement_files
               and ".git" not in p.parts
               and "corpus" not in p.parts
               and ".lake" not in p.parts
@@ -75,3 +78,24 @@ jobs:
         run: |
           pytest -v --cov=agora_control --cov-fail-under=95
           rm -f .coverage
+
+  compare-amcp-statements:
+    name: AMCP proofs against their separate statements (lake comparator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Controls of the runner (a failed build must not pass for a refusal)
+        run: python3 comparator/run_comparator.py --self-test
+
+      - name: Install elan and bubblewrap
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -q && sudo apt-get install -y -q bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: One comparison accepted, three refused for the right reason
+        run: python3 comparator/run_comparator.py

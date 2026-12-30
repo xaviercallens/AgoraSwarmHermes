@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 from typing import Literal
 
+from agora_control.lean_lock import context_violations, strip_lean_comments, unlocked_names
 from agora_control.scrubber import scan_secrets
 
 
@@ -59,20 +60,13 @@ class GateResult:
         return 1
 
 
-def _strip_lean_comments(source: str) -> str:
-    """Remove `--` line comments and `/- ... -/` block comments while preserving line numbers."""
-    without_blocks = re.sub(r"/-.*?-/", lambda m: "\n" * m.group(0).count("\n"), source, flags=re.DOTALL)
-    lines = [re.sub(r"--.*$", "", ln) for ln in without_blocks.splitlines()]
-    return "\n".join(lines)
-
-
 def _line_of_offset(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
 def _normalize_lean_header(text: str) -> str:
     """Extract and canonicalize a Lean theorem/lemma signature up to `:=` (comments stripped, whitespace collapsed)."""
-    stripped = _strip_lean_comments(text)
+    stripped = strip_lean_comments(text)
     m = re.search(r"\b(?:theorem|lemma)\s+.+?(?::=)", stripped, flags=re.DOTALL)
     header = m.group(0) if m else stripped
     header = header.removesuffix(":=").strip()
@@ -99,17 +93,47 @@ def verify_lean_statement_lock(expected_signature: str, candidate_source: str, *
     return []
 
 
+def verify_lean_definition_lock(
+    expected_signature: str, expected_context: str | None, candidate_source: str, *, filename: str = "<memory>"
+) -> list[GateFinding]:
+    """Check the definitions behind a locked statement, not only its text (see `agora_control.lean_lock`).
+
+    With `expected_context` (the definitions, imports, namespaces and notations the statement rests on), any change to it blocks.
+    Without it, a candidate that itself declares a name the statement uses gets a warning: nothing says what that name should
+    mean, so the statement is not really locked.
+    """
+    if expected_context is not None:
+        return [
+            GateFinding("ELENCHUS_DEFINITION_SUBSTITUTION", "block", filename, 1, f"Definition-lock violation: {problem}")
+            for problem in context_violations(expected_context, expected_signature, candidate_source)
+        ]
+    names = unlocked_names(expected_signature, candidate_source)
+    if not names:
+        return []
+    return [
+        GateFinding(
+            code="ELENCHUS_UNLOCKED_DEFINITION",
+            severity="warn",
+            file=filename,
+            line=1,
+            message=f"The locked statement uses {', '.join(names)}, which the candidate declares; pass expected_context to lock them.",
+        )
+    ]
+
+
 def check_lean_source(
     source: str,
     *,
     filename: str = "<memory>",
     expected_signature: str | None = None,
+    expected_context: str | None = None,
 ) -> list[GateFinding]:
-    """Audit Lean 4 source for statement substitution, wind-eggs, sorry/admit, unsafe/custom axiom, and secrets."""
+    """Audit Lean 4 source for statement or definition substitution, wind-eggs, sorry/admit, unsafe/custom axiom, and secrets."""
     findings: list[GateFinding] = []
     if expected_signature is not None:
         findings.extend(verify_lean_statement_lock(expected_signature, source, filename=filename))
-    cleaned = _strip_lean_comments(source)
+        findings.extend(verify_lean_definition_lock(expected_signature, expected_context, source, filename=filename))
+    cleaned = strip_lean_comments(source)
 
     for m in _WIND_EGG_PROP_TRUE_RE.finditer(cleaned):
         findings.append(

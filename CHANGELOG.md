@@ -5,7 +5,15 @@ pull requests on GitHub.
 
 ## Unreleased
 
+### Security
+- **The statement lock now covers definitions** (`agora_control.lean_lock`): a candidate could keep the text of a theorem, replace a definition behind it by something trivial, and get Tier A from `verify_lean_file`. The
+  caller now gives the definitions (`expected_context`); without them, a candidate that declares its own definitions for a locked statement gets no tier. Lean comments are read as Lean reads them (nested, and not
+  inside strings): a `sorry` between two strings, or a theorem inside a nested comment, could escape the gate (corpus entry `E7`).
+- **AMCP events: the reader checks the lifetime itself.** A signed event with a lifetime over one hour (or NaN), dated more than 30 s in the future, or from an unknown kind of sender was accepted, although the Lean model
+  says otherwise for the lifetime. Same limits as HiveMind's transport.
+
 ### Added
+- **AMCP statements apart from their proofs** (`comparator/`): three statements a human can read on one page, compared with the Lean proofs by `lake comparator` in CI, with three negative controls.
 - **Modest night-dream promotion gates** (owner, 29 Dec 2026): ties with the incumbent pass, shuffled-control margin 0.02 (was 0.08), trap AUROC 0.60 (was 0.80); the margin stays positive, so an adapter no better than shuffled-label training is still refused. A night whose adapters were trained and judged now ends `ok` (`promotion`: none/some/all) instead of `degraded`; the strict defaults stay for other callers.
 - **Dream export** (`agora-ctl autonomy export-dream`): the hourly loop's passing answers become supervised examples and a passing answer against a failing one on the same finding a preference pair, appended once to the night dream's training sets (tier C: deterministic gates, no proof). The loop now saves each attempt's prompt.
 - **Policy settings `ignore_ci` and `public_only`** (owner, 28 Dec 2026): GitHub CI is not considered, the sandboxed checks of the listener and the coach decide; the hourly loop works on public repositories only.

@@ -91,7 +91,7 @@ def test_ratchet_passes_real_corpus_and_append_only_check() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     rep = run_ratchet(repo_root / "corpus", include_self_test=True)
     assert rep.all_passed
-    assert rep.entries_checked == 8
+    assert rep.entries_checked == 9
     assert rep.e5_absence_verified
     assert rep.self_test_passed
 
