@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 from typing import Literal
 
 
 ExecutionTier = Literal["local_open_weight", "frontier_subscription"]
 FrontierFamily = Literal["anthropic", "google"]
+# How the result of a task can be checked (proposal of 2026-12-30, docs/PROPOSAL_VERIFICATION_LADDER_ROUTER.md):
+#   exact     -> a deterministic oracle decides (Lean kernel, comparator, sandboxed tests, exact arithmetic)
+#   recompute -> an independent recomputation with another tool or code
+#   review    -> a blind review by another model family
+#   human     -> a human specialist, after the cross-family review
+VerificationKind = Literal["exact", "recompute", "review", "human"]
+VERIFICATION_LEVELS: dict[str, tuple[int, ...]] = {
+    "exact": (1,),
+    "recompute": (2,),
+    "review": (3,),
+    "human": (3, 4),
+}
+DEFAULT_MAX_PENDING_REVIEWS = 2
 
 
 @dataclass(frozen=True)
@@ -134,6 +147,14 @@ class RouteDecision:
     fusion_mode: str  # "single_specialist" | "sparse_topk_tsvm" | "frontier_direct"
     max_local_repair_turns: int
     rationale: str
+    # "unspecified" keeps the behaviour of callers that do not say how the result is checked.
+    verification_kind: str = "unspecified"
+    verification_levels_required: tuple[int, ...] = ()
+    # "exact_verifier_verdict" when an oracle decides; otherwise the repair-turn budget.
+    escalation_signal: str = "repair_turns"
+    # True when the repository already has as many lots waiting for review as allowed:
+    # the task must wait, the router does not open new production work.
+    queued_for_review_capacity: bool = False
 
 
 @dataclass
@@ -144,6 +165,11 @@ class RoutingTelemetry:
     frontier_calls: int = 0
     escalations_captured_for_distill: int = 0
     history: list[dict[str, str]] = field(default_factory=list)
+    # Outcomes decided by a verifier, counted, never estimated. A call that no verifier judged is in neither.
+    accepted_local: int = 0
+    accepted_frontier: int = 0
+    rejected_local: int = 0
+    rejected_frontier: int = 0
 
     @property
     def total_calls(self) -> int:
@@ -157,6 +183,32 @@ class RoutingTelemetry:
 
     def meets_target(self, target_local_ratio: float = 0.40) -> bool:
         return self.total_calls > 0 and self.local_ratio >= target_local_ratio
+
+    @property
+    def accepted_total(self) -> int:
+        return self.accepted_local + self.accepted_frontier
+
+    @property
+    def accepted_local_ratio(self) -> float:
+        """Share of verifier-accepted results that came from a local model (0.0 when nothing was accepted)."""
+        if self.accepted_total == 0:
+            return 0.0
+        return self.accepted_local / self.accepted_total
+
+    def meets_accepted_target(self, target_local_ratio: float = 0.40) -> bool:
+        return self.accepted_total > 0 and self.accepted_local_ratio >= target_local_ratio
+
+    def record_outcome(self, *, tier: ExecutionTier, accepted: bool) -> None:
+        """Record the verdict of a verifier on one result."""
+        if tier == "local_open_weight":
+            if accepted:
+                self.accepted_local += 1
+            else:
+                self.rejected_local += 1
+        elif accepted:
+            self.accepted_frontier += 1
+        else:
+            self.rejected_frontier += 1
 
     def record(self, *, tier: ExecutionTier, model: str, domain: str, escalated: bool = False) -> None:
         if tier == "local_open_weight":
@@ -202,6 +254,9 @@ def route_task(
     telemetry: RoutingTelemetry | None = None,
     target_local_ratio: float = 0.40,
     prefer_frontier_family: FrontierFamily = "anthropic",
+    verification_kind: VerificationKind | None = None,
+    pending_reviews: int = 0,
+    max_pending_reviews: int = DEFAULT_MAX_PENDING_REVIEWS,
 ) -> RouteDecision:
     """Route a task with >=40% local open-weight priority, Lesson I4 split, and TSV-M rule."""
     matches = _match_specialists(prompt)
@@ -258,6 +313,28 @@ def route_task(
             ),
         )
 
-    if telemetry is not None:
+    if verification_kind is not None:
+        if verification_kind not in VERIFICATION_LEVELS:
+            raise ValueError(f"unknown verification_kind: {verification_kind!r}")
+        if pending_reviews < 0 or max_pending_reviews < 0:
+            raise ValueError("pending_reviews and max_pending_reviews must be >= 0")
+        queued = pending_reviews >= max_pending_reviews
+        note = f" Verification: {verification_kind} (levels {list(VERIFICATION_LEVELS[verification_kind])})."
+        if queued:
+            note += (
+                f" Queued: {pending_reviews} lots already wait for review (limit {max_pending_reviews});"
+                " no new production work is opened."
+            )
+        decision = replace(
+            decision,
+            verification_kind=verification_kind,
+            verification_levels_required=VERIFICATION_LEVELS[verification_kind],
+            escalation_signal="exact_verifier_verdict" if verification_kind == "exact" else "repair_turns",
+            queued_for_review_capacity=queued,
+            rationale=decision.rationale + note,
+        )
+
+    # A queued task makes no model call, so it is not counted as one.
+    if telemetry is not None and not decision.queued_for_review_capacity:
         telemetry.record(tier=decision.execution_tier, model=decision.primary_model, domain=decision.domain)
     return decision
