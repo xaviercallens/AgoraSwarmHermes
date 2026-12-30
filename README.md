@@ -20,7 +20,7 @@ It unifies **Hermes Agent**, **Claude Code**, **Google Antigravity (`agy`)**, **
 ```mermaid
 flowchart TD
     Human["Human Principal (Goals G0-G5 & Tier-A Statement Adequacy)"]
-    PR["GitHub PR Task Contracts + AMCP CloudEvents 1.0 (Ed25519 / Kafka)"]
+    PR["GitHub PR Task Contracts + AMCP CloudEvents 1.0 (HMAC-SHA256 / Kafka)"]
 
     subgraph Cockpits["Layer 1 — Multi-Harness Agent Cockpits (Isolated Git Worktrees)"]
         Hermes["Hermes Agent Supervisor"]
@@ -65,7 +65,7 @@ All core invariants of **AgoraSwarmHermes** are formalized and kernel-checked in
 | [`AgoraSpec/EpistemicElenchus.lean`](lean4/AgoraSpec/EpistemicElenchus.lean) | **11** | Strict hierarchy `X < C < L < B < A`; LLM outputs capped at `X`; Tier A kernel + standard-axiom soundness; constructive CryptoShield (`0 Classical.choice`); Tier B failing negative control; `E5` refusal on `0` subjects or missing tool; **`statement_lock_blocks_theorem_substitution`** |
 | [`AgoraSpec/Routing4060.lean`](lean4/AgoraSpec/Routing4060.lean) | **13** | **`progressive_ramp_10_20_30_40_monotone`**; **`gwen_strictly_last_resort_in_openweight_cascade`**; **`curriculum_difficulty_order_strict`** (`simple < facile < moyen`); **`grpo_verifier_reward_strict_separation`**; `40%` local ratio (`3:2` bound); strict `Producer != Verifier`; **Lesson I4** adapter disjointness; TSV-M `> 6` specialists |
 | [`AgoraSpec/SecondBrainWiki.lean`](lean4/AgoraSpec/SecondBrainWiki.lean) | **5** | SHA-256 immutability of `raw/` (single & batch); Tier A/B wiki pages require cryptographic oracle receipts; `/second-brain-lint` soundness; zero-secret ingestion guard |
-| [`AgoraSpec/GovernanceAmcp.lean`](lean4/AgoraSpec/GovernanceAmcp.lean) | **8** | Human sovereignty over `dev.decision` events; AMCP Ed25519 signature verification; **Rule R-82** path firewall (`/opt/hivemind/t4`, `.claude/settings.json`, `raw/`, `corpus/manifest.json`); append-only manifest monotonicity; mandatory kill criterion per goal |
+| [`AgoraSpec/GovernanceAmcp.lean`](lean4/AgoraSpec/GovernanceAmcp.lean) | **8** | Human sovereignty over `dev.decision` events; AMCP event acceptance (the signature check is an input of the model; the code uses HMAC-SHA256); **Rule R-82** path firewall (`/opt/hivemind/t4`, `.claude/settings.json`, `raw/`, `corpus/manifest.json`); append-only manifest monotonicity; mandatory kill criterion per goal |
 | [`AgoraSpec/HardwareFinOpsNightly.lean`](lean4/AgoraSpec/HardwareFinOpsNightly.lean) | **7** | Tesla T4 `>= 4,300 MiB` free VRAM preservation; exclusive GPU lease non-preemption; 5-gate nightly promotion ratchet; Reachy Mini non-clamping CBF safety; GCP `<= $150/mo` FinOps & `min-instances=0` compliance |
 | **Total (`AgoraSpec.lean`)** | **44** | **`0 sorryAx`, `0` custom axioms (`{Classical.choice, Quot.sound, propext}` only)** |
 
@@ -229,6 +229,6 @@ CUDA_VISIBLE_DEVICES="" pytest -v --cov=agora_control --cov-fail-under=95
 - **External TUI Boundary:** [`configs/claude-squad.config.json`](configs/claude-squad.config.json) configures the optional external `cs` (`Claude Squad`) terminal multiplexer as an isolated standalone binary; no AGPL-3.0 code is linked or vendored in this repository.
 - **Sister Repositories:**
   - [HiveMind](https://github.com/xaviercallens/HiveMind) — OpenRouter & distributed volunteer GPU swarm (`hivemind/jepa-leanlm-v3`, `hivemind/deepseek-lean`, `hivemind/goedel-lean`)
-  - [AMCP](https://github.com/xaviercallens/amcp) — Agent Mesh Communication Protocol (`CloudEvents 1.0` + Ed25519 over Kafka)
+  - [AMCP](https://github.com/xaviercallens/amcp) — Agent Mesh Communication Protocol (Java framework, `CloudEvents 1.0`)
   - [GWAYA-GwenLayaOpenModel](https://github.com/xaviercallens/GWAYA-GwenLayaOpenModel) — Open-weight coding & neuro-symbolic model family
   - [xclaurst](https://github.com/xaviercallens/xclaurst) & [xdeer-flow](https://github.com/xaviercallens/xdeer-flow) — Rust coding harness & deep scientific research workflows

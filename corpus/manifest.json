@@ -66,6 +66,14 @@
       "should_fail": false,
       "expected_codes": [],
       "origin": "False-positive control: valid non-stub Python function"
+    },
+    {
+      "id": "E7_lean_sorry_between_strings",
+      "file": "fixtures/e7_sorry_between_strings.lean",
+      "language": "lean4",
+      "should_fail": true,
+      "expected_codes": ["ELENCHUS_SORRY_OR_ADMIT"],
+      "origin": "Comment markers inside string literals hid the code between them from the gate (30 Dec 2026)"
     }
   ]
 }
