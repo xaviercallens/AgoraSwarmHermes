@@ -76,6 +76,15 @@ agora_task:
 2. **Session B / VM T4 (Vérificateur Goldfish — famille distincte)** : lance `scripts/run_egm_goldfish_t4_when_free.sh` (`07:00-16:59 UTC`) ou `agora-ctl egm-verify --allow-cpu-dry-run` (CPU/CI), produisant `YYYY-MM-DD_EGM_DRIFT_REPORT.md` + `egm_goldfish_verifier_receipt.json` + `.sha256`.
 3. **Propriétaire (`H-TIER` / `H-GCP`)** : relit le Drift Report et décide la fusion ou la promotion de tier.
 
+### Demander une relecture à l'aveugle (échelle de vérification, objectif G6)
+
+Une relecture de niveau 3 (`docs/PLAN_VERIFICATION_LADDER.md`) se demande ainsi, et jamais à la famille du producteur :
+
+1. **Archive** : `agora-ctl ladder pack --repo DÉPÔT --commit COMMIT --out blind.tar --exclude 'results/**'` (un motif `--exclude` par résultat à cacher) ; `agora-ctl ladder verify-pack --archive blind.tar --exclude …` doit répondre `accepted`.
+2. **Erreur témoin** : `agora-ctl ladder canary-seal --description … --ledger REGISTRE --lot-id LOT --repo DÉPÔT --verifier agy` dépose l'engagement et rend le sel, à garder hors de la demande ; l'erreur entre dans l'archive seulement, par `pack --overlay CHEMIN=FICHIER`.
+3. **Dossier de relecture** : la demande contient un bloc `review_scope:` avec `allowed_paths: [...]` ; `agora-ctl ladder scope --base … --head … --request DEMANDE.md` doit sortir avec 0 avant tout verdict.
+4. **Verdict** : le vérificateur rend son verdict dans ce dossier ; `canary-reveal … --found` (ou sans `--found`) enregistre si l'erreur témoin a été trouvée, et sans elle le rapport ne compte pas. `agora-ctl ladder capacity` dit si un nouveau lot peut s'ouvrir (code 1 : deux lots attendent déjà).
+
 ## Intégration AMCP Kafka de Claude Code et agy (23 déc. 2026)
 - Commande commune pour toutes les sessions de la VM : `agora-share` (`bin/agora-share`, lien dans `~/.local/bin`), qui appelle
   `scripts/agora_share.py` avec l'environnement du dépôt : `inbox`, `publish --from <session> --kind result|doc|skill --summary … fichiers`, `pull <id>`.

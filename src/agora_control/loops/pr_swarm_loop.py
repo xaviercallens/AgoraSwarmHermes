@@ -11,6 +11,7 @@ import yaml
 
 from agora_control.config import is_protected_path
 from agora_control.goals import GoalRegister
+from agora_control.routing import VERIFICATION_LEVELS
 
 
 ExecutionMode = Literal["single_harness", "cas_factory", "cs_interactive", "xdeer_research"]
@@ -35,6 +36,7 @@ class PRTaskContract:
     preferred_harness: str
     touched_paths: tuple[str, ...]
     auto_merge_eligible: bool
+    verification_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,13 @@ def parse_pr_task_contract(markdown_body: str) -> PRTaskContract:
     mode = str(task.get("execution_mode", "single_harness"))
     if mode not in ("single_harness", "cas_factory", "cs_interactive", "xdeer_research"):
         raise ValueError(f"Unsupported execution_mode '{mode}'")
+    verification_kind = None
+    if "verification_kind" in task:
+        verification_kind = task["verification_kind"]
+        if not isinstance(verification_kind, str) or verification_kind not in VERIFICATION_LEVELS:
+            raise ValueError(
+                f"Unsupported verification_kind {verification_kind!r} (allowed: {', '.join(VERIFICATION_LEVELS)})"
+            )
     return PRTaskContract(
         task_id=str(task["id"]),
         goal_id=str(task.get("goal_id", "")),
@@ -69,6 +78,7 @@ def parse_pr_task_contract(markdown_body: str) -> PRTaskContract:
         preferred_harness=str(task.get("preferred_harness", "auto")),
         touched_paths=tuple(str(p) for p in task.get("touched_paths", [])),
         auto_merge_eligible=bool(task.get("auto_merge_eligible", False)),
+        verification_kind=verification_kind,
     )
 
 
