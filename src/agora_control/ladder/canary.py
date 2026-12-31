@@ -18,8 +18,10 @@ import json
 import re
 import secrets
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
+
+from agora_control.ladder._validate import parse_utc, require_name, require_text
 
 SALT_BYTES = 32
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
@@ -51,7 +53,7 @@ def seal(description: str, salt: bytes) -> str:
     # A fixed salt length keeps the salt/description boundary unambiguous.
     if not isinstance(salt, bytes) or len(salt) != SALT_BYTES:
         raise ValueError(f"salt must be exactly {SALT_BYTES} bytes")
-    _require_text(description, "description")
+    require_text(description, "description")
     return hashlib.sha256(salt + b"\n" + description.encode("utf-8")).hexdigest()
 
 
@@ -66,11 +68,6 @@ def verify_reveal(commitment: str, salt: bytes, description: str) -> bool:
     return hmac.compare_digest(commitment, expected)
 
 
-def _require_text(value: object, name: str) -> None:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} must be a non-empty string")
-
-
 def _require_lot_id(value: object) -> None:
     if not isinstance(value, str) or not _LOT_ID.fullmatch(value):
         raise ValueError("lot_id must be ASCII letters and digits joined by . _ : / or -")
@@ -82,19 +79,12 @@ def _require_verifier(value: object) -> None:
 
 
 def _require_utc(value: object) -> datetime:
-    _require_text(value, "utc")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise ValueError("utc is not an ISO 8601 timestamp") from None
-    if parsed.utcoffset() != timedelta(0):
-        raise ValueError("utc must carry a zero UTC offset")
-    return parsed
+    return parse_utc(value, "utc")
 
 
 def _check_plant(entry: dict) -> None:
     _require_lot_id(entry["lot_id"])
-    _require_text(entry["repo"], "repo")
+    require_name(entry["repo"], "repo")
     _require_verifier(entry["verifier"])
     commitment = entry["commitment"]
     if not isinstance(commitment, str) or not _HEX_64.fullmatch(commitment):

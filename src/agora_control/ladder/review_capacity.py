@@ -13,23 +13,19 @@ from pathlib import Path
 import re
 from typing import Any, Iterable, NamedTuple
 
+from agora_control.ladder._validate import parse_utc
 from agora_control.routing import DEFAULT_MAX_PENDING_REVIEWS, RouteDecision, route_task
 
 REQUEST_KIND = "review_request"
 VERDICT_KIND = "review_verdict"
 
-_UTC_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(?:Z|\+00:00)")
 # "name" or "owner/name", in the ASCII characters GitHub allows; a "." or ".." component is refused apart.
 _REPO_RE = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?")
 
 
 def _parse_utc(value: Any) -> datetime:
-    """Parse ``YYYY-MM-DDTHH:MM:SS[.f](Z|+00:00)``; anything else is refused."""
-    match = _UTC_RE.fullmatch(value) if isinstance(value, str) else None
-    if match is None:
-        raise ValueError(f"not an ISO 8601 UTC timestamp: {value!r}")
-    base, fraction = match.groups()
-    return datetime.fromisoformat(f"{base}.{(fraction or '').ljust(6, '0')}+00:00")
+    """Parse ``YYYY-MM-DDTHH:MM:SS[.f]Z``; anything else is refused (same rule as the canary ledger)."""
+    return parse_utc(value, "timestamp")
 
 
 def _require_name(value: Any, field: str) -> str:

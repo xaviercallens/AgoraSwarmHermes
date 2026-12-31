@@ -59,8 +59,9 @@ def test_seal_refuses_empty_description(text):
 
 def test_shifted_split_cannot_open_a_commitment():
     salt = b"s" * 32
-    commitment = canary.seal("a\nb", salt)
+    commitment = hashlib.sha256(salt + b"\n" + b"a\nb").hexdigest()  # a description with a newline can no longer be sealed
     assert not canary.verify_reveal(commitment, salt + b"\na", "b")
+    assert not canary.verify_reveal(commitment, salt, "a\nb")
 
 
 def test_new_salt_is_32_random_bytes():
@@ -114,8 +115,8 @@ def test_record_plant_refuses_bad_fields(ledger, field, value):
     refused_unchanged(ledger, lambda: canary.record_plant(ledger, **args))
 
 
-def test_record_plant_accepts_explicit_zero_offset(ledger):
-    canary.record_plant(ledger, "L1", "r", "agy", "a" * 64, "2026-12-31T10:00:00+00:00")
+def test_record_plant_accepts_fractional_seconds(ledger):
+    canary.record_plant(ledger, "L1", "r", "agy", "a" * 64, "2026-12-31T10:00:00.5Z")
     assert ledger.exists()
 
 
@@ -378,7 +379,7 @@ def test_lot_id_differing_by_case_is_not_a_new_lot(ledger):
 
 def test_ledger_lines_store_exactly_what_was_recorded(ledger):
     commitment = canary.seal(TEXT, SALT)
-    planted, closed = "2026-12-30T08:00:00Z", "2026-12-31T09:30:00+00:00"
+    planted, closed = "2026-12-30T08:00:00Z", "2026-12-31T09:30:00.25Z"
     canary.record_plant(ledger, "L7", "owner/some-repo", "claude", commitment, planted)
     canary.record_outcome(ledger, "L7", False, SALT, TEXT, closed)
     assert [json.loads(line) for line in ledger.read_text().splitlines()] == [
@@ -404,7 +405,7 @@ def test_ledger_lines_store_exactly_what_was_recorded(ledger):
 @pytest.mark.parametrize(
     "planted, closed, accepted",
     [
-        ("2026-12-31T10:00:00Z", "2026-12-31T10:00:00+00:00", True),
+        ("2026-12-31T10:00:00Z", "2026-12-31T10:00:00.000001Z", True),
         ("2026-12-31T10:00:00Z", "2026-12-31T10:00:00.5Z", True),
         ("2026-12-31T10:00:00.5Z", "2026-12-31T10:00:00Z", False),
         ("2026-12-31T10:00:00Z", "2020-01-01T00:00:00Z", False),
@@ -493,3 +494,77 @@ def test_replay_in_another_ledger_is_a_known_limit(tmp_path):
         close(ledger, "L1", True)
     assert canary.report_counts(first, "L1") and canary.report_counts(second, "L1")
     assert "not detected" in canary.__doc__
+
+
+HIDDEN = ["v\x00", "v\x00w", "v\n", "v\tw", "v\x7f", "v\u200b", "\u200bv", "a\ufeffb", "a\u00adb", "v\u2028", "v\u2029",
+ "v\u202e", "\u2060"]
+BLANKS = [" v", "v ", "\u00a0v", "v\u3000", "\u2003v"]
+
+
+@pytest.mark.parametrize("text", HIDDEN)
+def test_seal_refuses_control_and_invisible_characters(text):
+    """D11: the described defect is shown to a reviewer later; it must hold no hidden character."""
+    with pytest.raises(ValueError, match="description"):
+        canary.seal("off by one" + text, SALT)
+    with pytest.raises(ValueError, match="description"):
+        canary.seal(text, SALT)
+    assert not canary.verify_reveal("a" * 64, SALT, "x" + text)
+
+
+@pytest.mark.parametrize("text", ["off by one", "  padded  ", "caf\u00e9\u00a0au lait", "ligne un, ligne deux", "\u2013 dash"])
+def test_seal_keeps_accepting_visible_descriptions(text):
+    """Control of D11: spaces (also non-breaking), accents and punctuation are visible."""
+    assert canary.seal(text, SALT) == hashlib.sha256(SALT + b"\n" + text.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("repo", HIDDEN + BLANKS)
+def test_record_plant_refuses_hidden_or_padded_repo(ledger, repo):
+    refused_unchanged(ledger, lambda: plant(ledger, repo=repo), "repo")
+    assert not ledger.exists()
+
+
+@pytest.mark.parametrize("verifier", HIDDEN + BLANKS)
+def test_record_plant_refuses_hidden_or_padded_verifier(ledger, verifier):
+    refused_unchanged(ledger, lambda: plant(ledger, verifier=verifier), "verifier")
+    assert not ledger.exists()
+
+
+def test_record_plant_accepts_visible_repo_names(ledger):
+    plant(ledger, "L1", repo="owner/some-repo")
+    plant(ledger, "L2", repo="my repo", salt=lot_salt("L2"))
+    assert canary.detection_rates(ledger) == {}
+
+
+def test_outcome_with_a_hidden_character_in_the_description_is_refused(ledger):
+    plant(ledger)
+    refused_unchanged(ledger, lambda: close(ledger, "L1", True, text=TEXT + "\u200b"), "does not match")
+    ledger.write_text(plant_line() + outcome_line(description=TEXT + "\x00"))
+    with pytest.raises(ValueError, match="does not match"):
+        canary.report_counts(ledger, "L1")
+
+
+GOOD_UTC = ["2026-12-31T10:00:00Z", "2026-12-31T10:00:00.5Z", "2026-12-31T10:00:00.123456Z", "2026-02-28T23:59:59.9Z"]
+BAD_UTC = [
+    "20261231T100000Z", "20261231T100000.5Z", "2026-12-31T10:00:00+00:00", "2026-12-31T10:00:00.5+00:00",
+    "2026-12-31T10:00:00", "2026-12-31", "2026-12-31 10:00:00Z", "2026-12-31T10:00:00z", "2026-12-31t10:00:00Z",
+    "2026-12-31T10:00:00.Z", "2026-12-31T10:00:00.1234567Z", "2026-12-31T10:00Z", "2026-12-31T10:00:00Z\n",
+    " 2026-12-31T10:00:00Z", "2026-12-31T10:00:00Z ", "2026-12-31T10:00:00+01:00", "2026-12-31T10:00:00-00:00",
+    "2026-13-31T10:00:00Z", "2026-02-30T10:00:00Z", "2026-12-31T24:00:00Z", "2026-12-31T10:00:60Z",
+    "\uff12\uff10\uff12\uff16-12-31T10:00:00Z", "\u0662026-12-31T10:00:00Z", "2026-12-31T10:00:00\u200bZ", "", None, 5,
+]
+
+
+@pytest.mark.parametrize("utc", GOOD_UTC)
+def test_plant_accepts_only_canonical_timestamps(ledger, utc):
+    canary.record_plant(ledger, "L1", "r", "agy", canary.seal(TEXT, SALT), utc)
+    assert canary.detection_rates(ledger) == {}
+
+
+@pytest.mark.parametrize("utc", BAD_UTC)
+def test_plant_and_outcome_refuse_other_timestamps(ledger, utc):
+    refused_unchanged(ledger, lambda: canary.record_plant(ledger, "L1", "r", "agy", canary.seal(TEXT, SALT), utc), "utc")
+    plant(ledger)
+    refused_unchanged(ledger, lambda: canary.record_outcome(ledger, "L1", True, SALT, TEXT, utc), "utc")
+    ledger.write_text(plant_line(utc=utc))
+    with pytest.raises(ValueError, match="utc"):
+        canary.detection_rates(ledger)

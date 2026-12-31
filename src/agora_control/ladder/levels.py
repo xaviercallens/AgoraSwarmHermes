@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
+from agora_control.ladder._validate import require_name
 from agora_control.routing import VERIFICATION_LEVELS
 
 LEVEL_NAMES: dict[int, str] = {
@@ -79,8 +80,7 @@ class Check:
     def __post_init__(self) -> None:
         if not _is_level(self.level):
             raise ValueError(f"level must be an integer from 1 to 4, got {self.level!r}")
-        if not isinstance(self.verifier, str) or not self.verifier.strip():
-            raise ValueError(f"verifier must be a non-empty string, got {self.verifier!r}")
+        require_name(self.verifier, "verifier")
         _family(self.family)
         if type(self.passed) is not bool or type(self.blind) is not bool:
             raise ValueError("passed and blind must be booleans")

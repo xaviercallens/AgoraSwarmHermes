@@ -339,3 +339,17 @@ def test_human_producer() -> None:
 def test_non_iterable_argument_is_refused(helper, args) -> None:
     with pytest.raises(ValueError):
         helper(*args)
+
+
+@pytest.mark.parametrize("verifier", ["v\x00", "v\x00w", "v\n", "v\tw", "v\x7f", "v\u200b", "\u200bv", "a\ufeffb", "a\u00adb", "v\u2028", "v\u2029",
+ "v\u202e", "\u2060"] + [" v", "v ", "\u00a0v", "v\u3000", "\u2003v"])
+def test_verifier_with_hidden_characters_or_edge_blanks_is_refused(verifier) -> None:
+    """D11: a verifier name is shown and compared, so it must not hide anything."""
+    with pytest.raises(ValueError, match="verifier"):
+        Check(level=1, verifier=verifier, family="google", passed=True)
+
+
+@pytest.mark.parametrize("verifier", ["v", "qwen2.5-coder:7b", "gpt 5 mini", "mod\u00e8le", "a\u00a0b"])
+def test_verifier_names_that_are_visible_stay_accepted(verifier) -> None:
+    """Control of D11: an interior space or an accent is not a hidden character."""
+    assert Check(level=1, verifier=verifier, family="google", passed=True).verifier == verifier

@@ -1,0 +1,48 @@
+"""Input checks shared by the modules of the verification ladder (private).
+
+Three rules, kept in one place so that the modules cannot drift apart:
+
+- a text or a name holds no control character (Unicode category Cc, NUL included), no invisible
+  format character such as a zero-width space (Cf), and no line or paragraph separator (Zl, Zp);
+- a name has no leading or trailing blank;
+- a timestamp is ``YYYY-MM-DDTHH:MM:SSZ``, with 1 to 6 digits of fractional seconds as an option.
+  Nothing else is read: no numeric offset, no compact form, no date alone.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import re
+import unicodedata
+
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+_UTC_RE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,6}))?Z")
+
+
+def require_text(value: object, name: str) -> str:
+    """A non-blank string without control, invisible or separator characters."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    if any(unicodedata.category(char) in _HIDDEN_CATEGORIES for char in value):
+        raise ValueError(f"{name} holds a control or invisible character")
+    return value
+
+
+def require_name(value: object, name: str) -> str:
+    """Like ``require_text``, and without a leading or trailing blank."""
+    text = require_text(value, name)
+    if text != text.strip():
+        raise ValueError(f"{name} has a leading or trailing blank")
+    return text
+
+
+def parse_utc(value: object, name: str = "utc") -> datetime:
+    """Read ``YYYY-MM-DDTHH:MM:SS[.f]Z`` as an aware datetime; anything else is refused."""
+    match = _UTC_RE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError(f"{name} must be YYYY-MM-DDTHH:MM:SS[.ffffff]Z, got {value!r}")
+    base, fraction = match.groups()
+    try:
+        return datetime.fromisoformat(f"{base}.{(fraction or '').ljust(6, '0')}+00:00")
+    except ValueError:
+        raise ValueError(f"{name} is not a real date and time: {value!r}") from None
