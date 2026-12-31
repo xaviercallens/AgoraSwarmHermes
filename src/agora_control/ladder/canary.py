@@ -91,6 +91,10 @@ def _check_outcome(entry: dict, plant: dict) -> None:
         raise ValueError("reveal does not match the commitment")
 
 
+def _committed(plants: dict, commitment: str) -> bool:
+    return any(plant["commitment"] == commitment for plant in plants.values())
+
+
 def _load(ledger: str | Path) -> tuple[dict, dict]:
     """Read and validate the ledger: (plants by lot, outcomes by lot in append order).
 
@@ -116,6 +120,8 @@ def _load(ledger: str | Path) -> tuple[dict, dict]:
             _check_plant(entry)
             if entry["lot_id"] in plants:
                 raise ValueError(f"ledger line {number}: second plant for one lot")
+            if _committed(plants, entry["commitment"]):
+                raise ValueError(f"ledger line {number}: commitment reused")
             plants[entry["lot_id"]] = entry
         elif entry.get("kind") == "outcome" and keys == _OUTCOME_KEYS:
             _require_text(entry["lot_id"], "lot_id")
@@ -139,7 +145,11 @@ def _append(ledger: str | Path, entry: dict) -> None:
 def record_plant(
     ledger: str | Path, lot_id: str, repo: str, verifier: str, commitment: str, utc: str
 ) -> None:
-    """Append the commitment of a lot's canary. One plant per lot_id, across all repos."""
+    """Append the commitment of a lot's canary. One plant per lot_id, across all repos.
+
+    A commitment already in the ledger is refused: closing one lot would reveal the other.
+    Seal every lot with a fresh new_salt(); the ledger cannot see a salt before the outcome.
+    """
     entry = {
         "kind": "plant",
         "lot_id": lot_id,
@@ -152,6 +162,8 @@ def record_plant(
     plants, _ = _load(ledger)
     if lot_id in plants:
         raise ValueError("a canary is already planted for this lot")
+    if _committed(plants, commitment):
+        raise ValueError("this commitment is already used by another lot")
     _append(ledger, entry)
 
 

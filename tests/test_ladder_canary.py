@@ -15,6 +15,10 @@ def ledger(tmp_path):
     return tmp_path / "canary.jsonl"
 
 
+def lot_salt(lot):
+    return hashlib.sha256(lot.encode()).digest()
+
+
 def plant(ledger, lot="L1", verifier="agy", text=TEXT, salt=SALT, repo="repo"):
     canary.record_plant(ledger, lot, repo, verifier, canary.seal(text, salt), UTC)
 
@@ -25,8 +29,9 @@ def close(ledger, lot, found, text=TEXT, salt=SALT):
 
 def run(ledger, results, verifier="agy", prefix="L"):
     for i, found in enumerate(results):
-        plant(ledger, f"{prefix}{i}", verifier)
-        close(ledger, f"{prefix}{i}", found)
+        lot = f"{prefix}{i}"
+        plant(ledger, lot, verifier, salt=lot_salt(lot))
+        close(ledger, lot, found, salt=lot_salt(lot))
 
 
 def refused_unchanged(ledger, call, match=None):
@@ -120,6 +125,14 @@ def test_second_plant_refused_even_in_another_repo(ledger):
     refused_unchanged(ledger, lambda: plant(ledger, repo="other"), "already planted")
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_reused_commitment_refused(ledger, closed):
+    plant(ledger)
+    if closed:
+        close(ledger, "L1", True)
+    refused_unchanged(ledger, lambda: plant(ledger, "L2"), "already used")
+
+
 def test_outcome_for_unknown_lot_refused(ledger):
     refused_unchanged(ledger, lambda: close(ledger, "L1", True), "no canary")
     assert not ledger.exists()
@@ -198,6 +211,7 @@ def test_hand_written_valid_ledger_is_accepted(ledger):
         plant_line(commitment="x"),
         plant_line(lot_id=3),
         plant_line() + plant_line(),
+        plant_line() + plant_line(lot_id="L2"),
         outcome_line(),
         plant_line() + outcome_line() + outcome_line(),
         plant_line() + outcome_line(lot_id=["L1"]),
@@ -214,7 +228,7 @@ def test_corrupt_ledger_refused_by_every_function(ledger, content):
         lambda: canary.detection_rates(ledger),
         lambda: canary.report_counts(ledger, "L1"),
         lambda: canary.may_review_alone(ledger, "agy"),
-        lambda: plant(ledger, "L9"),
+        lambda: plant(ledger, "L9", salt=lot_salt("L9")),
         lambda: close(ledger, "L1", True),
     ):
         refused_unchanged(ledger, call)
@@ -229,7 +243,7 @@ def test_missing_and_empty_ledger(ledger):
 def test_detection_rates_count_closed_lots_only(ledger):
     run(ledger, [True, False, True], "agy", "a")
     run(ledger, [False], "claude", "c")
-    plant(ledger, "open", "agy")
+    plant(ledger, "open", "agy", salt=lot_salt("open"))
     assert canary.detection_rates(ledger) == {
         "agy": {"found": 2, "closed": 3},
         "claude": {"found": 0, "closed": 1},
@@ -238,7 +252,7 @@ def test_detection_rates_count_closed_lots_only(ledger):
 
 def test_report_counts(ledger):
     run(ledger, [True, False])
-    plant(ledger, "open")
+    plant(ledger, "open", salt=lot_salt("open"))
     assert canary.report_counts(ledger, "L0") is True
     assert canary.report_counts(ledger, "L1") is False
     assert canary.report_counts(ledger, "open") is False
@@ -271,10 +285,10 @@ def test_window_boundary(ledger, results, allowed):
 
 def test_window_follows_outcome_order_and_ignores_other_verifiers(ledger):
     for i in range(6):
-        plant(ledger, f"a{i}")
+        plant(ledger, f"a{i}", salt=lot_salt(f"a{i}"))
     # Planted first, closed last: a0 stays in the window and a1 leaves it.
     for i in (1, 2, 3, 4, 5, 0):
-        close(ledger, f"a{i}", i in (0, 1))
+        close(ledger, f"a{i}", i in (0, 1), salt=lot_salt(f"a{i}"))
         run(ledger, [True], "claude", f"c{i}-")
     assert not canary.may_review_alone(ledger, "agy")
     assert canary.may_review_alone(ledger, "agy", min_found=1)
