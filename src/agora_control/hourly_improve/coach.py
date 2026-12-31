@@ -13,13 +13,15 @@ alone.  For each one, in this order:
 * no CI at all after the grace period: Python changes must pass the sandboxed checks on the coach's own copy; a change of another kind cannot be verified and is not merged;
 * otherwise it merges at the pinned head (`--match-head-commit`, squash if allowed, never `--admin`) and posts what it checked.
 
-A contract (`agora_task:`) is merged only if it says `auto_merge_eligible: true`.  With `false`, no marker or an unclear one, the coach verifies, says so, and the owner merges.
+A contract (`agora_task:`) is merged only if it says `auto_merge_eligible: true`.  The marker is read from the YAML of the contract; with `false`, no marker or an unclear one, the coach verifies, says so, and the owner merges.
 A repository marked review-only (by default AgoraSwarmHermes itself) or draft-only is coached but never merged.  One comment per head and verdict: no spam.
 """
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
+import itertools
 import json
 import re
 import shutil
@@ -28,6 +30,8 @@ from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from agora_control.hourly_improve.listener import _age_minutes, effective_ci, merge_method
 from agora_control.hourly_improve.policy import Policy
@@ -45,9 +49,20 @@ STRUCTURAL = re.compile(
     r"(^|/)LICEN[CS]E|\.sql$|(^|/)\.claude/|(^|/)\.agents/|(^|/)prereg/|(PREREG|AMENDMENT|PROTOCOL)[^/]*\.(md|json|tex|txt|ya?ml)$)",
     re.IGNORECASE,  # merging a pre-registration, a protocol or an amendment registers it: that is the owner's decision (HiveMind #1288, 28 Dec 2026)
 )
-MARKER = re.compile(r"^[ \t]*auto_merge_eligible:[ \t]*(.*?)[ \t\r]*(?:#.*)?$", re.MULTILINE)
+CONTRACT = re.compile(r"""agora_task["']?\s*:""")
+NOT_TRUE = re.compile(r"""auto_merge_eligible["']?\s*:(?!\s*true\b)""", re.IGNORECASE)
 TEXT_SUFFIXES = (".md", ".rst", ".txt", ".tex", ".bib", ".cff")
-LEAN_PROOF = re.compile(r"^\+\s*(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable)\s+)*(?:theorem|lemma)\s+[^\s:({\[]+\s*[:({\[]")
+LEAN_DECL = re.compile(
+    r"[ \t]*(?:/-.*?-/[ \t]*)?(?:(?:open|set_option)\b.*?\bin[ \t]+)?(?:@\[[^\]]*\][ \t]*)*"
+    r"(?:(?:private|protected|public|noncomputable|scoped|local|unsafe|partial|nonrec|meta)[ \t]+)*"
+    r"(?:(?P<axiom>axiom)|theorem|lemma|example|def|abbrev|instance|structure|inductive|class|opaque)(?![\w.'-])[ \t]*(?![ \t\d])"
+)
+LEAN_TOKEN = re.compile(  # what tells a declaration from a sentence that starts with "theorem": a definition sign, a match arm, a typed binder or a tactic
+    r":=|=>|\bwhere[ \t]*$|[({\[⦃][^(){}\[\]⦃⦄\n]*[ \t]:[ \t]|^[ \t]*(?:sorry|rfl|simp|exact|intro|omega|decide|linarith|norm_num)\b", re.MULTILINE
+)
+LEAN_AXIOM = re.compile(r"[^\s:({\[⦃]+\s*[:({\[⦃]")
+LEAN_ALONE = re.compile(r"[ \t]*(?:sorry[ \t]*$|import[ \t]+(?:Mathlib|Lean|Init|Std|Batteries|Aesop)\b)")
+LEAN_WINDOW = 40  # lines of one declaration that are read, up to the first blank one
 VIEW = "number,title,state,isDraft,headRefOid,headRefName,baseRefName,createdAt,body,labels,statusCheckRollup,mergeable,mergeStateStatus,author,additions,deletions,files"
 RULES = (
     "One concern per pull request, at most 400 changed lines of code in 15 code files; split anything larger (data, receipts and documentation do not count).",
@@ -63,32 +78,85 @@ def opted_in(view: dict[str, Any]) -> bool:
     return REVIEW_LABEL in labels or "agora_task:" in (view.get("body") or "")
 
 
+def contract_allows_merge(body: str) -> bool:
+    """The body holds one ``agora_task:`` mapping, and its own ``auto_merge_eligible`` is the YAML boolean ``true``, once.  Anything unclear is a no."""
+    lines = body.replace("\r\n", "\n").split("\n")
+    starts = [i for i, ln in enumerate(lines) if re.match(r"agora_task[ \t]*:[ \t]*(?:#.*)?$", ln)]
+    if len(starts) != 1:
+        return False
+    block = [lines[starts[0]], *itertools.takewhile(lambda ln: not ln.strip() or ln[0] in " \t", lines[starts[0] + 1:])]
+    fence = next((i for i, ln in enumerate(block) if ln.lstrip().startswith(("```", "~~~"))), len(block))
+    try:
+        root = yaml.compose("\n".join(block[:fence]), Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return False
+    task = root.value[0][1] if isinstance(root, yaml.MappingNode) else None
+    if not isinstance(task, yaml.MappingNode):
+        return False
+    values = [v for k, v in task.value if k.value == "auto_merge_eligible"]
+    return len(values) == 1 and values[0].tag == "tag:yaml.org,2002:bool" and values[0].value.lower() == "true"
+
+
 def owner_must_merge(view: dict[str, Any]) -> bool:
-    """A contract without a clear ``auto_merge_eligible: true`` leaves the merge to the owner (DualScale-OptDL #49 and #53 were merged against it, 30 Dec 2026)."""
+    """A contract without a clear ``auto_merge_eligible: true`` leaves the merge to the owner (DualScale-OptDL #49 and #53 were merged against it, 30 Dec 2026).
+
+    The marker counts only inside the contract; one that is not ``true``, anywhere in the body, is enough to stop."""
     body = view.get("body") or ""
-    values = [v.strip().lower() for v in MARKER.findall(body)]
-    return "agora_task:" in body and not (values and all(v == "true" for v in values))
+    return bool(NOT_TRUE.search(body)) or (bool(CONTRACT.search(body)) and not contract_allows_merge(body))
+
+
+def git_path(text: str) -> str:
+    """A path of a diff header, without the tab or the C-style quotes that git adds around unusual names."""
+    text = text.rstrip("\t")
+    if not (len(text) > 1 and text[0] == text[-1] == '"'):
+        return text
+    escaped = "".join(c if c.isascii() else "".join(f"\\{b:03o}" for b in c.encode()) for c in text)
+    return ast.literal_eval("b" + escaped).decode("utf-8", "replace")
+
+
+def reads_as_lean(lines: Sequence[str]) -> bool:
+    for i, ln in enumerate(lines):
+        if LEAN_ALONE.match(ln):
+            return True
+        if m := LEAN_DECL.match(ln):
+            rest = "\n".join([ln[m.end():], *itertools.takewhile(str.strip, lines[i + 1:i + LEAN_WINDOW])])
+            if LEAN_TOKEN.search(rest) or (m["axiom"] and LEAN_AXIOM.match(rest.lstrip())):
+                return True
+    return False
 
 
 def lean_in_text(diff: str) -> set[str]:
-    """``.txt`` files that hold Lean proofs (added lines, or a ``.lean`` file renamed): code, whatever the suffix says (DualScale-OptDL #49)."""
+    """Files that hold Lean under another suffix: a ``.lean`` file renamed, or a ``.txt`` file whose hunks show a declaration (DualScale-OptDL #49).
+
+    The lines around a change and the hunk's heading count too, so an edit inside an old proof is seen when git shows the declaration it belongs to."""
     found: set[str] = set()
     path = renamed = ""
-    in_hunk = False
-    for ln in diff.splitlines():
-        if ln.startswith("diff --git "):
-            path = renamed = ""
-            in_hunk = False
-        elif ln.startswith("@@"):
-            in_hunk = True
-        elif not in_hunk and ln.startswith("rename from "):
-            renamed = ln[len("rename from "):]
-        elif not in_hunk and ln.startswith("rename to ") and renamed.endswith(".lean") and ln.endswith(".txt"):
-            found.add(ln[len("rename to "):])
-        elif not in_hunk and ln.startswith("+++ b/"):
-            path = ln[len("+++ b/"):].rstrip("\t")
-        elif in_hunk and path.endswith(".txt") and LEAN_PROOF.match(ln):
+    hunk: list[str] | None = None
+
+    def close() -> None:
+        if hunk and path.lower().endswith(".txt") and reads_as_lean(hunk):
             found.add(path)
+
+    for raw in diff.split("\n"):
+        ln = raw.rstrip("\r")
+        if ln.startswith("diff --git "):
+            close()
+            path, renamed, hunk = "", "", None
+        elif ln.startswith("@@"):
+            close()
+            hunk = [ln.split("@@", 2)[-1].strip()]
+        elif hunk is not None:
+            if ln[:1] in ("+", " "):
+                hunk.append(ln[1:])
+        elif ln.startswith("rename from "):
+            renamed = git_path(ln[len("rename from "):])
+        elif ln.startswith("rename to "):
+            target = git_path(ln[len("rename to "):])
+            if renamed.lower().endswith(".lean") and not target.lower().endswith(".lean"):
+                found.add(target)
+        elif ln.startswith("+++ "):
+            path = git_path(ln[len("+++ "):]).removeprefix("b/")
+    close()
     return found
 
 

@@ -310,6 +310,37 @@ def test_the_marker_does_not_hide_what_is_wrong_and_true_still_merges(tmp_path: 
     assert only(out)["verdict"] == "owner_merges"  # the label asks for a review, it does not lift the marker
 
 
+@pytest.mark.parametrize("body", [
+    "```yaml\nagora_task:\n  id: T1\n```\nNote: never set\nauto_merge_eligible: true",  # the marker is only in the prose
+    "agora_task:\n  id: T1\n  notes: |\n    auto_merge_eligible: true",
+    "agora_task:\n  id: T1\n  nested:\n    auto_merge_eligible: true",
+    "```yaml\nagora_task:\n  auto_merge_eligible : false\n```\nauto_merge_eligible: true",
+    "agora_task:\n  auto_merge_eligible: true#not_a_comment",
+    "agora_task:\n  auto_merge_eligible: 'true'",
+    "agora_task:\n  auto_merge_eligible: true\n  auto_merge_eligible: true",
+    "agora_task:\n  auto_merge_eligible: true\n\nagora_task:\n  id: T2",  # two contracts
+    "agora_task:\n  auto_merge_eligible: true\n\nThe owner says auto_merge_eligible: false",
+    "agora_task: {auto_merge_eligible: true}",
+    "agora_task:\n  - auto_merge_eligible: true",
+    "agora_task:\n  auto_merge_eligible: true\n  id: [",  # not YAML
+    "agora_task:",
+    "agora_task : \n  id: T1",
+    '"agora_task": {"auto_merge_eligible": false}',
+    "No contract here.\n\nauto_merge_eligible: false",
+])
+def test_only_a_clear_true_inside_the_contract_lets_the_coach_merge(body: str) -> None:
+    assert coach.owner_must_merge({"body": body})
+
+
+@pytest.mark.parametrize("body", [
+    "Fix.\n\n```yaml\nagora_task:\n  id: T1\n\n  auto_merge_eligible: true  # asked\n```\nSays auto_merge_eligible: true.",
+    "agora_task:\n  notes: |\n    free text\n  auto_merge_eligible: true\nMore prose.",
+    "No contract here.", None,
+])
+def test_a_clear_contract_or_none_leaves_the_coach_free(body: str | None) -> None:
+    assert not coach.owner_must_merge({"body": body})
+
+
 # ---------------------------------------------------------------------------------------------- Lean proofs kept in a .txt file
 LEAN_TXT = "diff --git a/k.txt b/k.txt\n--- /dev/null\n+++ b/k.txt\n@@ -0,0 +1,2 @@\n+@[simp] theorem Foo.bar (n : Nat) : n = n := by\n+  rfl\n"
 
@@ -328,3 +359,64 @@ def test_ordinary_text_is_not_taken_for_lean(tmp_path: Path) -> None:
     assert coach.lean_in_text(text) == set() and coach.lean_in_text(LEAN_TXT.replace("k.txt", "k.md")) == set()
     out, _, _ = run(tmp_path, view(statusCheckRollup=[], files=[{"path": "n.txt", "additions": 2, "deletions": 0}]), diff=text)
     assert only(out)["verdict"] == "merge"
+
+
+def txt(*lines: str, name: str = "b/k.txt", heading: str = "") -> str:
+    return f"diff --git a/k.txt b/k.txt\n--- /dev/null\n+++ {name}\n@@ -1,3 +1,9 @@ {heading}\n" + "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("lines", [
+    ["+theorem Foo.bar", "+  (n : Nat) : n = n := by"],
+    ["+theorem", "+  foo : True := trivial"],
+    ["+@[simp] @[inline] theorem foo : True := by"],
+    ["+scoped theorem foo : True := by"],
+    ["+open Nat in", "+protected noncomputable def foo : Nat := 1"],
+    ["+open Nat in theorem foo : True := trivial"],
+    ["+/-- doc -/ theorem foo : True := trivial"],
+    ["+theorem foo ⦃n : Nat⦄ : n = n := rfl"],
+    ["+example (n : Nat) : n = n := rfl"],
+    ["+example : 1 = 1 := rfl"],
+    ["+axiom cheat : False"],
+    ["+axiom cheat", "+  : False"],
+    ["+instance : Inhabited Foo where", "+  default := ⟨0⟩"],
+    ["+structure Foo where", "+  n : Nat"],
+    ["+inductive Foo where", "+  | a"],
+    ["+theorem foo : ∀ n, P n", "+  | 0 => p0"],
+    ["+import Mathlib.Data.Nat.Basic"],
+    [" theorem foo : 1 = 2 := by", "-  simp", "+  sorry"],  # an edit inside an old proof
+    ["+  sorry"],
+])
+def test_every_form_of_lean_declaration_in_a_text_file_is_seen(lines: list[str]) -> None:
+    assert coach.lean_in_text(txt(*lines)) == {"k.txt"}
+
+
+def test_the_heading_of_the_hunk_shows_the_proof_that_is_edited() -> None:
+    assert coach.lean_in_text(txt("   have h := foo", "+  exact h", heading="theorem foo : 1 = 1 := by")) == {"k.txt"}
+    assert coach.lean_in_text(txt("   more text", "+  and more", heading="theorem 3 is recalled here")) == set()
+
+
+@pytest.mark.parametrize("lines", [
+    ["+theorem 3: the bound holds"], ["+lemma 1 (see above) is cited"], ["+theorem Foo is proved in the paper (see above)."],
+    ["+instance of the class that fails", "+", "+x := 3"], ["+example: run the script twice"], ["+axiom 2: every set"],
+    ["-theorem foo : True := trivial"], ["+sorry for the delay"], ["+definition := x"],
+])
+def test_prose_in_a_text_file_is_not_lean(lines: list[str]) -> None:
+    assert coach.lean_in_text(txt(*lines)) == set()
+
+
+@pytest.mark.parametrize(("name", "path"), [("b/K.TXT", "K.TXT"), ('"b/my proof.txt"', "my proof.txt"), ("b/my proof.txt\t", "my proof.txt"), ('"b/\\303\\251.txt"', "é.txt"), ('"b/é\\".txt"', 'é".txt')])
+def test_unusual_names_are_read_as_github_lists_them(name: str, path: str) -> None:
+    assert coach.lean_in_text(txt("+axiom cheat : False", name=name)) == {path}
+
+
+@pytest.mark.parametrize("target", ["k.md", "k.rst", "k.tex", "K.TXT", "k.lean.bak", "k"])
+def test_a_lean_file_renamed_to_anything_else_stays_code(target: str) -> None:
+    diff = "diff --git a/K b/k\nsimilarity index 100%\nrename from {}\nrename to {}\n"
+    assert coach.lean_in_text(diff.format("K.lean", target)) == {target}
+    assert coach.lean_in_text(diff.format("K.lean", "L.lean")) == set() == coach.lean_in_text(diff.format("k.md", target))
+
+
+def test_a_line_of_the_file_cannot_pass_for_a_diff_header() -> None:
+    assert coach.lean_in_text(txt("+a\x0cdiff --git a/x b/x", "+axiom cheat : False\r")) == {"k.txt"}
+    two = txt("+axiom cheat : False") + "diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n+plain\n@@ -9 +9 @@\n+text\n"
+    assert coach.lean_in_text(two) == {"k.txt"}

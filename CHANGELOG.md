@@ -12,8 +12,8 @@ pull requests on GitHub.
 - **AMCP events: the reader checks the lifetime itself.** A signed event with a lifetime over one hour (or NaN), dated more than 30 s in the future, or from an unknown kind of sender was accepted, although the Lean model
   says otherwise for the lifetime. Same limits as HiveMind's transport.
 
-- **The coach obeys `auto_merge_eligible`**: it never read the marker and merged contracts that say `false` (DualScale-OptDL #49 and #53). Without a clear `true` it now verifies and leaves the merge to the owner. Lean proofs
-  kept in a `.txt` file count as code.
+- **The coach obeys `auto_merge_eligible`**: it never read the marker and merged contracts that say `false` (DualScale-OptDL #49 and #53). Without a clear `true` inside the contract it now verifies and leaves the merge to the owner.
+  Lean kept in a `.txt` file, or renamed to another suffix, counts as code.
 
 ### Added
 - **AMCP statements apart from their proofs** (`comparator/`): three statements a human can read on one page, compared with the Lean proofs by `lake comparator` in CI, with three negative controls.
