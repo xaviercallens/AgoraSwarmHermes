@@ -1,0 +1,221 @@
+"""Sealed canary errors and per-verifier detection rates (rule 8).
+
+Each verification lot carries one known defect. Its commitment is written to an
+append-only JSONL ledger before the review; the salt and the description are
+written only with the outcome. Specification: docs/PLAN_VERIFICATION_LADDER.md (WP4).
+"""
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+
+SALT_BYTES = 32
+_HEX_64 = re.compile(r"[0-9a-f]{64}")
+_PLANT_KEYS = frozenset({"kind", "lot_id", "repo", "verifier", "commitment", "utc"})
+_OUTCOME_KEYS = frozenset({"kind", "lot_id", "found", "salt", "description", "utc"})
+
+
+@dataclass(frozen=True)
+class ReviewAlone:
+    """Verdict of may_review_alone; its truth value is `allowed`."""
+
+    allowed: bool
+    reason: str
+
+    def __bool__(self) -> bool:
+        return self.allowed
+
+
+def new_salt() -> bytes:
+    """Return 32 fresh random bytes."""
+    return secrets.token_bytes(SALT_BYTES)
+
+
+def seal(description: str, salt: bytes) -> str:
+    """Return the hex SHA-256 of salt, a newline and the description."""
+    # A fixed salt length keeps the salt/description boundary unambiguous.
+    if not isinstance(salt, bytes) or len(salt) != SALT_BYTES:
+        raise ValueError(f"salt must be exactly {SALT_BYTES} bytes")
+    _require_text(description, "description")
+    return hashlib.sha256(salt + b"\n" + description.encode("utf-8")).hexdigest()
+
+
+def verify_reveal(commitment: str, salt: bytes, description: str) -> bool:
+    """True only if salt and description open the commitment (constant-time compare)."""
+    if not isinstance(commitment, str) or not _HEX_64.fullmatch(commitment):
+        return False
+    try:
+        expected = seal(description, salt)
+    except ValueError:
+        return False
+    return hmac.compare_digest(commitment, expected)
+
+
+def _require_text(value: object, name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+
+
+def _require_utc(value: object) -> None:
+    _require_text(value, "utc")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError("utc is not an ISO 8601 timestamp") from None
+    if parsed.utcoffset() != timedelta(0):
+        raise ValueError("utc must carry a zero UTC offset")
+
+
+def _check_plant(entry: dict) -> None:
+    for name in ("lot_id", "repo", "verifier"):
+        _require_text(entry[name], name)
+    commitment = entry["commitment"]
+    if not isinstance(commitment, str) or not _HEX_64.fullmatch(commitment):
+        raise ValueError("commitment must be 64 lowercase hex characters")
+    _require_utc(entry["utc"])
+
+
+def _check_outcome(entry: dict, plant: dict) -> None:
+    if not isinstance(entry["found"], bool):
+        raise ValueError("found must be True or False")
+    _require_utc(entry["utc"])
+    salt_hex = entry["salt"]
+    if not isinstance(salt_hex, str) or not _HEX_64.fullmatch(salt_hex):
+        raise ValueError("salt must be 64 lowercase hex characters")
+    if not verify_reveal(plant["commitment"], bytes.fromhex(salt_hex), entry["description"]):
+        raise ValueError("reveal does not match the commitment")
+
+
+def _load(ledger: str | Path) -> tuple[dict, dict]:
+    """Read and validate the ledger: (plants by lot, outcomes by lot in append order).
+
+    A missing file is an empty ledger. Any inconsistent line refuses the whole file.
+    """
+    path = Path(ledger)
+    plants: dict = {}
+    outcomes: dict = {}
+    if not path.exists():
+        return plants, outcomes
+    text = path.read_bytes().decode("utf-8")
+    if text and not text.endswith("\n"):
+        raise ValueError("ledger ends with a truncated line")
+    for number, line in enumerate(text.split("\n")[:-1], start=1):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            raise ValueError(f"ledger line {number} is not JSON") from None
+        if not isinstance(entry, dict):
+            raise ValueError(f"ledger line {number} is not an object")
+        keys = set(entry)
+        if entry.get("kind") == "plant" and keys == _PLANT_KEYS:
+            _check_plant(entry)
+            if entry["lot_id"] in plants:
+                raise ValueError(f"ledger line {number}: second plant for one lot")
+            plants[entry["lot_id"]] = entry
+        elif entry.get("kind") == "outcome" and keys == _OUTCOME_KEYS:
+            _require_text(entry["lot_id"], "lot_id")
+            if entry["lot_id"] not in plants:
+                raise ValueError(f"ledger line {number}: outcome for an unknown lot")
+            if entry["lot_id"] in outcomes:
+                raise ValueError(f"ledger line {number}: second outcome for one lot")
+            _check_outcome(entry, plants[entry["lot_id"]])
+            outcomes[entry["lot_id"]] = entry
+        else:
+            raise ValueError(f"ledger line {number} has an unknown kind or wrong fields")
+    return plants, outcomes
+
+
+def _append(ledger: str | Path, entry: dict) -> None:
+    line = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
+    with Path(ledger).open("ab") as handle:
+        handle.write(line)
+
+
+def record_plant(
+    ledger: str | Path, lot_id: str, repo: str, verifier: str, commitment: str, utc: str
+) -> None:
+    """Append the commitment of a lot's canary. One plant per lot_id, across all repos."""
+    entry = {
+        "kind": "plant",
+        "lot_id": lot_id,
+        "repo": repo,
+        "verifier": verifier,
+        "commitment": commitment,
+        "utc": utc,
+    }
+    _check_plant(entry)
+    plants, _ = _load(ledger)
+    if lot_id in plants:
+        raise ValueError("a canary is already planted for this lot")
+    _append(ledger, entry)
+
+
+def record_outcome(
+    ledger: str | Path, lot_id: str, found: bool, salt: bytes, description: str, utc: str
+) -> None:
+    """Append whether the verifier found the canary, revealing salt and description."""
+    plants, outcomes = _load(ledger)
+    if lot_id not in plants:
+        raise ValueError("no canary was planted for this lot")
+    if lot_id in outcomes:
+        raise ValueError("this lot already has an outcome")
+    if not isinstance(salt, bytes):
+        raise ValueError("salt must be bytes")
+    entry = {
+        "kind": "outcome",
+        "lot_id": lot_id,
+        "found": found,
+        "salt": salt.hex(),
+        "description": description,
+        "utc": utc,
+    }
+    _check_outcome(entry, plants[lot_id])
+    _append(ledger, entry)
+
+
+def _closed_by_verifier(ledger: str | Path) -> dict[str, list[bool]]:
+    plants, outcomes = _load(ledger)
+    closed: dict[str, list[bool]] = {}
+    for lot_id, outcome in outcomes.items():
+        closed.setdefault(plants[lot_id]["verifier"], []).append(outcome["found"])
+    return closed
+
+
+def detection_rates(ledger: str | Path) -> dict[str, dict[str, int]]:
+    """Per verifier: canaries found and lots closed."""
+    return {
+        verifier: {"found": sum(results), "closed": len(results)}
+        for verifier, results in _closed_by_verifier(ledger).items()
+    }
+
+
+def report_counts(ledger: str | Path, lot_id: str) -> bool:
+    """True only if the lot is closed and its canary was found."""
+    _, outcomes = _load(ledger)
+    return lot_id in outcomes and outcomes[lot_id]["found"]
+
+
+def may_review_alone(
+    ledger: str | Path, verifier: str, min_found: int = 2, window: int = 5
+) -> ReviewAlone:
+    """Whether the verifier found at least min_found canaries in its last `window` closed lots.
+
+    Lots are ordered by when their outcome was appended. With fewer than `window`
+    closed lots the answer is yes, with the reason `not enough lots`.
+    """
+    _require_text(verifier, "verifier")
+    if window < 1 or not 1 <= min_found <= window:
+        raise ValueError("need window >= 1 and 1 <= min_found <= window")
+    results = _closed_by_verifier(ledger).get(verifier, [])
+    if len(results) < window:
+        return ReviewAlone(True, "not enough lots")
+    found = sum(results[-window:])
+    return ReviewAlone(
+        found >= min_found,
+        f"found {found} of the last {window} canaries, {min_found} required",
+    )
