@@ -460,3 +460,15 @@ def test_run_refuses_a_directory_or_a_wrong_type_as_request(repo, tmp_path):
             _run(base, head, bad, str(repo))
     # Control: a readable request in the same place gives a verdict.
     assert _run(base, head, str(tmp_path / "request.md"), str(repo)).in_scope
+
+
+@pytest.mark.parametrize("status", ["R999", "C999", "R101", "C101", "R200", "R150", "R1000", "R-10", "R+10", "R\uff11\uff10\uff10", "R"])
+def test_rename_or_copy_score_above_100_is_refused(status):
+    """R999: a similarity score is 000 to 100."""
+    with pytest.raises(ValueError, match="unknown status"):
+        changed_paths_from_name_status(f"{status}\told\tnew\n")
+
+
+@pytest.mark.parametrize("status", ["R000", "R001", "R075", "R099", "R100", "C000", "C100", "R5", "R95"])
+def test_rename_or_copy_score_up_to_100_is_read(status):
+    assert changed_paths_from_name_status(f"{status}\told\tnew\n") == ["old", "new"]

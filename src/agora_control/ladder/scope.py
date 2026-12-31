@@ -32,7 +32,8 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*(.*?)[ \t]*$")
 _UNFENCED_SCOPE_RE = re.compile(r"""^[\s>*+-]*["']?review_scope["']?\s*:""")
 _COMMENT_RE = re.compile(r"<!--|-->")
-_PAIR_STATUS_RE = re.compile(r"^[RC][0-9]{1,3}$")
+# A rename or copy carries a similarity score from 0 to 100 (git prints it on three digits).
+_PAIR_STATUS_RE = re.compile(r"[RC](?:100|0[0-9]{2}|[0-9]{1,2})")
 _SINGLE_STATUSES = frozenset("ADMT")
 
 
@@ -172,7 +173,7 @@ def changed_paths_from_name_status(output: str) -> list[str]:
         status, *names = line.removesuffix("\r").split("\t")
         if status in _SINGLE_STATUSES:
             expected = 1
-        elif _PAIR_STATUS_RE.match(status):
+        elif _PAIR_STATUS_RE.fullmatch(status):
             expected = 2
         else:
             raise ValueError(f"unknown status in the diff line: {line!r}")
