@@ -27,6 +27,17 @@ Code et prédictions figées : PR 37 de KEPA, dossier `pilot/energie-frustration
    `dump_problems.py` n'a **jamais été exécuté avec les modules de PR2_DIR** : à relire avant de lancer.
    `h5_ecart_issue.py --essai` (données synthétiques) doit d'abord sortir « réussite » pour H5b à H5e.
 
+## Lancement automatique par le watcher (job `kepa_energie`)
+
+Les étapes 1 et 2 sont regroupées dans `scripts/run_energie_t4.sh` de KEPA (PR 37, commit `e6f6d7d`), essayé de bout en
+bout sur processeur. Le job `kepa_energie` du watcher (PR empilée sur la PR 87) le lance depuis un clone épinglé, après :
+1. la fusion de la PR 87, puis de la PR du job ;
+2. le tag `prereg-DSDL-WP5B-01-amd2` poussé dans KEPA sur le commit `6cea218` (PR 38) ;
+3. le label `agora:t4` posé par le propriétaire sur cette PR (le contrat porte `t4_job: kepa_energie`).
+
+Départ au plus tard à 12 h 00 UTC ; trois modèles pilotes entraînés sur la T4, puis analyse sur processeur ; verdict du
+watcher en commentaire, `pass` seulement sur une Tesla T4 avec toutes les étapes à 0.
+
 ## Ce qu'on attend en retour
 
 Les deux fichiers JSON (`gpu_G.json`, `h5_ecart_issue_k2.json`) sans chemin machine, par PR vers KEPA (ou en commentaire de la PR 37). Un échec est un
