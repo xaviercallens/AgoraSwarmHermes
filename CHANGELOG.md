@@ -12,6 +12,9 @@ pull requests on GitHub.
 - **AMCP events: the reader checks the lifetime itself.** A signed event with a lifetime over one hour (or NaN), dated more than 30 s in the future, or from an unknown kind of sender was accepted, although the Lean model
   says otherwise for the lifetime. Same limits as HiveMind's transport.
 
+- **The coach obeys `auto_merge_eligible`**: it never read the marker and merged contracts that say `false` (DualScale-OptDL #49 and #53). Without a clear `true` it now verifies and leaves the merge to the owner. Lean proofs
+  kept in a `.txt` file count as code.
+
 ### Added
 - **AMCP statements apart from their proofs** (`comparator/`): three statements a human can read on one page, compared with the Lean proofs by `lake comparator` in CI, with three negative controls.
 - **Modest night-dream promotion gates** (owner, 29 Dec 2026): ties with the incumbent pass, shuffled-control margin 0.02 (was 0.08), trap AUROC 0.60 (was 0.80); the margin stays positive, so an adapter no better than shuffled-label training is still refused. A night whose adapters were trained and judged now ends `ok` (`promotion`: none/some/all) instead of `degraded`; the strict defaults stay for other callers.

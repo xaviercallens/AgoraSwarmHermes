@@ -13,6 +13,7 @@ alone.  For each one, in this order:
 * no CI at all after the grace period: Python changes must pass the sandboxed checks on the coach's own copy; a change of another kind cannot be verified and is not merged;
 * otherwise it merges at the pinned head (`--match-head-commit`, squash if allowed, never `--admin`) and posts what it checked.
 
+A contract (`agora_task:`) is merged only if it says `auto_merge_eligible: true`.  With `false`, no marker or an unclear one, the coach verifies, says so, and the owner merges.
 A repository marked review-only (by default AgoraSwarmHermes itself) or draft-only is coached but never merged.  One comment per head and verdict: no spam.
 """
 
@@ -24,6 +25,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +45,9 @@ STRUCTURAL = re.compile(
     r"(^|/)LICEN[CS]E|\.sql$|(^|/)\.claude/|(^|/)\.agents/|(^|/)prereg/|(PREREG|AMENDMENT|PROTOCOL)[^/]*\.(md|json|tex|txt|ya?ml)$)",
     re.IGNORECASE,  # merging a pre-registration, a protocol or an amendment registers it: that is the owner's decision (HiveMind #1288, 28 Dec 2026)
 )
+MARKER = re.compile(r"^[ \t]*auto_merge_eligible:[ \t]*(.*?)[ \t\r]*(?:#.*)?$", re.MULTILINE)
+TEXT_SUFFIXES = (".md", ".rst", ".txt", ".tex", ".bib", ".cff")
+LEAN_PROOF = re.compile(r"^\+\s*(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable)\s+)*(?:theorem|lemma)\s+[^\s:({\[]+\s*[:({\[]")
 VIEW = "number,title,state,isDraft,headRefOid,headRefName,baseRefName,createdAt,body,labels,statusCheckRollup,mergeable,mergeStateStatus,author,additions,deletions,files"
 RULES = (
     "One concern per pull request, at most 400 changed lines of code in 15 code files; split anything larger (data, receipts and documentation do not count).",
@@ -58,10 +63,40 @@ def opted_in(view: dict[str, Any]) -> bool:
     return REVIEW_LABEL in labels or "agora_task:" in (view.get("body") or "")
 
 
+def owner_must_merge(view: dict[str, Any]) -> bool:
+    """A contract without a clear ``auto_merge_eligible: true`` leaves the merge to the owner (DualScale-OptDL #49 and #53 were merged against it, 30 Dec 2026)."""
+    body = view.get("body") or ""
+    values = [v.strip().lower() for v in MARKER.findall(body)]
+    return "agora_task:" in body and not (values and all(v == "true" for v in values))
+
+
+def lean_in_text(diff: str) -> set[str]:
+    """``.txt`` files that hold Lean proofs (added lines, or a ``.lean`` file renamed): code, whatever the suffix says (DualScale-OptDL #49)."""
+    found: set[str] = set()
+    path = renamed = ""
+    in_hunk = False
+    for ln in diff.splitlines():
+        if ln.startswith("diff --git "):
+            path = renamed = ""
+            in_hunk = False
+        elif ln.startswith("@@"):
+            in_hunk = True
+        elif not in_hunk and ln.startswith("rename from "):
+            renamed = ln[len("rename from "):]
+        elif not in_hunk and ln.startswith("rename to ") and renamed.endswith(".lean") and ln.endswith(".txt"):
+            found.add(ln[len("rename to "):])
+        elif not in_hunk and ln.startswith("+++ b/"):
+            path = ln[len("+++ b/"):].rstrip("\t")
+        elif in_hunk and path.endswith(".txt") and LEAN_PROOF.match(ln):
+            found.add(path)
+    return found
+
+
 def assess(view: dict[str, Any], diff: str, *, public: bool, home: Path) -> dict[str, Any]:
     """What the coach sees without running anything: structuring files, size, secrets and private text."""
     files = [f.get("path", "") for f in view.get("files") or []]
-    code = [f for f in view.get("files") or [] if Path(f.get("path", "")).suffix in CODE_SUFFIXES]
+    hidden = lean_in_text(diff)
+    code = [f for f in view.get("files") or [] if Path(f.get("path", "")).suffix in CODE_SUFFIXES or f.get("path", "") in hidden]
     lines = sum(int(f.get("additions") or 0) + int(f.get("deletions") or 0) for f in code)
     structural = sorted(p for p in files if STRUCTURAL.search(p))
     added = [ln[1:] for ln in diff.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
@@ -69,7 +104,7 @@ def assess(view: dict[str, Any], diff: str, *, public: bool, home: Path) -> dict
     leaks = sorted({p for ln in added if (p := public_text_problem(ln, home))}) if public else []
     body_leak = public_text_problem(view.get("body") or "", home) if public else None
     return {"files": files, "lines": lines, "code_files": len(code), "structural": structural, "large": lines > MAX_LINES or len(code) > MAX_FILES, "secrets": secrets,
-            "leaks": leaks, "body_leak": body_leak}
+            "leaks": leaks, "body_leak": body_leak, "lean_in_text": hidden}
 
 
 def clean_body(body: str, home: Path) -> str:
@@ -85,6 +120,7 @@ def comment(verdict: str, reasons: Sequence[str]) -> str:
     found = "\n".join(f"- {r}" for r in reasons)
     head = {"changes": "**Changes requested by the AgoraSwarmHermes coach.** This pull request is not merged as it is.",
             "merged": "**Verified and merged by the AgoraSwarmHermes coach.**",
+            "owner_merges": "**Verified by the AgoraSwarmHermes coach.** The contract does not say `auto_merge_eligible: true`: the owner merges.",
             "review_only": "**Verified by the AgoraSwarmHermes coach.** This repository is review-only for the coach: the owner merges."}[verdict]
     return f"{head}\n\nWhat the coach found:\n{found}\n\nThe rules it applies:\n{rules}\n"
 
@@ -119,10 +155,12 @@ def decide(deps: Deps, policy: Policy, view: dict[str, Any], a: dict[str, Any], 
     return "merge", ["small, no structuring file, CI green"]
 
 
-def local_checks(deps: Deps, nwo: str, view: dict[str, Any], files: Sequence[str]) -> tuple[bool, list[str], list[dict[str, Any]]]:
+def local_checks(deps: Deps, nwo: str, view: dict[str, Any], files: Sequence[str], hidden: AbstractSet[str] = frozenset()) -> tuple[bool, list[str], list[dict[str, Any]]]:
     """For a repository without CI: Python changes must pass the wave's sandboxed checks; other code cannot be verified here."""
     W = deps.wave
-    code = [f for f in files if not f.endswith((".md", ".rst", ".txt", ".tex", ".bib", ".cff"))]
+    if hidden:
+        return False, [f"Lean proofs in text files cannot be verified without CI: {', '.join(sorted(hidden)[:8])}"], []
+    code = [f for f in files if not f.endswith(TEXT_SUFFIXES)]
     if not code:
         return True, ["documentation only"], []
     if any(not f.endswith(".py") for f in code):
@@ -209,10 +247,12 @@ def coach_once(deps: Deps, policy: Policy, *, dry_run: bool = False, max_merges_
             deps.gh("pr", "update-branch", str(number), "-R", nwo)
             d.setdefault("fixed", []).append("asked GitHub to update the branch with its base")
         if verdict == "local_checks":
-            ok, why_local, checks = local_checks(deps, nwo, view, a["files"])
+            ok, why_local, checks = local_checks(deps, nwo, view, a["files"], a["lean_in_text"])
             verdict, reasons = ("merge", reasons + why_local) if ok else ("changes", why_local)
         if verdict == "merge" and (nwo in policy.review_only_repos or nwo in policy.draft_only_repos):
             verdict = "review_only"
+        if verdict == "merge" and owner_must_merge(view):
+            verdict = "owner_merges"
         if verdict == "merge" and len(ledger.since("coach_merge", now, 24)) >= max_merges_per_day:
             verdict, reasons = "wait", [f"daily cap of {max_merges_per_day} coach merges reached"]
         d.update(verdict=verdict, reasons=reasons, ci=ci, size={"code_lines": a["lines"], "code_files": a["code_files"], "files": len(a["files"])})
@@ -223,11 +263,11 @@ def coach_once(deps: Deps, policy: Policy, *, dry_run: bool = False, max_merges_
             deps.memory("agora_coach", f"{nwo}#{number}", {"verdict": verdict, "reasons": reasons, "ci": ci, "head": view["headRefOid"][:12], "title": view.get("title", "")})
         if dry_run:
             continue
-        if verdict in ("changes", "review_only") and changed and comments >= MAX_NEW_COMMENTS:
+        if verdict in ("changes", "review_only", "owner_merges") and changed and comments >= MAX_NEW_COMMENTS:
             d["deferred"] = "comment cap of this pass reached: the comment comes at a later pass"
             ledger.append("coach", now, repo=nwo, number=number, head="deferred", verdict="deferred", reasons=[], ci=ci, checks=[], title=view.get("title", ""))
             continue
-        if verdict in ("changes", "review_only") and changed:
+        if verdict in ("changes", "review_only", "owner_merges") and changed:
             comments += 1
             deps.gh("pr", "comment", str(number), "-R", nwo, "--body", comment(verdict, reasons))
             if verdict == "changes":

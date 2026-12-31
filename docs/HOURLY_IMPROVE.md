@@ -59,6 +59,8 @@ with the label `agora:review` or with an `agora_task:` block in its body; anythi
 | conflicts | no merge; asks to merge the base and resolve them |
 | CI running, no CI yet within the grace period, cool-down | waits |
 | no CI after the grace period | documentation merges; Python runs the sandboxed checks on the coach's own copy; anything else cannot be verified and is not merged |
+| Lean proofs in a `.txt` file | counts them as code; without CI they cannot be verified and are not merged |
+| a contract (`agora_task:`) without a clear `auto_merge_eligible: true` | verifies, says so once per head, **does not merge**: the owner merges |
 | otherwise | merges at the pinned head and posts what it checked |
 
 Every comment ends with the rules it applies (one concern per pull request, size limits, structuring files need the owner, no private text in a public repository, tests and green CI, a

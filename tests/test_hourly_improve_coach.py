@@ -21,7 +21,7 @@ DIFF = "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1 
 
 def view(**over: Any) -> dict[str, Any]:
     base = {"number": 7, "title": "Small fix", "state": "OPEN", "isDraft": False, "headRefOid": "a" * 40, "headRefName": "agora/agy/fix", "baseRefName": "main",
-            "createdAt": OLD, "body": "Fix.\n\nagora_task:\n  id: T1", "labels": [], "statusCheckRollup": [{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "createdAt": OLD, "body": "Fix.\n\nagora_task:\n  id: T1\n  auto_merge_eligible: true", "labels": [], "statusCheckRollup": [{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}],
             "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "author": {"login": "xaviercallens"}, "additions": 1, "deletions": 1,
             "files": [{"path": "src/a.py", "additions": 1, "deletions": 1}]}
     return {**base, **over}
@@ -202,7 +202,7 @@ def test_opted_in_clean_body_and_comment(tmp_path: Path) -> None:
     home = tmp_path / "me"
     assert coach.clean_body(f"at {home}/x", home) == "at <home>/x"
     assert "<e-mail>" in coach.clean_body("mail a@b.co", home)
-    for verdict in ("changes", "merged", "review_only"):
+    for verdict in ("changes", "merged", "review_only", "owner_merges"):
         assert "The rules it applies" in coach.comment(verdict, ["r"])
 
 
@@ -286,3 +286,45 @@ def test_public_only_leaves_private_repositories_out_of_the_loop(tmp_path: Path)
     rows = [repo_row("xaviercallens/pub", isPrivate=False), repo_row("xaviercallens/priv", isPrivate=True)]
     assert [r["nameWithOwner"] for r in runner.candidate_repos(rows, policy(public_only=True), led, [], NOW)] == ["xaviercallens/pub"]
     assert len(runner.candidate_repos(rows, policy(), led, [], NOW)) == 2
+
+
+# ---------------------------------------------------------------------------------------------- the marker of the contract (DualScale-OptDL #49 and #53, 30 Dec 2026)
+@pytest.mark.parametrize("marker", ["  auto_merge_eligible: false", "  auto_merge_eligible: false  # the owner merges", "", "  auto_merge_eligible: maybe", "  auto_merge_eligible:",
+                                    "  auto_merge_eligible: true\n  auto_merge_eligible: false", "  auto_merge_eligible: false\r"])
+def test_a_contract_that_is_not_eligible_is_verified_and_left_to_the_owner(tmp_path: Path, marker: str) -> None:
+    out, deps, gh = run(tmp_path, view(body=f"Fix.\n\nagora_task:\n  id: T1\n{marker}\n"))
+    assert only(out)["verdict"] == "owner_merges" and gh.called("pr", "merge") == [] and deps.ledger.rows("coach_merge") == []
+    assert "the owner merges" in gh.called("pr", "comment")[0][-1] and gh.called("pr", "edit") == []
+    gh.calls.clear()
+    coach.coach_once(deps, policy())
+    assert gh.called("pr", "comment") == [] and gh.called("pr", "merge") == []  # said once per head
+
+
+def test_the_marker_does_not_hide_what_is_wrong_and_true_still_merges(tmp_path: Path) -> None:
+    body = "agora_task:\n  id: T1\n  auto_merge_eligible: false"
+    out, _, _ = run(tmp_path / "a", view(body=body, files=[{"path": ".github/x.yml"}]))
+    assert only(out)["verdict"] == "changes"
+    out, _, _ = run(tmp_path / "b", view(body="agora_task:\r\n  auto_merge_eligible: True # asked\r\n"))
+    assert only(out)["verdict"] == "merge"
+    out, _, _ = run(tmp_path / "c", view(body=body, labels=[{"name": coach.REVIEW_LABEL}]))
+    assert only(out)["verdict"] == "owner_merges"  # the label asks for a review, it does not lift the marker
+
+
+# ---------------------------------------------------------------------------------------------- Lean proofs kept in a .txt file
+LEAN_TXT = "diff --git a/k.txt b/k.txt\n--- /dev/null\n+++ b/k.txt\n@@ -0,0 +1,2 @@\n+@[simp] theorem Foo.bar (n : Nat) : n = n := by\n+  rfl\n"
+
+
+@pytest.mark.parametrize("diff", [LEAN_TXT, "diff --git a/K.lean b/k.txt\nsimilarity index 100%\nrename from K.lean\nrename to k.txt\n"])
+def test_lean_in_a_text_file_counts_as_code_and_is_not_verified_by_python_tests(tmp_path: Path, diff: str) -> None:
+    v = view(files=[{"path": "k.txt", "additions": 231, "deletions": 0}, {"path": "src/a.py", "additions": 341, "deletions": 0}])
+    out, _, gh = run(tmp_path / "a", v, diff=diff)
+    assert only(out)["verdict"] == "changes" and "572 changed lines of code in 2 code files" in only(out)["reasons"][0] and gh.called("pr", "merge") == []
+    out, _, _ = run(tmp_path / "b", view(statusCheckRollup=[], files=[{"path": "k.txt", "additions": 2, "deletions": 0}]), diff=diff)
+    assert only(out)["verdict"] == "changes" and "Lean proofs in text files" in only(out)["reasons"][0]
+
+
+def test_ordinary_text_is_not_taken_for_lean(tmp_path: Path) -> None:
+    text = "diff --git a/n.txt b/n.txt\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,2 @@\n+theorem 3 says that the bound holds\n+++ b/fake.txt\n"
+    assert coach.lean_in_text(text) == set() and coach.lean_in_text(LEAN_TXT.replace("k.txt", "k.md")) == set()
+    out, _, _ = run(tmp_path, view(statusCheckRollup=[], files=[{"path": "n.txt", "additions": 2, "deletions": 0}]), diff=text)
+    assert only(out)["verdict"] == "merge"
