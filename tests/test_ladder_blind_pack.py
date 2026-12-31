@@ -498,6 +498,50 @@ def test_verify_refuses_names_the_builder_cannot_produce(tmp_path, name, match):
 
 
 def test_repeated_double_star_stays_small():
-    pattern = "**/" * 18 + "x"
-    assert len(blind_pack._variants(pattern)) == 19
+    pattern = "**/" * 6 + "x"
+    assert len(blind_pack._variants(pattern)) == 7
     assert blind_pack._matches("a/b/c", pattern) is False
+    assert blind_pack._matches("x", pattern) is True
+
+
+SIX = "**/" * 6 + "x"
+SIX_DISTINCT = "a/**/b/**/c/**/d/**/e/**/f/**/g"
+SEVEN = "**/" * 7 + "x"
+SEVEN_DISTINCT = "a/**/b/**/c/**/d/**/e/**/f/**/g/**/h"
+
+
+@pytest.mark.parametrize("pattern", [SIX, SIX_DISTINCT])
+def test_six_double_star_segments_are_accepted(pattern):
+    """D13 boundary: 6 segments give at most 2**6 patterns."""
+    assert len(blind_pack._variants(pattern)) <= 64
+    assert blind_pack._exclusions([pattern]) == [pattern]
+    assert blind_pack._matches("a/b/c/d/e/f/g", SIX_DISTINCT) is True
+
+
+@pytest.mark.parametrize("pattern", [SEVEN, SEVEN_DISTINCT, "**/" * 40 + "x", "**/a/" + SIX_DISTINCT])
+def test_seven_double_star_segments_are_refused(pattern):
+    with pytest.raises(ValueError, match="'\\*\\*/' segments"):
+        blind_pack._variants(pattern)
+    with pytest.raises(ValueError, match="segments"):
+        blind_pack._exclusions(["results/*", pattern])
+    with pytest.raises(ValueError, match="segments"):
+        blind_pack._matches("a/b", pattern)
+
+
+def test_double_star_inside_a_word_is_not_a_segment():
+    """Control of D13: only '**/' at the start or after '/' multiplies the patterns."""
+    pattern = "a**/" * 20 + "x"
+    assert blind_pack._variants(pattern) == frozenset({pattern})
+    assert len(blind_pack._variants("**/" * 6 + "a**/" * 20 + "x")) == 7
+
+
+def test_build_and_verify_refuse_a_glob_with_seven_segments_and_write_nothing(repo, tmp_path):
+    out = tmp_path / "p.tar"
+    with pytest.raises(ValueError, match="segments"):
+        build(repo, out, exclude=["**/" * 7 + "results/*"])
+    assert not out.exists()
+    good = tmp_path / "good.tar"
+    build(repo, good, exclude=["**/" * 6 + "results/*"])  # control: 6 segments build
+    assert good.exists()
+    with pytest.raises(ValueError, match="segments"):
+        verify_blind_pack(good, ["**/" * 7 + "results/*"])
