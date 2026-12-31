@@ -163,6 +163,8 @@ def parse_review_scope(text: str) -> list[str]:
 
 def changed_paths_from_name_status(output: str) -> list[str]:
     """Paths of ``git diff --name-status -M``; a rename or a copy counts both its old and its new path."""
+    if not isinstance(output, str):
+        raise ValueError(f"the diff output must be a string, not {type(output).__name__}")
     paths: list[str] = []
     for line in output.split("\n"):
         if not line:
@@ -203,13 +205,18 @@ def _locate_request(repo: str, request: str) -> tuple[Path, str | None]:
     roots = [Path(line.removeprefix("worktree ")).resolve()
              for line in listing.split("\n") if line.startswith("worktree ")]
     roots.append(Path(_git(repo, "rev-parse", "--show-toplevel").rstrip("\n")).resolve())
+    if not isinstance(request, (str, os.PathLike)):
+        raise ValueError(f"the request must be a path, not {type(request).__name__}")
     spelled = Path(request).absolute()
     if spelled.is_symlink():
         raise ValueError(f"the request is a symbolic link: {request!r}")
     for parent in spelled.parents:
         if parent.is_symlink() and any(parent.parent.resolve().is_relative_to(root) for root in roots):
             raise ValueError(f"the request is reached through a symbolic link of the repository: {request!r}")
-    resolved = spelled.resolve(strict=True)
+    try:
+        resolved = spelled.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"the request cannot be found: {request!r}") from exc
     holders = [root for root in roots if resolved.is_relative_to(root)]
     if not holders:
         return resolved, None
@@ -231,7 +238,10 @@ def _run(base: str, head: str, request: str, repo: str) -> ScopeVerdict:
         raise ValueError("no file changed between base and head: nothing to check")
     resolved, inside = _locate_request(repo, request)
     if inside is None:
-        text = resolved.read_text(encoding="utf-8")
+        try:
+            text = resolved.read_text(encoding="utf-8")
+        except OSError as exc:  # a directory, or a file that cannot be read
+            raise ValueError(f"the request cannot be read: {request!r}") from exc
     elif inside in changed:
         raise ValueError("the change under review modifies the request that sets its own scope")
     else:

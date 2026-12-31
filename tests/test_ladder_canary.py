@@ -568,3 +568,52 @@ def test_plant_and_outcome_refuse_other_timestamps(ledger, utc):
     ledger.write_text(plant_line(utc=utc))
     with pytest.raises(ValueError, match="utc"):
         canary.detection_rates(ledger)
+
+
+@pytest.mark.parametrize("bad", [None, 5, b"ledger.jsonl", ["ledger.jsonl"], object()])
+def test_ledger_of_the_wrong_type_is_a_value_error(bad):
+    """D12: no TypeError for a ledger that is not a path."""
+    with pytest.raises(ValueError, match="ledger"):
+        canary.detection_rates(bad)
+    with pytest.raises(ValueError, match="ledger"):
+        canary.report_counts(bad, "L1")
+    with pytest.raises(ValueError, match="ledger"):
+        canary.may_review_alone(bad, "agy")
+    with pytest.raises(ValueError, match="ledger"):
+        plant(bad)
+    with pytest.raises(ValueError, match="ledger"):
+        close(bad, "L1", True)
+
+
+def test_ledger_that_is_a_directory_is_a_value_error(tmp_path):
+    """D12: no IsADirectoryError when the ledger path is a directory."""
+    for call in (
+        lambda: canary.detection_rates(tmp_path),
+        lambda: canary.report_counts(str(tmp_path), "L1"),
+        lambda: canary.may_review_alone(tmp_path, "agy"),
+        lambda: plant(tmp_path),
+        lambda: close(tmp_path, "L1", True),
+    ):
+        with pytest.raises(ValueError, match="cannot read the ledger"):
+            call()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_ledger_in_a_missing_directory_cannot_be_appended(tmp_path):
+    with pytest.raises(ValueError, match="cannot append"):
+        plant(tmp_path / "missing" / "canary.jsonl")
+
+
+def test_ledger_given_as_string_or_path_works_the_same(ledger):
+    """Control of D12."""
+    plant(str(ledger))
+    assert canary.detection_rates(ledger) == canary.detection_rates(str(ledger)) == {}
+
+
+def test_path_like_object_that_gives_bytes_is_a_value_error():
+    class BytesPath:
+        def __fspath__(self):
+            return b"ledger.jsonl"
+
+    with pytest.raises(ValueError, match="text path"):
+        canary.detection_rates(BytesPath())

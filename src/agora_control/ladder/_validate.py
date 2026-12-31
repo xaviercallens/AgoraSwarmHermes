@@ -12,6 +12,8 @@ Three rules, kept in one place so that the modules cannot drift apart:
 from __future__ import annotations
 
 from datetime import datetime
+import os
+from pathlib import Path
 import re
 import unicodedata
 
@@ -46,3 +48,13 @@ def parse_utc(value: object, name: str = "utc") -> datetime:
         return datetime.fromisoformat(f"{base}.{(fraction or '').ljust(6, '0')}+00:00")
     except ValueError:
         raise ValueError(f"{name} is not a real date and time: {value!r}") from None
+
+
+def require_path(value: object, name: str) -> Path:
+    """A path given as a string or a path-like object; any other type is refused with ``ValueError``."""
+    if not isinstance(value, (str, os.PathLike)):
+        raise ValueError(f"{name} must be a path, got {type(value).__name__}")
+    try:
+        return Path(value)
+    except TypeError:  # a path-like object that gives bytes
+        raise ValueError(f"{name} must be a text path, got {value!r}") from None

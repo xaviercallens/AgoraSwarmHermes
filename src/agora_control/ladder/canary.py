@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from agora_control.ladder._validate import parse_utc, require_name, require_text
+from agora_control.ladder._validate import parse_utc, require_name, require_path, require_text
 
 SALT_BYTES = 32
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
@@ -128,12 +128,15 @@ def _load(ledger: str | Path) -> tuple[dict, dict]:
 
     A missing file is an empty ledger. Any inconsistent line refuses the whole file.
     """
-    path = Path(ledger)
+    path = require_path(ledger, "ledger")
     plants: dict = {}
     outcomes: dict = {}
     if not path.exists():
         return plants, outcomes
-    text = path.read_bytes().decode("utf-8")
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except OSError as exc:  # a directory, or a file that cannot be read
+        raise ValueError(f"cannot read the ledger: {exc.strerror or type(exc).__name__}") from None
     if text and not text.endswith("\n"):
         raise ValueError("ledger ends with a truncated line")
     for number, line in enumerate(text.split("\n")[:-1], start=1):
@@ -168,8 +171,11 @@ def _load(ledger: str | Path) -> tuple[dict, dict]:
 
 def _append(ledger: str | Path, entry: dict) -> None:
     line = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
-    with Path(ledger).open("ab") as handle:
-        handle.write(line)
+    try:
+        with require_path(ledger, "ledger").open("ab") as handle:
+            handle.write(line)
+    except OSError as exc:
+        raise ValueError(f"cannot append to the ledger: {exc.strerror or type(exc).__name__}") from None
 
 
 def record_plant(

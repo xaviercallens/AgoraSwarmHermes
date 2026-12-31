@@ -433,3 +433,30 @@ def test_script_lists_names_the_console_cannot_encode(repo):
 def test_refused_allowed_paths_mapping_is_named():
     with pytest.raises(ValueError, match="allowed_paths must be a list"):
         parse_review_scope(request_text("review_scope: {allowed_paths: {src: 1}}\n"))
+
+
+@pytest.mark.parametrize("output", [None, 5, b"M\ta\n", ["M\ta"], object()])
+def test_name_status_of_the_wrong_type_is_a_value_error(output):
+    """D12: no AttributeError or TypeError for a wrong-type argument."""
+    with pytest.raises(ValueError, match="string"):
+        changed_paths_from_name_status(output)
+    assert changed_paths_from_name_status("") == []  # control
+
+
+def test_run_refuses_a_directory_or_a_wrong_type_as_request(repo, tmp_path):
+    """D12: IsADirectoryError, FileNotFoundError and TypeError become ValueError (``main`` hid them as exit 2)."""
+    from agora_control.ladder.scope import _run
+
+    base = git(repo, "rev-parse", "HEAD").strip()
+    head = commit(repo, {"reviews/r.md": "ok\n"})
+    directory = tmp_path / "a_directory"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="cannot be read"):
+        _run(base, head, str(directory), str(repo))
+    with pytest.raises(ValueError, match="cannot be found"):
+        _run(base, head, str(tmp_path / "missing.md"), str(repo))
+    for bad in (None, 5, b"request.md"):
+        with pytest.raises(ValueError, match="must be a path"):
+            _run(base, head, bad, str(repo))
+    # Control: a readable request in the same place gives a verdict.
+    assert _run(base, head, str(tmp_path / "request.md"), str(repo)).in_scope

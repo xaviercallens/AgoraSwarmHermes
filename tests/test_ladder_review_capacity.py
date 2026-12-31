@@ -509,3 +509,43 @@ def test_names_with_control_or_invisible_characters_are_refused(bad):
     with pytest.raises(ValueError):
         lot("a", repo=bad)
     assert lots_from_events([event("review_request", NOW, lot_id=bad)]).malformed_requests == 1
+
+
+@pytest.mark.parametrize("bad", [None, 5, "abc", b"abc", {"a": 1}, [None], ["a"], [lot("a"), {"repo": "r"}], object()])
+def test_lots_of_the_wrong_type_are_a_value_error(bad):
+    """D12: no TypeError or AttributeError for a lots argument that is not a collection of ReviewLot."""
+    for call in (
+        lambda: pending(bad, "r"),
+        lambda: can_open_production(bad, "r"),
+        lambda: queue_overdue(bad, "r", NOW),
+        lambda: route_with_capacity("p", bad, "r", verification_kind="exact"),
+    ):
+        with pytest.raises(ValueError):
+            call()
+    assert pending(iter([lot("a")]), "r") == 1  # control: any iterable of lots is read
+
+
+@pytest.mark.parametrize("bad", [None, 5, "abc", b"abc", {"kind": "review_request"}, object()])
+def test_events_of_the_wrong_type_are_a_value_error(bad):
+    with pytest.raises(ValueError, match="events"):
+        lots_from_events(bad)
+    assert lots_from_events(iter([req(1)])).lots == lots_from_events([req(1)]).lots  # control
+
+
+@pytest.mark.parametrize("bad", [None, 5, b"ledger.jsonl", ["ledger.jsonl"], object()])
+def test_ledger_path_of_the_wrong_type_is_a_value_error(bad):
+    with pytest.raises(ValueError, match="path"):
+        load_ledger(bad)
+    with pytest.raises(ValueError, match="path"):
+        append_event(bad, req(1))
+
+
+def test_ledger_path_that_is_a_directory_is_a_value_error(tmp_path):
+    with pytest.raises(ValueError, match="cannot read ledger"):
+        load_ledger(tmp_path)
+    with pytest.raises(ValueError, match="cannot append"):
+        append_event(tmp_path, req(1))
+    assert list(tmp_path.iterdir()) == []
+    path = tmp_path / "ledger.jsonl"  # control: a file path in the same directory works, as str or Path
+    append_event(str(path), req(1))
+    assert len(load_ledger(path)) == 1
