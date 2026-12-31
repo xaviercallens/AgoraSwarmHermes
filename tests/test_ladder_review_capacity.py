@@ -265,3 +265,182 @@ def test_route_with_capacity_queues_at_the_cap():
 def test_route_with_capacity_refusals(kwargs):
     with pytest.raises(ValueError):
         route_with_capacity("fix this code", [], "r", **kwargs)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["2026-12-01T00:00:00Zjunk", "x2026-12-01T00:00:00Z", "2026-12-01T00:00:00z"],
+)
+def test_timestamp_is_anchored_and_case_sensitive(bad):
+    with pytest.raises(ValueError):
+        ReviewLot("r", "a", bad, None)
+
+
+def test_fraction_of_a_second_orders_request_and_verdict():
+    early, late = "2026-12-01T00:00:00.25Z", "2026-12-01T00:00:00.5Z"
+    ReviewLot("r", "a", early, late)
+    with pytest.raises(ValueError, match="earlier"):
+        ReviewLot("r", "a", late, early)
+
+
+@pytest.mark.parametrize(
+    "bad", [" o/r", "o/r ", "o/r\n", "o/r\u200b", "o/\u00a0r", "o/r\u3164", "\u043e/r", "o /r"]
+)
+def test_disguised_repo_names_are_refused(bad):
+    lots = [lot("a", repo="o/r"), lot("b", repo="o/r")]
+    with pytest.raises(ValueError):
+        can_open_production(lots, bad)
+    with pytest.raises(ValueError):
+        lot("c", repo=bad)
+    assert lots_from_events([req(1, repo=bad)]).malformed_requests == 1
+
+
+@pytest.mark.parametrize("bad", [" a", "a ", "a\u200b"])
+def test_disguised_lot_ids_are_refused(bad):
+    with pytest.raises(ValueError):
+        lot(bad)
+
+
+def test_repo_names_are_compared_without_case():
+    lots = [lot("a", repo="o/r"), lot("b", repo="O/R")]
+    assert pending(lots, "O/r") == 2
+    assert not can_open_production(lots, "O/r")
+    result = lots_from_events([req(1, repo="O/r"), ver(2, repo="o/R")])
+    assert (pending(result.lots, "o/r"), result.orphan_verdicts) == (0, 0)
+    twice = lots_from_events([req(1, repo="O/r"), req(2, repo="o/r")])
+    assert len(twice.lots) == 1
+
+
+def test_request_at_the_time_of_the_closing_verdict_reopens():
+    again = event("review_request", "2026-12-04T00:00:00.0+00:00")
+    events = [req(1), ver(4), again]
+    for order in itertools.permutations(events):
+        result = lots_from_events(order)
+        assert pending(result.lots, "r") == 1
+        assert len(result.lots) == 2
+        assert (result.orphan_verdicts, result.malformed_requests) == (0, 0)
+    replayed = lots_from_events([*events, ver(4)])
+    assert (pending(replayed.lots, "r"), replayed.orphan_verdicts) == (1, 1)
+    closed = lots_from_events([*events, ver(5)])
+    assert (pending(closed.lots, "r"), closed.orphan_verdicts) == (0, 0)
+
+
+def test_earlier_duplicate_request_does_not_reopen():
+    result = lots_from_events([req(1), req(1), ver(1)])
+    assert (len(result.lots), pending(result.lots, "r")) == (1, 0)
+    result = lots_from_events([req(1), req(2), ver(3)])
+    assert (len(result.lots), pending(result.lots, "r")) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    "kind, orphans, malformed",
+    [
+        ("Review_Request", 0, 1),
+        ("review_request ", 0, 1),
+        (None, 0, 1),
+        (3, 0, 1),
+        ("REVIEW_VERDICT", 1, 0),
+        ("note", 0, 0),
+    ],
+)
+def test_mistyped_or_missing_kind_is_never_silent(kind, orphans, malformed):
+    result = lots_from_events([req(1), event(kind, NOW)])
+    assert (result.orphan_verdicts, result.malformed_requests) == (orphans, malformed)
+    assert pending(result.lots, "r") == 1
+
+
+def test_event_without_kind_is_counted():
+    assert lots_from_events([{"utc": NOW}]).malformed_requests == 1
+
+
+def test_load_keeps_a_last_event_without_newline(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    path.write_text(json.dumps(req(1)))
+    assert load_ledger(path) == [req(1)]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"score": NaN}',
+        '{"score": -Infinity}',
+        '{"score": 1e999}',
+        '{"kind": "review_request", "kind": "note"}',
+        '{"data": {"repo": "a", "repo": "b"}}',
+        '{"a": ' + "[" * 100000 + "]" * 100000 + "}",
+    ],
+    ids=["nan", "infinity", "overflow", "duplicate", "nested-duplicate", "deep"],
+)
+def test_load_refuses_ambiguous_json(tmp_path, bad):
+    path = tmp_path / "ledger.jsonl"
+    path.write_text(json.dumps(req(1)) + "\n" + bad + "\n")
+    with pytest.raises(ValueError, match="line 2"):
+        load_ledger(path)
+
+
+def test_load_accepts_finite_numbers(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    path.write_text('{"score": 1.5}\n')
+    assert load_ledger(path) == [{"score": 1.5}]
+
+
+def test_file_errors_are_value_errors(tmp_path):
+    with pytest.raises(ValueError, match="cannot read"):
+        load_ledger(tmp_path)
+    with pytest.raises(ValueError, match="cannot append"):
+        append_event(tmp_path / "missing" / "ledger.jsonl", req(1))
+    with pytest.raises(ValueError, match="cannot append"):
+        append_event(tmp_path, req(1))
+
+
+def test_append_refuses_too_deep_event(tmp_path):
+    deep: list = []
+    for _ in range(100000):
+        deep = [deep]
+    path = tmp_path / "ledger.jsonl"
+    with pytest.raises(ValueError, match="serialisable"):
+        append_event(path, {**req(1), "extra": deep})
+    assert not path.exists()
+
+
+def test_append_writes_sorted_keys(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    append_event(path, req(1))
+    assert path.read_bytes() == (
+        b'{"data": {"lot_id": "a", "repo": "r"}, "kind": "review_request", '
+        b'"utc": "2026-12-01T00:00:00Z"}\n'
+    )
+
+
+def test_queue_overdue_refuses_a_future_lot_among_old_ones():
+    with pytest.raises(ValueError, match="after now_utc"):
+        queue_overdue([*_aged(30, 20), lot("f", "2027-01-01T00:00:00Z")], "r", NOW)
+
+
+def test_queue_overdue_accepts_a_lot_requested_now():
+    assert not queue_overdue([lot("a", NOW)], "r", NOW)
+
+
+def test_queue_overdue_refuses_a_future_verdict():
+    closed = [lot(str(i), verdict="2099-01-01T00:00:00Z") for i in range(5)]
+    with pytest.raises(ValueError, match="verdict"):
+        queue_overdue(closed, "r", NOW)
+    assert not queue_overdue(closed, "other", NOW)
+    assert not queue_overdue([lot("a", verdict=NOW)], "r", NOW)
+
+
+def test_queue_overdue_reads_a_generator_once():
+    assert queue_overdue(iter(_aged(30, 20, 8)), "r", NOW)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: queue_overdue([], "r", NOW, max_days=10**10),
+        lambda: route_with_capacity("fix this code", [], "r", verification_kind=[]),
+    ],
+    ids=["huge-max-days", "list-kind"],
+)
+def test_bad_types_and_bounds_are_value_errors(call):
+    with pytest.raises(ValueError):
+        call()
