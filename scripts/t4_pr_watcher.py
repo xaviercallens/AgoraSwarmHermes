@@ -2,7 +2,8 @@
 """One pass of the T4 PR watcher (run from cron): execute the allow-listed T4 job of labelled owner PRs.
 
 A PR is picked up when it is open, authored by ``--author``, carries the label ``agora:t4`` and its body holds an accepted
-``agora_task`` contract with ``t4_job: <jepa_x|gwaya|gwen|quantumlm|biolm|seclm>``.
+``agora_task`` contract with ``t4_job: <jepa_x|gwaya|gwen|quantumlm|biolm|seclm|egm_quantum_w25|kepa_k2_seeds|kepa_k2_knee>``.
+KEPA jobs run KEPA's pinned ``scripts/run_k2_t4.sh`` with the fixed parameters of ``agora_control.kepa_t4.KEPA_JOBS``.
 
 Safety: nothing from the PR is executed. The job runs this checkout's ``agora-ctl t4-exec`` (not the PR head's code) with the
 enum value only. The watcher never merges or pushes. ``~/ops/PAUSE`` stops it.
@@ -36,6 +37,7 @@ import yaml
 from agora_control.config import AgoraPaths
 from agora_control.goals import load_goal_register
 from agora_control.loops.pr_swarm_loop import parse_pr_task_contract, plan_pr_dispatch
+from agora_control import kepa_t4
 from agora_control.loops.egm_goldfish_verifier import EGM_T4_REQUIRED_FREE_MIB
 from agora_control.loops.t4_gpu_execution import (
     T4_DEFAULT_REQUIRED_FREE_MIB,
@@ -60,9 +62,10 @@ EGM_JOBS: dict[str, tuple[str, ...]] = {
         "prereg/QC-W25-CODE-AUDIT-COVERAGE95.json",
     ),
 }
-JOBS = tuple(j for j in get_args(GpuJobTarget) if j != "all") + tuple(EGM_JOBS)
+JOBS = tuple(j for j in get_args(GpuJobTarget) if j != "all") + tuple(EGM_JOBS) + tuple(kepa_t4.KEPA_JOBS)
 # Free VRAM each job needs before it starts (the same thresholds the jobs themselves admit with)
-JOB_REQUIRED_FREE_MIB: dict[str, int] = {**T4_JOB_REQUIRED_FREE_MIB, **{j: EGM_T4_REQUIRED_FREE_MIB for j in EGM_JOBS}}
+JOB_REQUIRED_FREE_MIB: dict[str, int] = {**T4_JOB_REQUIRED_FREE_MIB, **{j: EGM_T4_REQUIRED_FREE_MIB for j in EGM_JOBS},
+                                         **{j: kepa_t4.KEPA_REQUIRED_FREE_MIB for j in kepa_t4.KEPA_JOBS}}
 # A t4-exec report that says nothing ran because the GPU was busy: wait, keep the attempt
 BUSY_REASON_PREFIXES = ("Fail-closed GPU admission refusal", "GPU lease not acquired")
 REPOS = (
@@ -238,17 +241,30 @@ def one_pass(
             if not WINDOW_UTC[0] <= now.hour < WINDOW_UTC[1]:
                 events.append(ev | {"status": "waiting", "reason": f"outside UTC window {WINDOW_UTC}"})
                 continue
+            kepa = job in kepa_t4.KEPA_JOBS
+            if kepa and kepa_t4.too_late(now):
+                events.append(ev | {"status": "waiting", "reason": f"no KEPA start after {kepa_t4.KEPA_LAST_START_UTC} UTC"})
+                continue
+            if kepa:
+                try:
+                    pin = kepa_t4.load_pin(args.kepa_pin)
+                    pinned, pin_why = kepa_t4.check_clone(args.kepa_clone, pin, runner)
+                except kepa_t4.KepaPinError as exc:
+                    pinned, pin_why = False, str(exc)
+                if not pinned:  # the PR keeps its attempt; the clone or the pin must be fixed by the owner
+                    events.append(ev | {"status": "not_run", "job": job, "reason": pin_why})
+                    continue
             need_mib = JOB_REQUIRED_FREE_MIB.get(job, T4_DEFAULT_REQUIRED_FREE_MIB)
             free, why = gpu(need_mib)
             if not free:
                 events.append(ev | {"status": "waiting", "reason": why})
                 continue
-            if not preflight_result:
+            if not preflight_result and not kepa:  # a KEPA job runs in its own uv environment; its env.json proves CUDA
                 try:
                     preflight_result.append((preflight or (lambda: cuda_preflight(runner)))())
                 except (subprocess.TimeoutExpired, OSError) as exc:
                     preflight_result.append((False, f"CUDA preflight did not finish ({type(exc).__name__})"))
-            cuda_ok, cuda_why = preflight_result[0]
+            cuda_ok, cuda_why = (True, "") if kepa else preflight_result[0]
             if not cuda_ok:
                 # the PR keeps its attempt: `key` is not recorded; the notice is posted once per head commit
                 notice_key = f"preflight:{key}"
@@ -269,21 +285,26 @@ def one_pass(
             state[key] = {"job": job, "started_utc": now.isoformat(timespec="seconds"), "status": "running"}
             state_file.write_text(json.dumps(state, indent=1))
             agora_ctl = str(Path(sys.executable).parent / "agora-ctl")
-            if job in EGM_JOBS:
+            timeout = args.timeout
+            if kepa:
+                cmd = kepa_t4.command(job, pin, args.kepa_clone)
+                label_cmd = f"KEPA {pin['script']} ({job}, pinned {pin['commit'][:12]})"
+                timeout = max(args.timeout, kepa_t4.KEPA_TIMEOUT_S)
+            elif job in EGM_JOBS:
                 cmd = [agora_ctl, *EGM_JOBS[job]]
                 label_cmd = f"egm-verify ({job})"
             else:
                 cmd = [agora_ctl, "t4-exec", "--mode", "execute", "--job", job]
                 label_cmd = f"t4-exec --job {job}"
             try:
-                res = runner(cmd, timeout=args.timeout)
+                res = runner(cmd, timeout=timeout)
             except (subprocess.TimeoutExpired, OSError) as exc:
-                why_err = (f"timed out after {args.timeout} s" if isinstance(exc, subprocess.TimeoutExpired)
+                why_err = (f"timed out after {timeout} s" if isinstance(exc, subprocess.TimeoutExpired)
                            else f"could not start ({type(exc).__name__})")
                 res = subprocess.CompletedProcess(cmd, -1, "", why_err)
                 verdict, lines = "error", [f"- the job {why_err}; no result is claimed"]
             else:
-                report = _parse_report(res.stdout or "")
+                report = None if kepa else _parse_report(res.stdout or "")
                 if (report is not None and report["status"] == "not_run" and not report.get("jobs_executed")
                         and str(report.get("reason", "")).startswith(BUSY_REASON_PREFIXES)):
                     # nothing ran because the GPU was busy at the job's own admission: wait, keep the attempt
@@ -291,7 +312,8 @@ def one_pass(
                     state_file.write_text(json.dumps(state, indent=1))
                     events.append(ev | {"status": "waiting", "job": job, "reason": str(report["reason"])[:300]})
                     continue
-                verdict, lines = verdict_of(job, res.returncode, res.stdout or "")
+                verdict, lines = (kepa_t4.verdict(job, res.returncode, args.kepa_clone) if kepa
+                                  else verdict_of(job, res.returncode, res.stdout or ""))
             state[key] |= {"status": "done", "exit_code": res.returncode, "verdict": verdict}
             state_file.write_text(json.dumps(state, indent=1))
             body = "\n".join(
@@ -317,6 +339,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--state-dir", type=Path, default=AgoraPaths.resolve().control_root / "t4_pr_watcher")
     ap.add_argument("--timeout", type=int, default=3600)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--kepa-clone", type=Path, default=AgoraPaths.resolve().control_root / "kepa_clone",
+                    help="KEPA clone on the node, checked out at the pinned commit")
+    ap.add_argument("--kepa-pin", type=Path, default=kepa_t4.PIN_FILE)
     args = ap.parse_args(argv)
     args.repo = args.repo or list(REPOS)
     if (Path.home() / "ops" / "PAUSE").exists():

@@ -1,0 +1,7 @@
+{
+  "repo": "xaviercallens/SocrateAI-Scientific-Kepa",
+  "commit": "fa056bc148f6c82cc45d6ed8b29a7425dcf4f62b",
+  "script": "scripts/run_k2_t4.sh",
+  "script_sha256": "64c5af5214e84312a4efa56589fea222f02e65adafa6161c843d3885880b35a6",
+  "note": "Changed only by an owner PR. The watcher refuses a KEPA job when the clone's HEAD or the script's hash differs."
+}
