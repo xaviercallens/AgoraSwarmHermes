@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 
 import pytest
@@ -51,6 +52,28 @@ BAD_CHANGES = [
     {"utc": "2026-12-31T10:00:00"},
     {"utc": "2026-12-31T10:00:00+01:00"},
     {"utc": 0},
+    {"utc": "2026-12-31x10:00:00Z"},
+    {"utc": "2026-W53-4T10Z"},
+    {"utc": "20261231T10Z"},
+    {"utc": "20261231T10+00:00"},
+    {"utc": "2026-12-31T10:00:00+00:00:00.5"},
+    {"utc": "2026-12-31T10:00:00.5+00:00"},
+    {"utc": "2026-02-30T10:00:00Z"},
+    {"family": ""},
+    {"family": " x"},
+    {"family": 1},
+    {"family": "Local_Open_Weight"},
+]
+
+# The task types of the plan, written out so that a change of the module list is seen.
+PLAN_TASK_TYPES = [
+    "recompute",
+    "code_with_tests",
+    "lean_proof",
+    "literature",
+    "specification",
+    "hand_proof",
+    "final_audit",
 ]
 
 
@@ -120,15 +143,65 @@ def test_bad_line_refuses_the_whole_file(tmp_path, line):
         sb.load_rows(path)
 
 
-def test_model_under_two_families_is_refused(tmp_path):
-    rows = [make_row(), make_row(family="anthropic")]
-    with pytest.raises(ValueError):
-        sb.summarise(rows)
+TWO_FAMILIES = [("local_open_weight", "anthropic"), ("local_open_weight", "google")]
+
+
+@pytest.mark.parametrize("task_type", PLAN_TASK_TYPES)
+def test_every_task_type_of_the_plan_is_accepted(task_type):
+    assert list(sb.summarise([make_row(task_type=task_type)])) == [("gwaya", task_type)]
+
+
+@pytest.mark.parametrize("utc", ["2026-12-31T10:00:00.123Z", "2026-12-31T10:00:00.123456+00:00"])
+def test_fractional_seconds_are_accepted(utc):
+    assert sb.summarise([make_row(utc=utc)])
+
+
+@pytest.mark.parametrize("first,second", TWO_FAMILIES)
+@pytest.mark.parametrize("function", [sb.summarise, sb.accepted_local_ratio, sb.ready_for_learned_router])
+def test_model_under_two_families_is_refused(function, first, second):
+    with pytest.raises(ValueError, match="two families"):
+        function([make_row(family=first), make_row(family=second)])
+
+
+def test_load_refuses_a_model_under_two_families(tmp_path):
     path = tmp_path / "board.jsonl"
-    for row in rows:
-        sb.append_row(path, row)
-    with pytest.raises(ValueError):
+    path.write_text("".join(json.dumps(make_row(family=family)) + "\n" for family in TWO_FAMILIES[0]))
+    with pytest.raises(ValueError, match="two families"):
         sb.load_rows(path)
+
+
+def test_append_refuses_a_conflicting_family_and_keeps_the_file(tmp_path):
+    path = tmp_path / "board.jsonl"
+    sb.append_row(path, make_row())
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="two families"):
+        sb.append_row(path, make_row(family="anthropic"))
+    assert path.read_bytes() == before
+
+
+def test_append_refuses_an_unreadable_file_and_keeps_it(tmp_path):
+    path = tmp_path / "board.jsonl"
+    path.write_text("garbage\n")
+    with pytest.raises(ValueError, match="line 1"):
+        sb.append_row(path, make_row())
+    assert path.read_text() == "garbage\n"
+
+
+def test_deeply_nested_line_is_refused_with_its_number(tmp_path):
+    path = tmp_path / "board.jsonl"
+    path.write_text("[" * 200_000 + "\n")
+    with pytest.raises(ValueError, match="line 1"):
+        sb.load_rows(path)
+
+
+def test_summarise_separates_the_task_types_of_one_model():
+    rows = [make_row(), make_row(task_type="literature"), make_row(task_type="literature", accepted=False)]
+    summary = sb.summarise(rows)
+    assert list(summary) == [("gwaya", "lean_proof"), ("gwaya", "literature")]
+    assert [(stats["rows"], stats["accepted"], stats["rejected"]) for stats in summary.values()] == [
+        (1, 1, 0),
+        (2, 1, 1),
+    ]
 
 
 def test_summarise_counts():
@@ -181,6 +254,24 @@ def test_accepted_local_ratio_refuses_bad_families(families):
         sb.accepted_local_ratio([make_row()], local_families=families)
 
 
+def test_only_local_open_weight_is_local_by_default():
+    default = inspect.signature(sb.accepted_local_ratio).parameters["local_families"].default
+    assert default == ("local_open_weight",)
+    assert sb.accepted_local_ratio([make_row(model="gemini", family="google")]) == 0.0
+    with pytest.raises(ValueError):
+        sb.accepted_local_ratio([make_row()], local_families=["Local_Open_Weight"])
+
+
+def test_ready_uses_the_given_minimum():
+    assert sb.ready_for_learned_router([make_row()], min_per_task_type=2) == {"lean_proof": False}
+    assert sb.ready_for_learned_router([make_row()] * 2, min_per_task_type=2) == {"lean_proof": True}
+
+
+def test_ready_refuses_a_bad_row():
+    with pytest.raises(ValueError):
+        sb.ready_for_learned_router([make_row(accepted="yes")])
+
+
 def test_accepted_local_ratio_refuses_a_bad_row():
     with pytest.raises(ValueError):
         sb.accepted_local_ratio([make_row(accepted="yes")])
@@ -202,12 +293,27 @@ def test_ready_refuses_a_bad_minimum(minimum):
 
 
 def test_render_markdown():
-    summary = sb.summarise([make_row(model="a|b\\c", accepted=None, cost_usd=0.25)])
-    lines = sb.render_markdown(summary).splitlines()
+    # Every count is different, so that two swapped columns are seen.
+    rows = [make_row(canary_found=True) for _ in range(3)]
+    rows += [make_row(cost_usd=12345.67)]
+    rows += [make_row(accepted=False, canary_found=False) for _ in range(2)]
+    rows += [make_row(accepted=None)]
+    lines = sb.render_markdown(sb.summarise(rows)).splitlines()
     assert len(lines) == 3
-    assert lines[0].startswith("| model | task_type | rows |")
-    assert lines[2] == "| a\\|b\\\\c | lean_proof | 1 | 0 | 0 | none | 0 | 0 | 0.25 | none |"
+    assert lines[0] == (
+        "| model | task_type | rows | accepted | rejected | acceptance_rate | canary_found | canary_planted"
+        " | cost_usd_total | cost_usd_per_accepted |"
+    )
+    assert lines[2] == "| gwaya | lean_proof | 7 | 4 | 2 | 0.666667 | 3 | 5 | 12345.67 | 3086.4175 |"
     assert len(sb.render_markdown({}).splitlines()) == 2
+
+
+def test_render_markdown_escapes_and_sorts():
+    stats = sb.summarise([make_row(accepted=None, cost_usd=1234567.89)])[("gwaya", "lean_proof")]
+    keys = [("z", "lean_proof"), ("a|b\\c", "lean_proof")]
+    lines = sb.render_markdown({key: stats for key in keys}).splitlines()
+    assert lines[2] == "| a\\|b\\\\c | lean_proof | 1 | 0 | 0 | none | 0 | 0 | 1234567.89 | none |"
+    assert lines[3].startswith("| z |")
 
 
 def test_render_markdown_refuses_a_malformed_summary():
@@ -216,3 +322,5 @@ def test_render_markdown_refuses_a_malformed_summary():
         sb.render_markdown({("gwaya", "lean_proof"): {"rows": 1}})
     with pytest.raises(ValueError):
         sb.render_markdown({("a\nb", "lean_proof"): stats})
+    with pytest.raises(ValueError):
+        sb.render_markdown({("gwaya", "a\nb"): stats})

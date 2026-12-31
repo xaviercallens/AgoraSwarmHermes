@@ -6,10 +6,11 @@ a result that no verifier judged (``accepted`` is None) is neither accepted nor 
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 import math
 from pathlib import Path
+import re
 from typing import Iterable, Mapping
 
 from agora_control.routing import VERIFICATION_LEVELS
@@ -34,6 +35,10 @@ TASK_TYPES = (
     "hand_proof",
     "final_audit",
 )
+# One accepted form on every supported Python: fromisoformat alone differs between versions.
+_UTC_FORM = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.([0-9]{3}){1,2})?(Z|\+00:00)")
+# Families are lower-case identifiers, so that a change of case cannot open a second family.
+_FAMILY_FORM = re.compile(r"[a-z][a-z0-9_]*")
 SUMMARY_FIELDS = (
     "rows",
     "accepted",
@@ -51,15 +56,18 @@ def _check_name(field: str, value: object) -> None:
         raise ValueError(f"{field} must be a non-empty printable string without outer spaces: {value!r}")
 
 
+def _check_family(field: str, value: object) -> None:
+    if not isinstance(value, str) or not _FAMILY_FORM.fullmatch(value):
+        raise ValueError(f"{field} must be a lower-case identifier: {value!r}")
+
+
 def _check_utc(value: object) -> None:
-    _check_name("utc", value)
-    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    if not isinstance(value, str) or not _UTC_FORM.fullmatch(value):
+        raise ValueError(f"utc must be YYYY-MM-DDTHH:MM:SS[.fff[fff]] followed by Z or +00:00: {value!r}")
     try:
-        moment = datetime.fromisoformat(text)
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise ValueError(f"utc is not an ISO 8601 date and time: {value!r}") from exc
-    if moment.utcoffset() != timedelta(0):
-        raise ValueError(f"utc must carry a zero UTC offset (Z or +00:00): {value!r}")
+        raise ValueError(f"utc is not a real date and time: {value!r}") from exc
 
 
 def _check_cost(value: object) -> None:
@@ -80,7 +88,7 @@ def _validate_row(row: object) -> dict:
     if set(row) != set(ROW_FIELDS):
         raise ValueError(f"a row has exactly the fields {list(ROW_FIELDS)}, got {sorted(map(str, row))}")
     _check_name("model", row["model"])
-    _check_name("family", row["family"])
+    _check_family("family", row["family"])
     if row["task_type"] not in TASK_TYPES:
         raise ValueError(f"unknown task_type: {row['task_type']!r}")
     kind = row["verification_kind"]
@@ -106,13 +114,16 @@ def _validate_rows(rows: Iterable[Mapping]) -> list[dict]:
 
 
 def append_row(path: str | Path, row: Mapping) -> None:
-    """Validate one row and append it to the JSONL file. Nothing is written when the row is refused."""
-    line = json.dumps(_validate_row(row), allow_nan=False) + "\n"
+    """Validate one row and append it to the JSONL file.
+
+    Nothing is written when the row is refused, when the file is already unreadable, or when
+    the file with the new row would be refused by ``load_rows``.
+    """
+    checked = _validate_row(row)
+    line = json.dumps(checked, allow_nan=False) + "\n"
     target = Path(path)
     if target.exists():
-        existing = target.read_bytes()
-        if existing and not existing.endswith(b"\n"):
-            raise ValueError("the scoreboard ends with an incomplete line; repair it before appending")
+        _validate_rows(load_rows(target) + [checked])
     with target.open("a", encoding="utf-8") as handle:
         handle.write(line)
 
@@ -136,7 +147,7 @@ def load_rows(path: str | Path) -> list[dict]:
     for number, line in enumerate(text.split("\n")[:-1], start=1):
         try:
             rows.append(_validate_row(json.loads(line, object_pairs_hook=_unique_keys)))
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ValueError(f"line {number}: {exc}") from exc
     return _validate_rows(rows)
 
@@ -180,7 +191,7 @@ def accepted_local_ratio(
     if not local:
         raise ValueError("local_families is empty")
     for family in local:
-        _check_name("local family", family)
+        _check_family("local family", family)
     accepted = [row for row in _validate_rows(rows) if row["accepted"] is True]
     if not accepted:
         return None
@@ -197,10 +208,11 @@ def ready_for_learned_router(rows: Iterable[Mapping], min_per_task_type: int = 2
     return {task_type: judged[task_type] >= min_per_task_type for task_type in sorted(judged)}
 
 
-def _cell(value: object) -> str:
+def _cell(field: str, value: object) -> str:
     if value is None:
         return "none"
-    if isinstance(value, float):
+    # Only the rate is rounded. Money is counted, so it is shown in full.
+    if field == "acceptance_rate":
         return f"{value:.6g}"
     return str(value).replace("\\", "\\\\").replace("|", "\\|")
 
@@ -220,5 +232,5 @@ def render_markdown(summary: Mapping[tuple[str, str], Mapping]) -> str:
         _check_name("model", model)
         _check_name("task_type", task_type)
         values = [model, task_type] + [stats[field] for field in SUMMARY_FIELDS]
-        lines.append("| " + " | ".join(_cell(value) for value in values) + " |")
+        lines.append("| " + " | ".join(_cell(field, value) for field, value in zip(header, values)) + " |")
     return "\n".join(lines) + "\n"
