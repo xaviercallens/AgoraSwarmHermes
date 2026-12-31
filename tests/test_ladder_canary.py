@@ -1,0 +1,451 @@
+import hashlib
+import json
+
+import pytest
+
+from agora_control.ladder import canary
+
+SALT = bytes(range(32))
+TEXT = "off-by-one in the bound of lemma 3"
+UTC = "2026-12-31T10:00:00Z"
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    return tmp_path / "canary.jsonl"
+
+
+def lot_salt(lot):
+    return hashlib.sha256(lot.encode()).digest()
+
+
+def plant(ledger, lot="L1", verifier="agy", text=TEXT, salt=SALT, repo="repo"):
+    canary.record_plant(ledger, lot, repo, verifier, canary.seal(text, salt), UTC)
+
+
+def close(ledger, lot, found, text=TEXT, salt=SALT):
+    canary.record_outcome(ledger, lot, found, salt, text, UTC)
+
+
+def run(ledger, results, verifier="agy", prefix="L"):
+    for i, found in enumerate(results):
+        lot = f"{prefix}{i}"
+        plant(ledger, lot, verifier, salt=lot_salt(lot))
+        close(ledger, lot, found, salt=lot_salt(lot))
+
+
+def refused_unchanged(ledger, call, match=None):
+    before = ledger.read_bytes() if ledger.exists() else None
+    with pytest.raises(ValueError, match=match):
+        call()
+    assert (ledger.read_bytes() if ledger.exists() else None) == before
+
+
+def test_seal_is_sha256_of_salt_newline_description():
+    assert canary.seal(TEXT, SALT) == hashlib.sha256(SALT + b"\n" + TEXT.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("salt", [b"", SALT[:31], SALT + b"x", SALT.hex(), bytearray(SALT)])
+def test_seal_refuses_bad_salt(salt):
+    with pytest.raises(ValueError, match="salt"):
+        canary.seal(TEXT, salt)
+
+
+@pytest.mark.parametrize("text", ["", "  \n", None])
+def test_seal_refuses_empty_description(text):
+    with pytest.raises(ValueError, match="description"):
+        canary.seal(text, SALT)
+
+
+def test_shifted_split_cannot_open_a_commitment():
+    salt = b"s" * 32
+    commitment = canary.seal("a\nb", salt)
+    assert not canary.verify_reveal(commitment, salt + b"\na", "b")
+
+
+def test_new_salt_is_32_random_bytes():
+    first, second = canary.new_salt(), canary.new_salt()
+    assert isinstance(first, bytes) and len(first) == 32
+    assert first != second
+
+
+def test_verify_reveal():
+    commitment = canary.seal(TEXT, SALT)
+    assert canary.verify_reveal(commitment, SALT, TEXT)
+    assert not canary.verify_reveal(commitment, SALT, TEXT + ".")
+    assert not canary.verify_reveal(commitment, bytes(32), TEXT)
+    assert not canary.verify_reveal(commitment, b"short", TEXT)
+    assert not canary.verify_reveal(commitment, SALT, "")
+    assert not canary.verify_reveal(commitment.upper(), SALT, TEXT)
+    assert not canary.verify_reveal("é" * 64, SALT, TEXT)
+    assert not canary.verify_reveal(None, SALT, TEXT)
+
+
+def test_ledger_holds_the_commitment_only_until_the_outcome(ledger):
+    plant(ledger)
+    raw = ledger.read_text()
+    assert TEXT not in raw and SALT.hex() not in raw
+    assert canary.seal(TEXT, SALT) in raw
+    close(ledger, "L1", True)
+    raw_after = ledger.read_text()
+    assert TEXT in raw_after and SALT.hex() in raw_after
+    assert raw_after.startswith(raw)
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("lot_id", ""),
+        ("repo", " "),
+        ("verifier", None),
+        ("commitment", TEXT),
+        ("commitment", "a" * 63),
+        ("commitment", None),
+        ("utc", ""),
+        ("utc", "yesterday"),
+        ("utc", "2026-12-31T10:00:00"),
+        ("utc", "2026-12-31T10:00:00+01:00"),
+    ],
+)
+def test_record_plant_refuses_bad_fields(ledger, field, value):
+    args = {"lot_id": "L2", "repo": "r", "verifier": "agy", "commitment": "a" * 64, "utc": UTC}
+    args[field] = value
+    plant(ledger)
+    refused_unchanged(ledger, lambda: canary.record_plant(ledger, **args))
+
+
+def test_record_plant_accepts_explicit_zero_offset(ledger):
+    canary.record_plant(ledger, "L1", "r", "agy", "a" * 64, "2026-12-31T10:00:00+00:00")
+    assert ledger.exists()
+
+
+def test_second_plant_refused_even_in_another_repo(ledger):
+    plant(ledger)
+    refused_unchanged(ledger, lambda: plant(ledger), "already planted")
+    refused_unchanged(ledger, lambda: plant(ledger, repo="other"), "already planted")
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_reused_commitment_refused(ledger, closed):
+    plant(ledger)
+    if closed:
+        close(ledger, "L1", True)
+    refused_unchanged(ledger, lambda: plant(ledger, "L2"), "already used")
+
+
+def test_outcome_for_unknown_lot_refused(ledger):
+    refused_unchanged(ledger, lambda: close(ledger, "L1", True), "no canary")
+    assert not ledger.exists()
+
+
+def test_second_outcome_refused(ledger):
+    plant(ledger)
+    close(ledger, "L1", False)
+    refused_unchanged(ledger, lambda: close(ledger, "L1", True), "already has an outcome")
+
+
+@pytest.mark.parametrize("found", [True, False])
+@pytest.mark.parametrize("text, salt", [("another defect", SALT), (TEXT, bytes(32))])
+def test_wrong_reveal_refused_without_echo(ledger, found, text, salt):
+    plant(ledger)
+    refused_unchanged(ledger, lambda: close(ledger, "L1", found, text, salt), "does not match")
+    with pytest.raises(ValueError) as error:
+        close(ledger, "L1", found, text, salt)
+    assert text not in str(error.value) and salt.hex() not in str(error.value)
+
+
+@pytest.mark.parametrize("found", [1, 0, "yes", None])
+def test_found_must_be_a_bool(ledger, found):
+    plant(ledger)
+    refused_unchanged(ledger, lambda: close(ledger, "L1", found), "found")
+
+
+def test_outcome_refuses_bad_salt_type_length_and_utc(ledger):
+    plant(ledger)
+    refused_unchanged(ledger, lambda: close(ledger, "L1", True, salt=SALT.hex()), "bytes")
+    refused_unchanged(ledger, lambda: close(ledger, "L1", True, salt=b"ab"), "salt")
+    refused_unchanged(
+        ledger, lambda: canary.record_outcome(ledger, "L1", True, SALT, TEXT, "now"), "utc"
+    )
+
+
+def plant_line(**changes):
+    entry = {
+        "kind": "plant",
+        "lot_id": "L1",
+        "repo": "r",
+        "verifier": "agy",
+        "commitment": canary.seal(TEXT, SALT),
+        "utc": UTC,
+    }
+    entry.update(changes)
+    return json.dumps(entry) + "\n"
+
+
+def outcome_line(**changes):
+    entry = {
+        "kind": "outcome",
+        "lot_id": "L1",
+        "found": True,
+        "salt": SALT.hex(),
+        "description": TEXT,
+        "utc": UTC,
+    }
+    entry.update(changes)
+    return json.dumps(entry) + "\n"
+
+
+def without(line, key):
+    entry = json.loads(line)
+    del entry[key]
+    return json.dumps(entry) + "\n"
+
+
+def test_hand_written_valid_ledger_is_accepted(ledger):
+    ledger.write_text(plant_line() + outcome_line())
+    assert canary.report_counts(ledger, "L1")
+
+
+PLANT_1_OTHER = canary.seal("another defect", SALT)
+
+
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        ("not json\n", "not JSON"),
+        ("[1]\n", "not an object"),
+        ("\n", "not JSON"),
+        ("[" * 100_000 + "\n", "nested too deeply"),
+        (plant_line(kind="other"), "wrong fields"),
+        (plant_line(extra=1), "wrong fields"),
+        (plant_line() + outcome_line(extra=1), "wrong fields"),
+        (plant_line() + without(outcome_line(), "utc"), "wrong fields"),
+        (without(plant_line(), "repo"), "wrong fields"),
+        (plant_line(commitment="x"), "commitment must be"),
+        (plant_line(lot_id=3), "lot_id"),
+        (plant_line(lot_id="L1 "), "lot_id"),
+        (plant_line(verifier="AGY"), "verifier"),
+        (plant_line() + plant_line(commitment=PLANT_1_OTHER), "second plant"),
+        (plant_line() + plant_line(lot_id="l1", commitment=PLANT_1_OTHER), "second plant"),
+        (plant_line() + plant_line(lot_id="L2"), "commitment reused"),
+        (outcome_line(), "unknown lot"),
+        (plant_line() + outcome_line(lot_id="l1"), "unknown lot"),
+        (plant_line() + outcome_line() + outcome_line(), "second outcome"),
+        (plant_line() + outcome_line(lot_id=["L1"]), "lot_id"),
+        (plant_line() + outcome_line(description="edited by hand"), "does not match"),
+        (plant_line() + outcome_line(description=None), "does not match"),
+        (plant_line() + outcome_line(salt="zz"), "salt must be"),
+        (plant_line() + outcome_line(found="true"), "found must be"),
+        (plant_line() + outcome_line(utc="2020-01-01T00:00:00Z"), "before its plant"),
+        (plant_line() + '{"found": false, ' + outcome_line()[1:], "duplicate key"),
+        (plant_line().rstrip("\n"), "truncated"),
+    ],
+)
+def test_corrupt_ledger_refused_by_every_function(ledger, content, message):
+    ledger.write_text(content)
+    for call in (
+        lambda: canary.detection_rates(ledger),
+        lambda: canary.report_counts(ledger, "L1"),
+        lambda: canary.may_review_alone(ledger, "agy"),
+        lambda: plant(ledger, "L9", salt=lot_salt("L9")),
+        lambda: close(ledger, "L1", True),
+    ):
+        refused_unchanged(ledger, call, message)
+
+
+def test_missing_and_empty_ledger(ledger):
+    assert canary.detection_rates(ledger) == {}
+    ledger.write_bytes(b"")
+    assert canary.detection_rates(ledger) == {}
+
+
+def test_detection_rates_count_closed_lots_only(ledger):
+    run(ledger, [True, False, True], "agy", "a")
+    run(ledger, [False], "claude", "c")
+    plant(ledger, "open", "agy", salt=lot_salt("open"))
+    assert canary.detection_rates(ledger) == {
+        "agy": {"found": 2, "closed": 3},
+        "claude": {"found": 0, "closed": 1},
+    }
+
+
+def test_report_counts(ledger):
+    run(ledger, [True, False])
+    plant(ledger, "open", salt=lot_salt("open"))
+    assert canary.report_counts(ledger, "L0") is True
+    assert canary.report_counts(ledger, "L1") is False
+    assert canary.report_counts(ledger, "open") is False
+    assert canary.report_counts(ledger, "unknown") is False
+
+
+def test_fewer_than_window_lots_is_allowed(ledger):
+    run(ledger, [False] * 4)
+    verdict = canary.may_review_alone(ledger, "agy")
+    assert verdict and verdict.reason == "not enough lots"
+    assert canary.may_review_alone(ledger, "new").reason == "not enough lots"
+
+
+@pytest.mark.parametrize(
+    "results, allowed",
+    [
+        ([True, True, False, False, False], True),
+        ([True, False, False, False, False], False),
+        ([False] * 5, False),
+        ([True, True, True, False, False, False, False], False),
+        ([False, False, False, True, True], True),
+    ],
+)
+def test_window_boundary(ledger, results, allowed):
+    run(ledger, results)
+    verdict = canary.may_review_alone(ledger, "agy")
+    assert bool(verdict) is allowed and verdict.allowed is allowed
+    assert "of the last 5" in verdict.reason
+
+
+def test_window_follows_outcome_order_and_ignores_other_verifiers(ledger):
+    for i in range(6):
+        plant(ledger, f"a{i}", salt=lot_salt(f"a{i}"))
+    # Planted first, closed last: a0 stays in the window and a1 leaves it.
+    for i in (1, 2, 3, 4, 5, 0):
+        close(ledger, f"a{i}", i in (0, 1), salt=lot_salt(f"a{i}"))
+        run(ledger, [True], "claude", f"c{i}-")
+    assert not canary.may_review_alone(ledger, "agy")
+    assert canary.may_review_alone(ledger, "agy", min_found=1)
+    assert canary.may_review_alone(ledger, "claude")
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"window": 0}, {"min_found": 0}, {"min_found": 6}, {"min_found": 2, "window": 1}]
+)
+def test_may_review_alone_refuses_bad_bounds(ledger, kwargs):
+    with pytest.raises(ValueError, match="window"):
+        canary.may_review_alone(ledger, "agy", **kwargs)
+
+
+def test_may_review_alone_refuses_empty_verifier(ledger):
+    with pytest.raises(ValueError, match="verifier"):
+        canary.may_review_alone(ledger, "")
+
+VERIFIER_VARIANTS = [
+    "AGY",
+    "Agy",
+    "agy ",
+    " agy",
+    "agy\n",
+    "agy\u200b",
+    "\u200bagy",
+    "\u0430gy",  # Cyrillic a
+    "agy.",
+    "a gy",
+]
+
+
+@pytest.mark.parametrize("name", VERIFIER_VARIANTS)
+def test_verifier_name_variants_refused(ledger, name):
+    run(ledger, [False] * 5)
+    assert not canary.may_review_alone(ledger, "agy")
+    with pytest.raises(ValueError, match="verifier"):
+        canary.may_review_alone(ledger, name)
+    refused_unchanged(ledger, lambda: plant(ledger, "new", name), "verifier")
+
+
+@pytest.mark.parametrize("name", ["agy", "claude", "qwen2.5-coder:7b", "google/gemini-3_pro"])
+def test_canonical_verifier_names_accepted(ledger, name):
+    plant(ledger, "repo-a/pr_12:v2.1", name)
+    assert canary.may_review_alone(ledger, name)
+
+
+@pytest.mark.parametrize("lot", ["L0 ", " L0", "L0\n", "L0\u200b", "\u0410", "L0.", [], None])
+def test_lot_id_variants_refused(ledger, lot):
+    run(ledger, [True])
+    refused_unchanged(ledger, lambda: plant(ledger, lot, salt=bytes(32)), "lot_id")
+    refused_unchanged(ledger, lambda: close(ledger, lot, True), "lot_id")
+    with pytest.raises(ValueError, match="lot_id"):
+        canary.report_counts(ledger, lot)
+
+
+def test_lot_id_differing_by_case_is_not_a_new_lot(ledger):
+    plant(ledger)
+    refused_unchanged(ledger, lambda: plant(ledger, "l1", salt=bytes(32)), "already planted")
+    refused_unchanged(ledger, lambda: close(ledger, "l1", True), "no canary")
+
+
+def test_ledger_lines_store_exactly_what_was_recorded(ledger):
+    commitment = canary.seal(TEXT, SALT)
+    planted, closed = "2026-12-30T08:00:00Z", "2026-12-31T09:30:00+00:00"
+    canary.record_plant(ledger, "L7", "owner/some-repo", "claude", commitment, planted)
+    canary.record_outcome(ledger, "L7", False, SALT, TEXT, closed)
+    assert [json.loads(line) for line in ledger.read_text().splitlines()] == [
+        {
+            "kind": "plant",
+            "lot_id": "L7",
+            "repo": "owner/some-repo",
+            "verifier": "claude",
+            "commitment": commitment,
+            "utc": planted,
+        },
+        {
+            "kind": "outcome",
+            "lot_id": "L7",
+            "found": False,
+            "salt": SALT.hex(),
+            "description": TEXT,
+            "utc": closed,
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "planted, closed, accepted",
+    [
+        ("2026-12-31T10:00:00Z", "2026-12-31T10:00:00+00:00", True),
+        ("2026-12-31T10:00:00Z", "2026-12-31T10:00:00.5Z", True),
+        ("2026-12-31T10:00:00.5Z", "2026-12-31T10:00:00Z", False),
+        ("2026-12-31T10:00:00Z", "2020-01-01T00:00:00Z", False),
+    ],
+)
+def test_outcome_cannot_predate_its_plant(ledger, planted, closed, accepted):
+    canary.record_plant(ledger, "L1", "r", "agy", canary.seal(TEXT, SALT), planted)
+
+    def record():
+        canary.record_outcome(ledger, "L1", True, SALT, TEXT, closed)
+
+    if accepted:
+        record()
+        assert canary.report_counts(ledger, "L1")
+    else:
+        refused_unchanged(ledger, record, "before its plant")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"window": 5.5},
+        {"window": float("inf")},
+        {"window": 5.0},
+        {"window": "5"},
+        {"window": None},
+        {"window": True, "min_found": 1},
+        {"min_found": 2.0},
+        {"min_found": True},
+        {"min_found": None},
+    ],
+)
+def test_may_review_alone_refuses_non_integer_bounds(ledger, kwargs):
+    run(ledger, [False] * 5)
+    with pytest.raises(ValueError, match="window"):
+        canary.may_review_alone(ledger, "agy", **kwargs)
+
+
+def test_verify_reveal_uses_a_constant_time_compare(monkeypatch):
+    calls = []
+    real = canary.hmac.compare_digest
+
+    def spy(a, b):
+        calls.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(canary.hmac, "compare_digest", spy)
+    commitment = canary.seal(TEXT, SALT)
+    assert canary.verify_reveal(commitment, SALT, TEXT)
+    assert calls == [(commitment, commitment)]
