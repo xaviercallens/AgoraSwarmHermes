@@ -1,0 +1,222 @@
+"""Tests of the verification levels (rules 5 and 10), each with controls that must fail."""
+
+from __future__ import annotations
+
+import dataclasses
+from itertools import combinations
+
+import pytest
+
+from agora_control.ladder.levels import (
+    LEVEL_NAMES,
+    TIERS,
+    Check,
+    format_stamp,
+    levels_passed,
+    missing_levels,
+    needs_escalation,
+    parse_stamp,
+)
+from agora_control.routing import VERIFICATION_LEVELS
+
+PRODUCER = "anthropic"
+
+
+def check(level: int, family: str = "google", passed: bool = True, **kwargs) -> Check:
+    return Check(level=level, verifier="v", family=family, passed=passed, **kwargs)
+
+
+def review(**kwargs) -> Check:
+    fields = {"blind": True, "canary_found": True, **kwargs}
+    return check(3, **fields)
+
+
+def test_level_names_and_tiers() -> None:
+    assert sorted(LEVEL_NAMES) == [0, 1, 2, 3, 4]
+    assert LEVEL_NAMES[0] == "none"
+    assert TIERS == ("A", "B", "L", "C", "X")
+
+
+def test_check_defaults_and_frozen() -> None:
+    item = check(1)
+    assert item.blind is False and item.canary_found is None
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        item.passed = False  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"level": 0},
+        {"level": 5},
+        {"level": True},
+        {"level": "1"},
+        {"verifier": " "},
+        {"verifier": None},
+        {"family": ""},
+        {"family": None},
+        {"passed": "False"},
+        {"passed": 1},
+        {"blind": "no"},
+        {"canary_found": "yes"},
+        {"canary_found": 0},
+    ],
+)
+def test_check_refuses_malformed_fields(override) -> None:
+    fields = {"level": 1, "verifier": "v", "family": "google", "passed": True, **override}
+    with pytest.raises(ValueError):
+        Check(**fields)
+
+
+def test_all_levels_pass_and_are_sorted() -> None:
+    checks = [check(4, "human"), review(), check(2), check(1, PRODUCER)]
+    assert levels_passed(checks, PRODUCER) == (1, 2, 3, 4)
+    assert levels_passed(iter(checks), PRODUCER) == (1, 2, 3, 4)
+    assert levels_passed([], PRODUCER) == ()
+
+
+@pytest.mark.parametrize("level", [1, 2, 3, 4])
+def test_one_failure_blocks_its_level_only(level) -> None:
+    good = [check(1), check(2), review(), check(4, "human")]
+    # The failed check blocks even when it would not be eligible to count (producer's family, not blind).
+    result = levels_passed([*good, check(level, PRODUCER, passed=False)], PRODUCER)
+    assert result == tuple(x for x in (1, 2, 3, 4) if x != level)
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    [
+        review(family=PRODUCER),
+        review(family=" Anthropic "),
+        review(blind=False),
+        review(canary_found=False),
+        review(canary_found=None),
+        check(2, PRODUCER),
+        check(2, "ANTHROPIC"),
+        check(4, "google"),
+        check(1, passed=False),
+    ],
+)
+def test_check_that_must_not_count(rejected) -> None:
+    assert levels_passed([rejected], PRODUCER) == ()
+
+
+def test_canary_requirement() -> None:
+    no_canary = review(canary_found=None)
+    assert levels_passed([no_canary], PRODUCER) == ()
+    assert levels_passed([no_canary], PRODUCER, require_canary=False) == (3,)
+    # A planted error that was missed is never accepted.
+    assert levels_passed([review(canary_found=False)], PRODUCER, require_canary=False) == ()
+
+
+def test_ineligible_pass_does_not_cancel_an_eligible_one() -> None:
+    assert levels_passed([review(canary_found=False), review()], PRODUCER) == (3,)
+
+
+def test_agreement_is_not_a_higher_level() -> None:
+    assert levels_passed([check(2), check(2, "local_open_weight")], PRODUCER) == (2,)
+
+
+@pytest.mark.parametrize("producer", ["", "  ", None])
+def test_levels_passed_refuses_unknown_producer(producer) -> None:
+    with pytest.raises(ValueError):
+        levels_passed([check(1)], producer)
+
+
+def test_levels_passed_refuses_bad_arguments() -> None:
+    with pytest.raises(ValueError):
+        levels_passed([check(1), "passed"], PRODUCER)
+    with pytest.raises(ValueError):
+        levels_passed([review(canary_found=None)], PRODUCER, require_canary=0)
+
+
+def test_needs_escalation() -> None:
+    assert needs_escalation([check(2), check(2, passed=False)]) is True
+    assert needs_escalation([check(1), check(2, passed=False)]) is False
+    assert needs_escalation([check(2), check(2)]) is False
+    assert needs_escalation([check(2, passed=False), check(2, passed=False)]) is False
+    assert needs_escalation([]) is False
+    with pytest.raises(ValueError):
+        needs_escalation([None])
+
+
+def test_missing_levels_follows_routing() -> None:
+    for kind, required in VERIFICATION_LEVELS.items():
+        assert missing_levels([], kind) == required
+        assert missing_levels(required, kind) == ()
+    assert missing_levels([3], "human") == (4,)
+    # A higher level does not replace the required one.
+    assert missing_levels([3], "exact") == (1,)
+
+
+@pytest.mark.parametrize("kind", ["", "Exact", "vote", None, ["exact"]])
+def test_missing_levels_refuses_unknown_kind(kind) -> None:
+    with pytest.raises(ValueError):
+        missing_levels([1], kind)
+
+
+@pytest.mark.parametrize("levels", [[0], [5], [True], ["1"], [1, 1]])
+def test_bad_level_collections_are_refused(levels) -> None:
+    with pytest.raises(ValueError):
+        missing_levels(levels, "exact")
+    with pytest.raises(ValueError):
+        format_stamp("B", levels)
+
+
+def test_format_stamp() -> None:
+    assert format_stamp("B", [3, 1]) == "B proposed, levels 1 and 3"
+    assert format_stamp("B", []) == "B proposed, no level passed"
+    assert format_stamp("A", [1]) == "A proposed, level 1"
+    assert format_stamp("X", (1, 2, 3, 4)) == "X proposed, levels 1, 2, 3 and 4"
+
+
+@pytest.mark.parametrize("tier", ["D", "a", "", "B proposed", "AB", None])
+def test_format_stamp_refuses_unknown_tier(tier) -> None:
+    with pytest.raises(ValueError):
+        format_stamp(tier, [1])
+
+
+def test_stamp_round_trip() -> None:
+    for tier in TIERS:
+        for size in range(5):
+            for levels in combinations((1, 2, 3, 4), size):
+                assert parse_stamp(format_stamp(tier, levels)) == (tier, levels)
+
+
+def test_parse_french_stamp() -> None:
+    assert parse_stamp("B proposé, niveaux 1 et 3") == ("B", (1, 3))
+    assert parse_stamp("L proposé, niveau 2") == ("L", (2,))
+    assert parse_stamp("C proposé, aucun niveau passé") == ("C", ())
+    assert parse_stamp("  A proposé, niveaux 1, 2 et 4\n") == ("A", (1, 2, 4))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "B, levels 1 and 3",
+        "B, niveaux 1 et 3",
+        "B levels 1",
+        "B",
+        "",
+        "B approved, level 1",
+        "D proposed, level 1",
+        "b proposed, level 1",
+        "B proposed, level 0",
+        "B proposed, level 5",
+        "B proposed, levels 1",
+        "B proposed, level 1 and 3",
+        "B proposed, levels 3 and 1",
+        "B proposed, levels 1 and 1",
+        "B proposed, levels 1 et 3",
+        "B proposé, levels 1 and 3",
+        "B proposed, level 1.",
+        "B proposed, level 1 (not reviewed)",
+        "not B proposed, level 1",
+        "B proposed, level ١",
+        None,
+        3,
+    ],
+)
+def test_parse_stamp_refuses(text) -> None:
+    with pytest.raises(ValueError):
+        parse_stamp(text)
