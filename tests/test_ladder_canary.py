@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import json
 
 import pytest
@@ -617,3 +618,19 @@ def test_path_like_object_that_gives_bytes_is_a_value_error():
 
     with pytest.raises(ValueError, match="text path"):
         canary.detection_rates(BytesPath())
+
+
+def test_may_review_alone_defaults_are_pinned():
+    """D1: the rule of the plan is 2 canaries found among the last 5; a weaker default must not pass the tests."""
+    parameters = inspect.signature(canary.may_review_alone).parameters
+    assert parameters["min_found"].default == 2
+    assert parameters["window"].default == 5
+    assert list(parameters) == ["ledger", "verifier", "min_found", "window"]
+
+
+def test_may_review_alone_default_threshold_is_two_of_five(ledger):
+    """The defaults decide: 1 of 5 is refused, 2 of 5 is accepted, with no argument given."""
+    run(ledger, [True, False, False, False, False], prefix="A")
+    assert not canary.may_review_alone(ledger, "agy")
+    run(ledger, [False, False, False, True, True], verifier="gemini", prefix="B")
+    assert canary.may_review_alone(ledger, "gemini")
