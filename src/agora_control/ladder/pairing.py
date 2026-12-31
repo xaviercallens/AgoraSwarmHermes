@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from agora_control.routing import DEFAULT_MAX_PENDING_REVIEWS, VERIFICATION_LEVELS
+from agora_control.routing import DEFAULT_MAX_PENDING_REVIEWS, VERIFICATION_LEVELS, check_review_counts
 
 TASK_TYPES: tuple[str, ...] = (
     "recompute",
@@ -45,6 +45,10 @@ REVIEW_PAIRS: dict[str, tuple[str, str]] = {
     "recompute": ("agy", "claude"),
     "literature": ("agy", "claude"),
 }
+
+# Their verifier re-reads the work (level 3, blind pack and canary), so "recompute" is refused: it would
+# drop both. "literature" keeps it: the verifier checks citations, which is a recomputation.
+REREAD_TASKS: tuple[str, ...] = ("specification", "hand_proof", "final_audit")
 
 # The only producer families a final audit accepts, with the reviewer of the opposite family.
 AUDIT_REVIEWERS: dict[str, str] = {"anthropic": "agy", "google": "claude"}
@@ -90,9 +94,29 @@ def check_families(producers: tuple[str, ...], verifier_family: str, audited_fam
         raise ValueError(f"producer and verifier share the family {verifier_family!r}")
 
 
-def _check_card(card: TaskCard) -> None:
-    if not card.verification_kind:
-        raise ValueError("verification_kind is required")
+def _check_review_dir(directory: str) -> str:
+    """Return the normalised POSIX form of a directory inside the repository, or refuse."""
+    path = PurePosixPath(directory.replace("\\", "/"))
+    bad_part = any(
+        part != part.strip()
+        or not part.isprintable()
+        or ":" in part
+        or part.startswith(("~", "-"))
+        or part == ".."
+        or part.lower() == ".git"
+        for part in path.parts
+    )
+    if path.is_absolute() or not path.parts or bad_part:
+        raise ValueError(f"review_dir must be a relative directory inside the repository: {directory!r}")
+    return path.as_posix()
+
+
+def _check_card(card: TaskCard) -> str:
+    """Refuse a bad card; return the normalised review directory."""
+    for name in ("task_type", "verification_kind", "repo", "review_dir"):
+        value = getattr(card, name)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} is required and must be a string: got {value!r}")
     if card.verification_kind not in VERIFICATION_LEVELS:
         raise ValueError(f"unknown verification_kind: {card.verification_kind!r}")
     if card.task_type not in TASK_TYPES:
@@ -100,16 +124,12 @@ def _check_card(card: TaskCard) -> None:
     exact = card.verification_kind == "exact"
     if exact != (card.task_type in EXACT_CASCADES):
         raise ValueError(f"no route for task_type {card.task_type!r} with verification_kind {card.verification_kind!r}")
-    if card.task_type == "final_audit" and card.verification_kind == "recompute":
-        raise ValueError("a final audit is a review: verification_kind must be 'review' or 'human'")
-    if not card.repo or not card.repo.strip():
-        raise ValueError("repo is required")
-    directory = card.review_dir
-    if not directory or not directory.strip():
-        raise ValueError("review_dir is required")
-    path = PurePosixPath(directory.replace("\\", "/"))
-    if path.is_absolute() or ".." in path.parts or not path.parts or ":" in path.parts[0]:
-        raise ValueError(f"review_dir must be a relative directory inside the repository: {directory!r}")
+    if card.verification_kind == "recompute" and card.task_type in REREAD_TASKS:
+        raise ValueError(f"{card.task_type} is re-read, not recomputed: verification_kind must be 'review' or 'human'")
+    repo_parts = PurePosixPath(card.repo.replace("\\", "/")).parts
+    if card.repo != card.repo.strip() or not card.repo.isprintable() or ".." in repo_parts:
+        raise ValueError(f"repo is not a plain repository name: {card.repo!r}")
+    return _check_review_dir(card.review_dir)
 
 
 def plan_pair(
@@ -119,15 +139,14 @@ def plan_pair(
     producer_family_for_audit: str | None = None,
 ) -> PairDecision:
     """Return the producer cascade and the verifier of a task, or refuse with ValueError."""
-    _check_card(card)
-    if pending_reviews < 0 or max_pending_reviews < 0:
-        raise ValueError("pending_reviews and max_pending_reviews must be >= 0")
+    review_dir = _check_card(card)
+    check_review_counts(pending_reviews, max_pending_reviews)
 
     audited_family: str | None = None
     producers: tuple[str, ...] = ()
     signal = "verifier_disagreement"
     if card.task_type == "final_audit":
-        if producer_family_for_audit not in AUDIT_REVIEWERS:
+        if not isinstance(producer_family_for_audit, str) or producer_family_for_audit not in AUDIT_REVIEWERS:
             raise ValueError(
                 f"final_audit needs the producer family, one of {sorted(AUDIT_REVIEWERS)}: "
                 f"got {producer_family_for_audit!r}"
@@ -163,7 +182,7 @@ def plan_pair(
         escalation_signal=signal,
         verifier=verifier,
         verifier_family=verifier_family,
-        review_dir=card.review_dir,
+        review_dir=review_dir,
         blind_pack_required=3 in levels,
         canary_required=3 in levels,
         queued=queued,

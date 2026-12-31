@@ -222,6 +222,13 @@ class RoutingTelemetry:
         self.history.append({"tier": tier, "model": model, "domain": domain, "escalated": str(escalated)})
 
 
+def check_review_counts(pending_reviews: int, max_pending_reviews: int) -> None:
+    """Refuse anything but plain non-negative integers: NaN or infinity would never fill the queue."""
+    for value in (pending_reviews, max_pending_reviews):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"pending_reviews and max_pending_reviews must be integers >= 0: got {value!r}")
+
+
 def pick_cross_family_advisor(producer_family: str) -> tuple[FrontierFamily, str]:
     """Enforce Producer != Verifier: Anthropic producers are audited by Gemini Ultra and vice versa."""
     if producer_family == "anthropic":
@@ -261,7 +268,10 @@ def route_task(
     max_pending_reviews: int = DEFAULT_MAX_PENDING_REVIEWS,
     allow_abstain: bool = False,
 ) -> RouteDecision:
-    """Route a task with >=40% local open-weight priority, Lesson I4 split, and TSV-M rule."""
+    """Route a task with >=40% local open-weight priority, Lesson I4 split, and TSV-M rule.
+
+    With ``allow_abstain=True`` a prompt that matches no specialist abstains, even at high epistemic risk.
+    """
     matches = _match_specialists(prompt)
 
     # Lesson I4 explicit disambiguation for security patching vs CVE triage
@@ -277,8 +287,25 @@ def route_task(
     else:
         spec = SPECIALIST_CATALOG["gwaya_gwen_coder"]
 
+    # Abstention comes first: an unmatched prompt names no model, whatever its risk.
+    if allow_abstain and not matches:
+        ver_family, _ = pick_cross_family_advisor("local_open_weight")
+        decision = RouteDecision(
+            execution_tier="local_open_weight",
+            primary_model="",
+            adapter_id="",
+            domain="",
+            sub_role="",
+            producer_family="",
+            verifier_advisor_model="",
+            verifier_family=ver_family,
+            fusion_mode="abstain",
+            max_local_repair_turns=0,
+            rationale="Abstained: no specialist keyword matched; no model is called.",
+            abstained=True,
+        )
     # High-risk strategic conjecture/architecture goes directly to frontier UNLESS local ratio is critically starved
-    if epistemic_risk == "high":
+    elif epistemic_risk == "high":
         prod_family = prefer_frontier_family
         prod_model = "claude-ultra" if prod_family == "anthropic" else "gemini-ultra"
         ver_family, ver_model = pick_cross_family_advisor(prod_family)
@@ -294,22 +321,6 @@ def route_task(
             fusion_mode="frontier_direct",
             max_local_repair_turns=0,
             rationale="High epistemic risk (strategy/conjecture/manuscript): routed directly to frontier with mandatory cross-family Elenchus advisor.",
-        )
-    elif allow_abstain and not matches:
-        ver_family, _ = pick_cross_family_advisor("local_open_weight")
-        decision = RouteDecision(
-            execution_tier="local_open_weight",
-            primary_model="",
-            adapter_id="",
-            domain="",
-            sub_role="",
-            producer_family="",
-            verifier_advisor_model="",
-            verifier_family=ver_family,
-            fusion_mode="abstain",
-            max_local_repair_turns=0,
-            rationale="Abstained: no specialist keyword matched; no model is called.",
-            abstained=True,
         )
     else:
         distinct_domains = {SPECIALIST_CATALOG[aid].domain for aid, _ in matches}
@@ -335,8 +346,7 @@ def route_task(
     if verification_kind is not None:
         if verification_kind not in VERIFICATION_LEVELS:
             raise ValueError(f"unknown verification_kind: {verification_kind!r}")
-        if pending_reviews < 0 or max_pending_reviews < 0:
-            raise ValueError("pending_reviews and max_pending_reviews must be >= 0")
+        check_review_counts(pending_reviews, max_pending_reviews)
         queued = pending_reviews >= max_pending_reviews
         note = f" Verification: {verification_kind} (levels {list(VERIFICATION_LEVELS[verification_kind])})."
         if queued:

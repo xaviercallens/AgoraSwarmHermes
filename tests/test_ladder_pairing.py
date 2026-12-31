@@ -22,9 +22,10 @@ ROUTES = {
     ("lean_proof", "exact"): (LEAN, "exact_oracle", "exact_checker"),
     ("code_with_tests", "exact"): (CODE, "exact_oracle", "exact_checker"),
 }
-for _kind in ("recompute", "review", "human"):
+for _kind in ("review", "human"):
     ROUTES[("specification", _kind)] = (("claude",), "agy", "google")
     ROUTES[("hand_proof", _kind)] = (("claude",), "agy", "google")
+for _kind in ("recompute", "review", "human"):
     ROUTES[("recompute", _kind)] = (("agy",), "claude", "anthropic")
     ROUTES[("literature", _kind)] = (("agy",), "claude", "anthropic")
 for _kind in ("review", "human"):
@@ -65,13 +66,44 @@ def test_final_audit_refuses_missing_or_unknown_family(family):
         plan_pair(card("final_audit"), 0, producer_family_for_audit=family)
 
 
-def test_audit_family_refused_on_other_tasks():
+@pytest.mark.parametrize("family", ["google", "anthropic", "", "local_open_weight"])
+def test_audit_family_refused_on_other_tasks(family):
     with pytest.raises(ValueError, match="only for final_audit"):
-        plan_pair(card(), 0, producer_family_for_audit="google")
+        plan_pair(card(), 0, producer_family_for_audit=family)
 
 
-@pytest.mark.parametrize("kind", ["", None, "vote"])
-def test_refuses_missing_or_unknown_kind(kind):
+@pytest.mark.parametrize("family", [["google"], 5])
+def test_final_audit_refuses_non_string_family(family):
+    with pytest.raises(ValueError, match="producer family"):
+        plan_pair(card("final_audit"), 0, producer_family_for_audit=family)
+
+
+@pytest.mark.parametrize("name", ["task_type", "verification_kind", "repo", "review_dir"])
+@pytest.mark.parametrize("value", [None, "", "  ", 5, ["exact"], {}])
+def test_refuses_missing_or_non_string_card_field(name, value):
+    with pytest.raises(ValueError, match=f"{name} is required"):
+        plan_pair(dataclasses.replace(card(), **{name: value}), 0)
+
+
+def test_agent_family_table():
+    assert pairing.AGENT_FAMILIES == {
+        "tactic_battery": "deterministic_tactics",
+        "local_prover": "local_open_weight",
+        "local_coder": "local_open_weight",
+        "agy": "google",
+        "claude": "anthropic",
+        "exact_oracle": "exact_checker",
+    }
+
+
+def test_final_audit_checks_the_audited_family(monkeypatch):
+    monkeypatch.setitem(pairing.AUDIT_REVIEWERS, "anthropic", "claude")
+    with pytest.raises(ValueError, match="share"):
+        plan_pair(card("final_audit"), 0, producer_family_for_audit="anthropic")
+
+
+@pytest.mark.parametrize("kind", ["vote", "Exact"])
+def test_refuses_unknown_kind(kind):
     with pytest.raises(ValueError, match="verification_kind"):
         plan_pair(card(verification_kind=kind), 0)
 
@@ -81,20 +113,32 @@ def test_refuses_unknown_task_type():
         plan_pair(card(task_type="poetry"), 0)
 
 
-@pytest.mark.parametrize("repo", ["", "  "])
-def test_refuses_blank_repo(repo):
+@pytest.mark.parametrize("repo", [" demo", "demo ", "../x", "a\\..\\x", "a\nb", "a\u200bb"])
+def test_refuses_bad_repo(repo):
     with pytest.raises(ValueError, match="repo"):
         plan_pair(card(repo=repo), 0)
 
 
-@pytest.mark.parametrize("review_dir", ["", " ", ".", "/abs", "a/../b", "..\\x", "C:\\x"])
+@pytest.mark.parametrize(
+    "review_dir",
+    [".", "/abs", "a/../b", "..\\x", "C:\\x", "a/b:c", " /abs", " ../x", "a/.. /b", "a /b", "~/x"]
+    + [".git", "a/.GIT", "-rf", "a/-x", "a\0b", "a\nb", "a\u200bb"],
+)
 def test_refuses_bad_review_dir(review_dir):
     with pytest.raises(ValueError, match="review_dir"):
         plan_pair(card(review_dir=review_dir), 0)
 
 
-@pytest.mark.parametrize("pending,limit", [(-1, 2), (0, -1)])
-def test_refuses_negative_counts(pending, limit):
+def test_returns_the_normalised_review_dir():
+    assert plan_pair(card(review_dir="reviews\\lot1//"), 0).review_dir == "reviews/lot1"
+    assert plan_pair(card(repo="owner/name"), 0).review_dir == "reviews/lot1"
+
+
+BAD_COUNTS = [-1, float("nan"), float("inf"), 1.5, True, None, "5"]
+
+
+@pytest.mark.parametrize("pending,limit", [(bad, 2) for bad in BAD_COUNTS] + [(5, bad) for bad in BAD_COUNTS])
+def test_refuses_bad_counts(pending, limit):
     with pytest.raises(ValueError, match=">= 0"):
         plan_pair(card(), pending, limit)
 

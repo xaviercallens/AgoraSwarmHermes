@@ -19,6 +19,7 @@ def test_abstains_without_match_and_counts_nothing():
     assert (decision.adapter_id, decision.domain, decision.sub_role) == ("", "", "")
     assert (decision.producer_family, decision.verifier_advisor_model) == ("", "")
     assert decision.max_local_repair_turns == 0
+    assert (decision.execution_tier, decision.verifier_family) == ("local_open_weight", "anthropic")
     assert telemetry.total_calls == 0
     assert telemetry.history == []
 
@@ -43,9 +44,18 @@ def test_match_is_unchanged_by_the_flag():
     assert telemetry.total_calls == 1
 
 
-def test_high_risk_does_not_abstain():
+def test_high_risk_without_match_abstains():
     telemetry = RoutingTelemetry()
     decision = route_task(NO_MATCH, epistemic_risk="high", allow_abstain=True, telemetry=telemetry)
+    assert decision.abstained is True
+    assert decision.primary_model == ""
+    assert telemetry.total_calls == 0
+
+
+@pytest.mark.parametrize("prompt,allow", [(MATCH, True), (NO_MATCH, False)])
+def test_high_risk_still_goes_to_the_frontier(prompt, allow):
+    telemetry = RoutingTelemetry()
+    decision = route_task(prompt, epistemic_risk="high", allow_abstain=allow, telemetry=telemetry)
     assert decision.abstained is False
     assert decision.primary_model == "claude-ultra"
     assert telemetry.total_calls == 1
@@ -61,6 +71,13 @@ def test_abstention_keeps_the_verification_levels():
 def test_abstention_does_not_bypass_refusals(kwargs):
     with pytest.raises(ValueError):
         route_task(NO_MATCH, allow_abstain=True, **kwargs)
+
+
+@pytest.mark.parametrize("name", ["pending_reviews", "max_pending_reviews"])
+@pytest.mark.parametrize("value", [-1, float("nan"), float("inf"), 1.5, True, None, "5"])
+def test_route_task_refuses_bad_counts(name, value):
+    with pytest.raises(ValueError, match=">= 0"):
+        route_task(MATCH, verification_kind="review", **{name: value})
 
 
 def test_allow_abstain_is_keyword_only():
