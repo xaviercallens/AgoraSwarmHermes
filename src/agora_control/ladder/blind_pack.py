@@ -5,8 +5,12 @@ Every doubt is a refusal (``ValueError``); a refusal of ``build_blind_pack`` wri
 
 Exclusion patterns are case-sensitive ``fnmatch`` patterns matched against the whole
 repository-relative path: ``*`` also crosses ``/``, and ``**/`` also matches no directory.
+A path is excluded if it matches as stored or after Unicode normalisation (NFC or NFD).
 
-Limit: a result paraphrased in a kept file is not detected.
+Forbidden strings are case-sensitive; each is searched as given and in its NFC and NFD forms.
+
+Limits: a result paraphrased, re-encoded, in another case or in mixed normalisation in a kept
+file is not detected.
 """
 
 from __future__ import annotations
@@ -15,18 +19,26 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import tarfile
+import unicodedata
+from collections.abc import Mapping
 from fnmatch import fnmatchcase
+from functools import lru_cache
 from pathlib import Path
 
 _FILE_MODES = {"100644": 0o644, "100755": 0o755}
+_NORMAL_FORMS = ("NFC", "NFD")
 
 
 def _string_list(values, what: str) -> list[str]:
     if isinstance(values, (str, bytes)):
         raise ValueError(f"{what} must be a sequence of strings, not one string")
-    items = list(values)
+    try:
+        items = list(values)
+    except TypeError as exc:
+        raise ValueError(f"{what} must be a sequence of strings") from exc
     if not all(isinstance(item, str) and item for item in items):
         raise ValueError(f"{what} must contain only non-empty strings")
     return items
@@ -39,16 +51,41 @@ def _exclusions(exclude_globs) -> list[str]:
     return patterns
 
 
+def _path(value) -> Path:
+    try:
+        return Path(value)
+    except TypeError as exc:
+        raise ValueError(f"not a path: {value!r}") from exc
+
+
+@lru_cache(maxsize=None)
+def _variants(pattern: str) -> frozenset[str]:
+    """Return ``pattern`` with every choice of its ``**/`` segments removed."""
+    seen = {pattern}
+    todo = [pattern]
+    while todo:
+        current = todo.pop()
+        start = current.find("**/")
+        while start != -1:
+            if start == 0 or current[start - 1] == "/":
+                shorter = current[:start] + current[start + 3 :]
+                if shorter not in seen:
+                    seen.add(shorter)
+                    todo.append(shorter)
+            start = current.find("**/", start + 1)
+    return frozenset(seen)
+
+
 def _matches(path: str, pattern: str) -> bool:
-    if fnmatchcase(path, pattern):
-        return True
-    start = pattern.find("**/")
-    while start != -1:
-        if start == 0 or pattern[start - 1] == "/":
-            if _matches(path, pattern[:start] + pattern[start + 3 :]):
-                return True
-        start = pattern.find("**/", start + 1)
-    return False
+    # The raw pair comes first: normalising must only ever exclude more.
+    pairs = [(path, pattern)]
+    pairs += [
+        (unicodedata.normalize(form, path), unicodedata.normalize(form, pattern))
+        for form in _NORMAL_FORMS
+    ]
+    return any(
+        fnmatchcase(name, variant) for name, glob in pairs for variant in _variants(glob)
+    )
 
 
 def _excluded(path: str, patterns: list[str]) -> bool:
@@ -56,20 +93,41 @@ def _excluded(path: str, patterns: list[str]) -> bool:
 
 
 def _check_name(name: str) -> None:
-    if "\\" in name or any(part in ("", ".", "..") for part in name.split("/")):
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"path is not valid UTF-8: {name!r}") from exc
+    if (
+        "\\" in name
+        or re.match("[A-Za-z]:", name)
+        or any(part in ("", ".", "..") for part in name.split("/"))
+    ):
         raise ValueError(f"unsafe or non-canonical path: {name!r}")
 
 
-def _check_forbidden(name: str, data: bytes, forbidden: list[str]) -> None:
-    raw_name = name.encode("utf-8", "surrogateescape")
-    for index, text in enumerate(forbidden):
-        needle = text.encode("utf-8")
-        if needle in data or needle in raw_name:
-            # The string itself is not echoed: the message may reach the reviewer.
+def _check_forbidden(number: int, name: str, data: bytes, forbidden: list[str]) -> None:
+    """Refuse member ``number`` (from 0, in archive order) if it holds a forbidden string."""
+    needles = [
+        {
+            form.encode("utf-8")
+            for form in (text, *(unicodedata.normalize(f, text) for f in _NORMAL_FORMS))
+        }
+        for text in forbidden
+    ]
+    raw_name = name.encode("utf-8")
+    # Neither message echoes the string: it may reach the reviewer. All strings are searched
+    # in the path first, so that no message prints a path which holds one of them.
+    for index, forms in enumerate(needles):
+        if any(needle in raw_name for needle in forms):
+            raise ValueError(f"forbidden string #{index} found in the path of member {number}")
+    for index, forms in enumerate(needles):
+        if any(needle in data for needle in forms):
             raise ValueError(f"forbidden string #{index} found in kept file {name!r}")
 
 
 def _git(repo, *args: str, stdin: bytes | None = None) -> bytes:
+    if str(repo) == "":
+        raise ValueError("empty repository path: git would read the current directory")
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     command = ["git", "--no-replace-objects", "-C", str(repo), *args]
     result = subprocess.run(command, input=stdin, capture_output=True, env=env, check=False)
@@ -121,6 +179,20 @@ def _tar_bytes(files: list[tuple[str, int, bytes]]) -> bytes:
     return buffer.getvalue()
 
 
+def _write_new(outputs) -> None:
+    """Create every ``(path, data)`` file, or none of them."""
+    created = []
+    try:
+        for target, data in outputs:
+            with open(target, "xb") as handle:
+                created.append(target)
+                handle.write(data)
+    except OSError as exc:
+        for target in created:
+            target.unlink(missing_ok=True)
+        raise ValueError(f"cannot write the output: {exc}") from exc
+
+
 def build_blind_pack(repo, commit, out_path, exclude_globs, overlay=None, forbidden_strings=()):
     """Write the blind archive of ``commit`` and its manifest; return the manifest.
 
@@ -129,7 +201,11 @@ def build_blind_pack(repo, commit, out_path, exclude_globs, overlay=None, forbid
     """
     patterns = _exclusions(exclude_globs)
     forbidden = _string_list(forbidden_strings, "forbidden_strings")
-    out = Path(out_path)
+    if overlay is None:
+        overlay = {}
+    elif not isinstance(overlay, Mapping):
+        raise ValueError("overlay must be a mapping of path to str or bytes")
+    out = _path(out_path)
     manifest_path = Path(f"{out}.manifest.json")
     for target in (out, manifest_path):
         if os.path.lexists(target):
@@ -152,7 +228,9 @@ def build_blind_pack(repo, commit, out_path, exclude_globs, overlay=None, forbid
 
     replacements = {}
     kept_paths = {path for path, _mode, _oid in kept}
-    for path, content in (overlay or {}).items():
+    if len(kept_paths) != len(kept):
+        raise ValueError("the commit tree has the same path twice")
+    for path, content in overlay.items():
         if path not in kept_paths:
             raise ValueError(f"overlay path is absent from the commit or excluded: {path!r}")
         if not isinstance(content, (str, bytes)):
@@ -160,12 +238,13 @@ def build_blind_pack(repo, commit, out_path, exclude_globs, overlay=None, forbid
         replacements[path] = content.encode("utf-8") if isinstance(content, str) else content
 
     files = []
+    kept.sort()  # archive order, so that member numbers in refusals are those of the archive
     for (path, mode, _oid), data in zip(kept, _read_blobs(repo, [oid for *_, oid in kept])):
         if path in replacements:
             if replacements[path] == data:
                 raise ValueError(f"overlay does not change the file: {path!r}")
             data = replacements[path]
-        _check_forbidden(path, data, forbidden)
+        _check_forbidden(len(files), path, data, forbidden)
         files.append((path, _FILE_MODES[mode], data))
 
     archive = _tar_bytes(files)
@@ -177,10 +256,8 @@ def build_blind_pack(repo, commit, out_path, exclude_globs, overlay=None, forbid
         "excluded_count": len(entries) - len(kept),
         "overlay_applied": bool(replacements),
     }
-    with open(out, "xb") as handle:
-        handle.write(archive)
-    with open(manifest_path, "x", encoding="utf-8") as handle:
-        handle.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    _write_new(((out, archive), (manifest_path, text.encode("utf-8"))))
     return manifest
 
 
@@ -194,8 +271,9 @@ def verify_blind_pack(tar_path, exclude_globs, forbidden_strings=()):
     forbidden = _string_list(forbidden_strings, "forbidden_strings")
     files = []
     seen = set()
+    source = _path(tar_path)
     try:
-        archive = Path(tar_path).read_bytes()
+        archive = source.read_bytes()
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:", encoding="utf-8") as tar:
             for member in tar.getmembers():
                 name = member.name
@@ -207,7 +285,7 @@ def verify_blind_pack(tar_path, exclude_globs, forbidden_strings=()):
                 if _excluded(name, patterns):
                     raise ValueError(f"excluded file present in the archive: {name!r}")
                 data = tar.extractfile(member).read()
-                _check_forbidden(name, data, forbidden)
+                _check_forbidden(len(files), name, data, forbidden)
                 seen.add(name)
                 files.append((name, member.mode, data))
     except (OSError, tarfile.TarError) as exc:

@@ -3,6 +3,7 @@ import io
 import json
 import subprocess
 import tarfile
+import unicodedata
 
 import pytest
 
@@ -133,6 +134,8 @@ def test_git_environment_cannot_redirect(repo, tmp_path, monkeypatch):
         ("a/b", "a/**/b", True),
         ("a/c/b", "a/**/b", True),
         ("ab", "a**/b", False),
+        ("a/x/b/c", "a/**/b/**/c", True),
+        ("a/b/x/c", "a/**/b/**/c", True),
         ("Results/a", "results/*", False),
         ("results/a", "results", False),
     ],
@@ -347,3 +350,154 @@ def test_verify_argument_refusals(tmp_path):
         verify_blind_pack(path, [])
     with pytest.raises(ValueError, match="forbidden_strings"):
         verify_blind_pack(path, EXCLUDE, "a")
+
+
+# Controls added after the adversarial review
+
+
+def test_every_forbidden_string_is_searched(repo, tmp_path):
+    forbidden = ["absent", "SECRET-VALUE"]
+    write(repo, "notes.md", "the answer is SECRET-VALUE\n")
+    commit_all(repo)
+    refused(repo, tmp_path, "forbidden string #1", forbidden_strings=forbidden)
+    path = make_tar(tmp_path / "t.tar", info_for("a", b"SECRET-VALUE"))
+    with pytest.raises(ValueError, match="forbidden string #1"):
+        verify_blind_pack(path, EXCLUDE, forbidden)
+
+
+def test_excluded_count_is_not_the_kept_count(repo, tmp_path):
+    write(repo, "src/b.py", "b\n")
+    commit_all(repo)
+    manifest = build(repo, tmp_path / "p.tar")
+    assert (len(manifest["files"]), manifest["excluded_count"]) == (3, 2)
+
+
+def test_subdirectory_as_repo_packs_the_whole_tree(repo, tmp_path):
+    build(repo, tmp_path / "root.tar")
+    build(repo / "src", tmp_path / "sub.tar")
+    assert (tmp_path / "sub.tar").read_bytes() == (tmp_path / "root.tar").read_bytes()
+
+
+def test_dangling_symlink_at_manifest_path(repo, tmp_path):
+    (tmp_path / "p.tar.manifest.json").symlink_to(tmp_path / "nowhere")
+    with pytest.raises(ValueError, match="already exists"):
+        build(repo, tmp_path / "p.tar")
+    assert not (tmp_path / "p.tar").exists()
+    assert not (tmp_path / "nowhere").exists()
+
+
+def test_regular_mode_entry_that_is_not_a_blob(repo, tmp_path):
+    subtree = git(repo, "rev-parse", "HEAD:src")
+    blob = git(repo, "rev-parse", "HEAD:src/a.py")
+    raw = b"100644 a\x00" + bytes.fromhex(subtree) + b"100644 drop\x00" + bytes.fromhex(blob)
+    tree = git(repo, "hash-object", "-t", "tree", "-w", "--literally", "--stdin", stdin=raw)
+    commit = git(repo, "commit-tree", tree, "-m", "raw")
+    refused(repo, tmp_path, "missing or is not a file", commit=commit, exclude=["drop"])
+
+
+@pytest.mark.parametrize("name", ["p.tar", "p.tar.manifest.json"])
+def test_exclusive_open_when_the_first_check_is_passed(repo, tmp_path, monkeypatch, name):
+    (tmp_path / name).write_text("keep")
+    monkeypatch.setattr(blind_pack.os.path, "lexists", lambda _path: False)
+    with pytest.raises(ValueError, match="cannot write"):
+        build(repo, tmp_path / "p.tar")
+    assert (tmp_path / name).read_text() == "keep"
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == [name]
+
+
+def test_same_path_twice_in_the_tree(repo, tmp_path):
+    blob = git(repo, "rev-parse", "HEAD:src/a.py")
+    entry = b"100644 blob %s\t%%s\x00" % blob.encode()
+    listing = entry % b"a" + entry % b"a" + entry % b"drop"
+    tree = git(repo, "mktree", "-z", stdin=listing)
+    commit = git(repo, "commit-tree", tree, "-m", "twice")
+    refused(repo, tmp_path, "same path twice", commit=commit, exclude=["drop"])
+
+
+def test_empty_repo_argument(repo, tmp_path, monkeypatch):
+    monkeypatch.chdir(repo)
+    with pytest.raises(ValueError, match="empty repository path"):
+        build("", tmp_path / "p.tar")
+    assert not (tmp_path / "p.tar").exists()
+
+
+@pytest.mark.parametrize("out_name", ["x" * 250, "no-such-dir/p.tar"])
+def test_failed_write_leaves_nothing(repo, tmp_path, out_name):
+    with pytest.raises(ValueError, match="cannot write"):
+        build(repo, tmp_path / out_name)
+    assert [p.name for p in tmp_path.iterdir()] == ["repo"]
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"exclude": None}, "exclude_globs"),
+        ({"exclude": 3}, "exclude_globs"),
+        ({"forbidden_strings": None}, "forbidden_strings"),
+        ({"overlay": 0}, "overlay must be a mapping"),
+        ({"overlay": []}, "overlay must be a mapping"),
+        ({"overlay": "src/a.py"}, "overlay must be a mapping"),
+    ],
+)
+def test_argument_types(repo, tmp_path, kwargs, match):
+    refused(repo, tmp_path, match, **kwargs)
+
+
+def test_path_arguments_of_the_wrong_type(repo):
+    with pytest.raises(ValueError, match="not a path"):
+        build(repo, None)
+    with pytest.raises(ValueError, match="not a path"):
+        verify_blind_pack(None, EXCLUDE)
+
+
+@pytest.mark.parametrize("forbidden", [["a.py"], ["print", "a.py"]])
+def test_forbidden_string_in_a_path_is_not_echoed(repo, tmp_path, forbidden):
+    with pytest.raises(ValueError, match="in the path of member") as info:
+        build(repo, tmp_path / "p.tar", forbidden_strings=forbidden)
+    assert "a.py" not in str(info.value)
+    path = make_tar(tmp_path / "t.tar", info_for("src/a.py", b"print"))
+    with pytest.raises(ValueError, match="in the path of member") as info:
+        verify_blind_pack(path, EXCLUDE, forbidden)
+    assert "a.py" not in str(info.value)
+
+
+def nfc(text):
+    return unicodedata.normalize("NFC", text)
+
+
+def nfd(text):
+    return unicodedata.normalize("NFD", text)
+
+
+@pytest.mark.parametrize("kept, forbidden", [(nfc, nfd), (nfd, nfc)])
+def test_forbidden_string_in_another_normal_form(repo, tmp_path, kept, forbidden):
+    path = make_tar(tmp_path / "t.tar", info_for("a", kept("r\u00e9sultat").encode()))
+    with pytest.raises(ValueError, match="forbidden string"):
+        verify_blind_pack(path, EXCLUDE, [forbidden("r\u00e9sultat")])
+
+
+@pytest.mark.parametrize("member, pattern", [(nfc, nfd), (nfd, nfc)])
+def test_excluded_path_in_another_normal_form(tmp_path, member, pattern):
+    path = make_tar(tmp_path / "t.tar", info_for(member("\u00e9/x")))
+    with pytest.raises(ValueError, match="excluded file"):
+        verify_blind_pack(path, [pattern("\u00e9/*")])
+
+
+def test_normalisation_does_not_remove_a_raw_match():
+    # Two "?" match the decomposed letter as stored, not its composed form.
+    assert blind_pack._matches(nfd("\u00e9"), "??")
+
+
+@pytest.mark.parametrize(
+    "name, match", [("a\udcff", "not valid UTF-8"), ("C:/x", "non-canonical"), ("c:x", "non-canonical")]
+)
+def test_verify_refuses_names_the_builder_cannot_produce(tmp_path, name, match):
+    path = make_tar(tmp_path / "t.tar", info_for(name), errors="surrogateescape")
+    with pytest.raises(ValueError, match=match):
+        verify_blind_pack(path, EXCLUDE)
+
+
+def test_repeated_double_star_stays_small():
+    pattern = "**/" * 18 + "x"
+    assert len(blind_pack._variants(pattern)) == 19
+    assert blind_pack._matches("a/b/c", pattern) is False
