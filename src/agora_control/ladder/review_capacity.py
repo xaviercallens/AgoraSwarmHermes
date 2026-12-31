@@ -163,7 +163,10 @@ def append_event(path: str | Path, event: dict[str, Any]) -> None:
     _event_fields(event)
     if event.get("kind") not in (REQUEST_KIND, VERDICT_KIND):
         raise ValueError(f"unknown event kind: {event.get('kind')!r}")
-    line = json.dumps(event, sort_keys=True, allow_nan=False) + "\n"
+    try:
+        line = json.dumps(event, sort_keys=True, allow_nan=False) + "\n"
+    except TypeError as exc:
+        raise ValueError(f"event is not JSON serialisable: {exc}") from exc
     target = Path(path)
     if target.exists():
         content = target.read_bytes()

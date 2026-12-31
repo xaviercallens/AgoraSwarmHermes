@@ -179,6 +179,7 @@ def test_load_refuses_bad_line_with_its_number(tmp_path, bad):
         event("review_verdict", NOW, repo=""),
         {"kind": "review_request", "utc": NOW, "data": None},
         {**event("review_request", NOW), "score": float("nan")},
+        {**event("review_request", NOW), "extra": object()},
     ],
 )
 def test_append_refusals_leave_the_file_untouched(tmp_path, bad):
