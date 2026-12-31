@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from agora_control.ladder.scope import (
     ScopeVerdict,
@@ -218,3 +220,195 @@ def test_main_two_merge_bases_is_refused(repo, capsys):
     git(repo, "merge", "-q", "--no-ff", "-m", "m", right)
     assert run(repo, "main", one) == 2
     assert "merge base" in capsys.readouterr().err
+
+
+WIDE = "review_scope: {allowed_paths: [src, reviews]}\n"
+SCOPE = "review_scope: {allowed_paths: [reviews]}\n"
+
+
+def head_of(repo: Path) -> str:
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+@pytest.mark.parametrize("allowed", [["rev?"], ["rev[ab]"], b"reviews", {"reviews": 1}, {"reviews"}, None])
+def test_refused_allowed_dirs_more(allowed):
+    with pytest.raises(ValueError):
+        check_scope(["reviews/x"], allowed)
+
+
+@pytest.mark.parametrize("changed", ["abc", b"", {}, None, ["a\x00b"], ["a\x1bb"], ["a\x7fb"]])
+def test_refused_changed_paths_more(changed):
+    with pytest.raises(ValueError):
+        check_scope(changed, ["reviews"])
+
+
+@pytest.mark.parametrize("text", [
+    None,
+    b"```yaml\nreview_scope: {allowed_paths: [reviews]}\n```\n",
+    request_text("x: !!python/object/apply:os.getcwd []\n" + SCOPE),
+    request_text("!!map [a]\n"),
+    request_text("a: " + "[" * 5000 + "]" * 5000 + "\n"),
+    request_text("review_scope: {allowed_paths: {src: 1}}\n"),
+    request_text() + "```yaml\nx: 1\n",
+    "````\n```\n```yaml\nreview_scope: {allowed_paths: [src]}\n```\n```\n````\n",
+    "```yaml\n" + SCOPE + "``` text\n",
+    request_text() + "```yaml title=a\nreview_scope: {allowed_paths: [src]}\n```\n",
+    request_text() + "> ```yaml\n> review_scope: {allowed_paths: [src]}\n> ```\n",
+    request_text() + "- \"review_scope\": {allowed_paths: [src]}\n",
+    "<!--\n" + request_text() + "-->\n",
+    "text <!-- a --> <!-- b\n" + request_text() + "-->\n",
+], ids=["none", "bytes", "apply-tag", "map-tag", "deep", "mapping-paths", "unclosed-after-valid",
+        "short-closing-fence", "closing-with-info", "second-block-attribute", "blockquote", "list-item",
+        "html-comment", "html-comment-reopened"])
+def test_refused_request_more(text):
+    with pytest.raises(ValueError):
+        parse_review_scope(text)
+
+
+@pytest.mark.parametrize("text", [
+    "```YAML\n" + SCOPE + "```\n",
+    "  ```yaml\n  " + SCOPE + "  ```\n",
+    "``` yaml title=a\n" + SCOPE + "```\n",
+    "<!-- note -->\n```\n<!--\n```\n" + request_text(),
+])
+def test_accepted_request_variants(text):
+    assert parse_review_scope(text) == ["reviews"]
+
+
+@pytest.mark.parametrize("output", ['R100\t"a"\tb', 'R100\ta\t"b"'])
+def test_refused_rename_with_one_quoted_name(output):
+    with pytest.raises(ValueError):
+        changed_paths_from_name_status(output)
+
+
+def test_main_abbreviated_option_is_refused(repo, capsys):
+    base = head_of(repo)
+    head = commit(repo, {"reviews/r.md": "ok\n"})
+    assert main(["--base", base, "--head", head, "--requ", str(repo.parent / "request.md"),
+                 "--repo", str(repo)]) == 2
+    assert "--request" in capsys.readouterr().err
+
+
+def test_main_git_failure_is_named(repo, capsys):
+    assert run(repo, head_of(repo), "no-such-ref") == 2
+    assert "git rev-parse failed" in capsys.readouterr().err
+
+
+def test_main_request_in_another_worktree(repo, capsys):
+    base = commit(repo, {"reviews/request.md": request_text()})
+    head = commit(repo, {"reviews/request.md": request_text(WIDE), "src/code.py": "x = 2\n"})
+    other = repo.parent / "other"
+    git(repo, "worktree", "add", "-q", "--detach", str(other), head)
+    assert run(repo, base, head, other / "reviews/request.md") == 2
+    assert "modifies the request" in capsys.readouterr().err
+
+
+def test_main_retargeted_symlink_request_is_refused(repo, capsys):
+    (repo / "reviews/request.md").symlink_to("narrow.md")
+    base = commit(repo, {"reviews/narrow.md": request_text(), "reviews/wide.md": request_text(WIDE)})
+    (repo / "reviews/request.md").unlink()
+    (repo / "reviews/request.md").symlink_to("wide.md")
+    head = commit(repo, {"src/code.py": "x = 2\n"})
+    assert run(repo, base, head, repo / "reviews/request.md") == 2
+    assert "symbolic link" in capsys.readouterr().err
+
+
+def test_main_symlinked_directories(repo, capsys):
+    base = commit(repo, {"reviews/request.md": request_text()})
+    head = commit(repo, {"reviews/r.md": "ok\n"})
+    (repo / "alias").symlink_to("reviews")
+    assert run(repo, base, head, repo / "alias/request.md") == 2
+    assert "symbolic link" in capsys.readouterr().err
+    outside = repo.parent / "outside"
+    outside.symlink_to(repo, target_is_directory=True)
+    assert run(repo, base, head, outside / "reviews/request.md") == 0
+
+
+def test_main_request_is_read_from_the_merge_base(repo, capsys):
+    base = commit(repo, {"reviews/request.md": request_text()})
+    head = commit(repo, {"src/code.py": "x = 2\n"})
+    (repo / "reviews/request.md").write_text(request_text(WIDE), encoding="utf-8")
+    assert run(repo, base, head, repo / "reviews/request.md") == 1
+    (repo / "reviews/untracked.md").write_text(request_text(WIDE), encoding="utf-8")
+    assert run(repo, base, head, repo / "reviews/untracked.md") == 2
+    assert "git cat-file failed" in capsys.readouterr().err
+
+
+def test_main_request_path_with_parent_component(repo, capsys):
+    base = commit(repo, {"reviews/request.md": request_text()})
+    head = commit(repo, {"reviews/r.md": "ok\n"})
+    spelled = repo / "src/../reviews/request.md"
+    assert run(repo, base, head, spelled) == 0
+    changed = commit(repo, {"reviews/request.md": request_text() + "more\n"})
+    assert run(repo, base, changed, spelled) == 2
+    assert "modifies the request" in capsys.readouterr().err
+
+
+def test_main_sees_submodule_ignored_by_gitmodules(repo, capsys):
+    first = head_of(repo)
+    (repo / "sub").mkdir()
+    (repo / ".gitmodules").write_text(
+        '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n', encoding="utf-8")
+    git(repo, "add", ".gitmodules")
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{first},sub")
+    git(repo, "commit", "-q", "-m", "submodule")
+    base = head_of(repo)
+    (repo / "reviews/r.md").write_text("ok\n", encoding="utf-8")
+    git(repo, "add", "reviews/r.md")
+    git(repo, "update-index", "--cacheinfo", f"160000,{base},sub")
+    git(repo, "commit", "-q", "-m", "move submodule")
+    assert run(repo, base, head_of(repo)) == 1
+    assert "  sub\n" in capsys.readouterr().out
+
+
+def test_main_ignores_replace_refs(repo):
+    base = head_of(repo)
+    head = commit(repo, {"reviews/r.md": "ok\n", "src/code.py": "x = 2\n"})
+    git(repo, "switch", "-q", "-c", "clean", base)
+    clean = commit(repo, {"reviews/r.md": "ok\n"})
+    git(repo, "replace", head, clean)
+    assert run(repo, base, head) == 1
+
+
+def test_main_ignores_relative_diff_setting(repo, capsys):
+    base = head_of(repo)
+    head = commit(repo, {"src/new.py": "no\n", "reviews2/x": "no\n"})
+    git(repo, "config", "diff.relative", "true")
+    assert main(["--base", base, "--head", head, "--request", str(repo.parent / "request.md"),
+                 "--repo", str(repo / "reviews")]) == 1
+    assert "src/new.py" in capsys.readouterr().out
+
+
+def script_run(script: Path, repo: Path, base: str, head: str, *flags: str, **env: str):
+    return subprocess.run(
+        [sys.executable, *flags, str(script), "--base", base, "--head", head,
+         "--request", str(repo.parent / "request.md"), "--repo", str(repo)],
+        capture_output=True, text=True, check=False, env={**os.environ, **env},
+    )
+
+
+def test_script_finds_the_package_without_installation(repo):
+    base = head_of(repo)
+    head = commit(repo, {"reviews/r.md": "ok\n"})
+    done = script_run(SCRIPT, repo, base, head, "-S", PYTHONPATH=str(Path(yaml.__file__).parents[1]))
+    assert done.returncode == 0, done.stderr
+
+
+def test_script_import_failure_is_not_a_verdict(repo, tmp_path):
+    lonely = tmp_path / "lonely" / "scripts" / SCRIPT.name
+    lonely.parent.mkdir(parents=True)
+    shutil.copy(SCRIPT, lonely)
+    done = script_run(lonely, repo, "a", "b", "-I", "-S")
+    assert done.returncode == 2 and "invalid:" in done.stderr
+
+
+def test_script_lists_names_the_console_cannot_encode(repo):
+    base = head_of(repo)
+    head = commit(repo, {"src/é.py": "no\n"})
+    done = script_run(SCRIPT, repo, base, head, PYTHONIOENCODING="ascii")
+    assert done.returncode == 1 and "src/\\xe9.py" in done.stdout and not done.stderr
+
+
+def test_refused_allowed_paths_mapping_is_named():
+    with pytest.raises(ValueError, match="allowed_paths must be a list"):
+        parse_review_scope(request_text("review_scope: {allowed_paths: {src: 1}}\n"))

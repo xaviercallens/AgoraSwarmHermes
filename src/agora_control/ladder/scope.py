@@ -2,6 +2,13 @@
 
 Specification: docs/PLAN_VERIFICATION_LADDER.md, section WP2. The check reads file names only; it does not
 follow symbolic links. When in doubt it refuses.
+
+Three choices the callers must know:
+
+- the request is only read from a fenced ``yaml`` block, never from unfenced text;
+- ``check_scope`` with no changed path answers "in scope", while the command line refuses an empty diff;
+- a request that lies in a worktree of the repository is read from the merge base, not from disk, and must
+  not be a symbolic link nor be reached through one that lies in the repository.
 """
 
 from __future__ import annotations
@@ -11,7 +18,6 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +30,8 @@ EXIT_INVALID = 2
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*(.*?)[ \t]*$")
+_UNFENCED_SCOPE_RE = re.compile(r"""^[\s>*+-]*["']?review_scope["']?\s*:""")
+_COMMENT_RE = re.compile(r"<!--|-->")
 _PAIR_STATUS_RE = re.compile(r"^[RC][0-9]{1,3}$")
 _SINGLE_STATUSES = frozenset("ADMT")
 
@@ -51,9 +59,9 @@ def _parts(path: object, what: str) -> tuple[str, ...]:
     return parts
 
 
-def _allowed_parts(allowed_dirs: Iterable[str]) -> list[tuple[str, ...]]:
-    if isinstance(allowed_dirs, str):
-        raise ValueError("allowed directories must be a list, not a string")
+def _allowed_parts(allowed_dirs: list[str] | tuple[str, ...]) -> list[tuple[str, ...]]:
+    if not isinstance(allowed_dirs, (list, tuple)):
+        raise ValueError("allowed directories must be a list or a tuple")
     result = []
     for directory in allowed_dirs:
         if isinstance(directory, str):
@@ -67,11 +75,11 @@ def _allowed_parts(allowed_dirs: Iterable[str]) -> list[tuple[str, ...]]:
     return result
 
 
-def check_scope(changed_paths: Iterable[str], allowed_dirs: Iterable[str]) -> ScopeVerdict:
+def check_scope(changed_paths: list[str] | tuple[str, ...], allowed_dirs: list[str] | tuple[str, ...]) -> ScopeVerdict:
     """Compare by path components: a changed path must lie strictly below one of ``allowed_dirs``."""
     allowed = _allowed_parts(allowed_dirs)
-    if isinstance(changed_paths, str):
-        raise ValueError("changed paths must be a list, not a string")
+    if not isinstance(changed_paths, (list, tuple)):
+        raise ValueError("changed paths must be a list or a tuple")
     outside = []
     for path in changed_paths:
         parts = _parts(path, "changed path")
@@ -90,19 +98,36 @@ class _StrictLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
+def _in_comment(line: str, inside: bool) -> bool:
+    """Whether an HTML comment is still open after ``line``."""
+    for mark in _COMMENT_RE.findall(line):
+        inside = mark == "<!--"
+    return inside
+
+
 def _yaml_blocks(text: str) -> list[str]:
-    """Contents of the top-level fenced ``yaml`` blocks; an unclosed fence is refused."""
+    """Contents of the top-level fenced ``yaml`` blocks.
+
+    Refused: an unclosed fence, a fence inside an HTML comment, and a ``review_scope:`` line outside any fence.
+    """
     blocks: list[str] = []
     fence = ""
     info = ""
     body: list[str] = []
+    comment = False
     for line in text.replace("\r\n", "\n").split("\n"):
         match = _FENCE_RE.match(line)
         if not fence:
+            if _UNFENCED_SCOPE_RE.match(line):
+                raise ValueError(f"the request holds a review_scope line outside a code fence: {line!r}")
             if match:
+                if comment:
+                    raise ValueError("the request holds a code fence inside an HTML comment")
                 fence, info, body = match.group(1), match.group(2).lower(), []
+            else:
+                comment = _in_comment(line, comment)
         elif match and match.group(1).startswith(fence) and not match.group(2):
-            if info in ("yaml", "yml"):
+            if info.split()[:1] in (["yaml"], ["yml"]):
                 blocks.append("\n".join(body))
             fence = ""
         else:
@@ -114,11 +139,13 @@ def _yaml_blocks(text: str) -> list[str]:
 
 def parse_review_scope(text: str) -> list[str]:
     """Read ``review_scope: {allowed_paths: [...]}`` from the single fenced YAML block that declares it."""
+    if not isinstance(text, str):
+        raise ValueError(f"the request text must be a string, not {type(text).__name__}")
     found = []
     for block in _yaml_blocks(text):
         try:
             parsed = yaml.load(block, Loader=_StrictLoader)  # noqa: S506 - subclass of SafeLoader
-        except (yaml.YAMLError, TypeError) as exc:
+        except (yaml.YAMLError, TypeError, RecursionError) as exc:
             raise ValueError(f"a yaml block of the request cannot be read: {exc}") from exc
         if isinstance(parsed, dict) and "review_scope" in parsed:
             found.append(parsed["review_scope"])
@@ -167,9 +194,27 @@ def _git(repo: str, *args: str) -> str:
     return done.stdout.decode("utf-8")
 
 
+def _locate_request(repo: str, request: str) -> tuple[Path, str | None]:
+    """Resolved request file, and its path inside a worktree of the repository (``None`` when outside all)."""
+    listing = _git(repo, "worktree", "list", "--porcelain")
+    roots = [Path(line.removeprefix("worktree ")).resolve()
+             for line in listing.split("\n") if line.startswith("worktree ")]
+    roots.append(Path(_git(repo, "rev-parse", "--show-toplevel").rstrip("\n")).resolve())
+    spelled = Path(request).absolute()
+    if spelled.is_symlink():
+        raise ValueError(f"the request is a symbolic link: {request!r}")
+    for parent in spelled.parents:
+        if parent.is_symlink() and any(parent.parent.resolve().is_relative_to(root) for root in roots):
+            raise ValueError(f"the request is reached through a symbolic link of the repository: {request!r}")
+    resolved = spelled.resolve(strict=True)
+    holders = [root for root in roots if resolved.is_relative_to(root)]
+    if not holders:
+        return resolved, None
+    deepest = max(holders, key=lambda root: len(root.parts))
+    return resolved, resolved.relative_to(deepest).as_posix()
+
+
 def _run(base: str, head: str, request: str, repo: str) -> ScopeVerdict:
-    allowed = parse_review_scope(Path(request).read_text(encoding="utf-8"))
-    top = Path(_git(repo, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
     commits = [_git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
                for ref in (base, head)]
     merge_bases = _git(repo, "merge-base", "--all", *commits).split()
@@ -181,10 +226,14 @@ def _run(base: str, head: str, request: str, repo: str) -> ScopeVerdict:
     ))
     if not changed:
         raise ValueError("no file changed between base and head: nothing to check")
-    request_path = Path(request).resolve()
-    if request_path.is_relative_to(top) and request_path.relative_to(top).as_posix() in changed:
+    resolved, inside = _locate_request(repo, request)
+    if inside is None:
+        text = resolved.read_text(encoding="utf-8")
+    elif inside in changed:
         raise ValueError("the change under review modifies the request that sets its own scope")
-    return check_scope(changed, allowed)
+    else:
+        text = _git(repo, "cat-file", "blob", f"{merge_bases[0]}:{inside}")
+    return check_scope(changed, parse_review_scope(text))
 
 
 class _Parser(argparse.ArgumentParser):
@@ -209,6 +258,8 @@ def main(argv: list[str] | None = None) -> int:
         print("in scope")
         return EXIT_IN_SCOPE
     print("out of scope:")
+    encoding = sys.stdout.encoding or "utf-8"
     for path in verdict.out_of_scope:
-        print(f"  {path}")
+        # A name the console cannot encode is escaped, not allowed to cut the list short.
+        print(f"  {path.encode(encoding, 'backslashreplace').decode(encoding)}")
     return EXIT_OUT_OF_SCOPE
