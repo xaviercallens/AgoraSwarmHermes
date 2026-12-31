@@ -246,6 +246,41 @@ def test_same_family_written_differently_is_a_self_review(producer, reviewer) ->
     assert levels_passed([check(2, reviewer), review(family=reviewer)], producer) == ()
 
 
+GOOGLE_NAMES = ("google", "Google", "gemini", "agy", "AGY", "ag\uff59")
+ANTHROPIC_NAMES = ("anthropic", "claude", "opus", "sonnet", "haiku", "fable", "Fable", "CLAUDE")
+
+
+@pytest.mark.parametrize(("names", "others"), [(GOOGLE_NAMES, ANTHROPIC_NAMES), (ANTHROPIC_NAMES, GOOGLE_NAMES)])
+def test_every_alias_is_the_same_family_as_the_family_itself(names, others) -> None:
+    """D7: 'agy' reviewing a 'google' producer is a self-review, whichever alias is used on either side."""
+    for producer in names:
+        for reviewer in names:
+            assert levels_passed([check(2, reviewer), review(family=reviewer)], producer) == (), (producer, reviewer)
+        for reviewer in others:  # control: another family still counts
+            assert levels_passed([check(2, reviewer), review(family=reviewer)], producer) == (2, 3), (producer, reviewer)
+
+
+def test_agy_is_not_a_cross_family_reviewer_of_google() -> None:
+    assert levels_passed([check(3, "agy", blind=True, canary_found=True)], "google") == ()
+    assert levels_passed([check(3, "agy", blind=True, canary_found=True)], "anthropic") == (3,)
+    assert levels_passed([check(3, "opus", blind=True, canary_found=True)], "claude") == ()
+    assert levels_passed([check(3, "opus", blind=True, canary_found=True)], "agy") == (3,)
+
+
+@pytest.mark.parametrize(
+    "family", ["opus_4", "sonnet5", "haiku_3", "fable_5", "claude_agy", "agy_google", "agy2", "agy_2", "my_agy", "agy2_x"]
+)
+def test_names_mixing_an_alias_with_more_are_refused(family) -> None:
+    with pytest.raises(ValueError):
+        check(2, family)
+
+
+@pytest.mark.parametrize("family", ["pedagogy", "agyx", "magy", "ag", "legacy_ai", "openai", "local_open_weight"])
+def test_agy_is_reserved_as_a_word_not_inside_other_words(family) -> None:
+    """Control of D7: 'agy' does not swallow unrelated names that merely contain it."""
+    assert levels_passed([check(2, family), review(family=family)], "anthropic") == (2, 3)
+
+
 def test_other_identified_families_still_count() -> None:
     assert levels_passed([check(2, "google"), review(family="openai")], "claude") == (2, 3)
 
