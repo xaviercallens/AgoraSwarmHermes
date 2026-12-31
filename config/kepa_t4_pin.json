@@ -3,5 +3,14 @@
   "commit": "fa056bc148f6c82cc45d6ed8b29a7425dcf4f62b",
   "script": "scripts/run_k2_t4.sh",
   "script_sha256": "64c5af5214e84312a4efa56589fea222f02e65adafa6161c843d3885880b35a6",
-  "note": "Changed only by an owner PR. The watcher refuses a KEPA job when the clone's HEAD or the script's hash differs."
+  "note": "Changed only by an owner PR. The watcher refuses a KEPA job when the clone's HEAD or the script's hash differs.",
+  "jobs": {
+    "kepa_energie": {
+      "commit": "e6f6d7dbc46ecc6e28f37049dfad34f7f2476021",
+      "script": "scripts/run_energie_t4.sh",
+      "script_sha256": "7f9780c194c454217e9157592c706c6daba5bce9fb755eee5147c16d03d3cfc6",
+      "auto_checkout": true,
+      "note": "KEPA PR 37 (scripts) after the freeze of amendment 2 (PR 38). The script refuses to run without the tag prereg-DSDL-WP5B-01-amd2 in the clone."
+    }
+  }
 }
