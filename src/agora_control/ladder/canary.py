@@ -4,6 +4,12 @@ Each verification lot carries one known defect. Its commitment is written to an
 append-only JSONL ledger before the review; the salt and the description are
 written only with the outcome. Identifiers must be in canonical form: a name
 variant is refused, never normalised. Specification: docs/PLAN_VERIFICATION_LADDER.md (WP4).
+
+Known limit: a (commitment, salt, description) tuple is not bound to a lot, a repository or a
+verifier, because ``seal`` hashes only the salt and the description (the plan fixes it). A ledger
+refuses an outcome whose salt was already revealed for another lot of the same ledger, but it
+cannot tell that a revealed tuple was copied into another ledger or onto another lot, repository
+or verifier: such a replay is not detected by this module.
 """
 
 import hashlib
@@ -96,7 +102,7 @@ def _check_plant(entry: dict) -> None:
     _require_utc(entry["utc"])
 
 
-def _check_outcome(entry: dict, plant: dict) -> None:
+def _check_outcome(entry: dict, plant: dict, outcomes: dict) -> None:
     if not isinstance(entry["found"], bool):
         raise ValueError("found must be True or False")
     if _require_utc(entry["utc"]) < _require_utc(plant["utc"]):
@@ -104,6 +110,9 @@ def _check_outcome(entry: dict, plant: dict) -> None:
     salt_hex = entry["salt"]
     if not isinstance(salt_hex, str) or not _HEX_64.fullmatch(salt_hex):
         raise ValueError("salt must be 64 lowercase hex characters")
+    # A salt shown once is public: reusing it for another lot would let anyone seal a copy of a canary.
+    if any(other["salt"] == salt_hex for other in outcomes.values()):
+        raise ValueError("this salt was already revealed for another lot")
     if not verify_reveal(plant["commitment"], bytes.fromhex(salt_hex), entry["description"]):
         raise ValueError("reveal does not match the commitment")
 
@@ -160,7 +169,7 @@ def _load(ledger: str | Path) -> tuple[dict, dict]:
                 raise ValueError(f"ledger line {number}: outcome for an unknown lot")
             if entry["lot_id"] in outcomes:
                 raise ValueError(f"ledger line {number}: second outcome for one lot")
-            _check_outcome(entry, plants[entry["lot_id"]])
+            _check_outcome(entry, plants[entry["lot_id"]], outcomes)
             outcomes[entry["lot_id"]] = entry
         else:
             raise ValueError(f"ledger line {number} has an unknown kind or wrong fields")
@@ -218,7 +227,7 @@ def record_outcome(
         "description": description,
         "utc": utc,
     }
-    _check_outcome(entry, plants[lot_id])
+    _check_outcome(entry, plants[lot_id], outcomes)
     _append(ledger, entry)
 
 

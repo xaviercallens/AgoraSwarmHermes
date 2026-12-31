@@ -231,6 +231,12 @@ PLANT_1_OTHER = canary.seal("another defect", SALT)
         (outcome_line(), "unknown lot"),
         (plant_line() + outcome_line(lot_id="l1"), "unknown lot"),
         (plant_line() + outcome_line() + outcome_line(), "second outcome"),
+        (
+            plant_line() + outcome_line()
+            + plant_line(lot_id="L2", commitment=canary.seal("another defect", SALT))
+            + outcome_line(lot_id="L2", description="another defect"),
+            "already revealed",
+        ),
         (plant_line() + outcome_line(lot_id=["L1"]), "lot_id"),
         (plant_line() + outcome_line(description="edited by hand"), "does not match"),
         (plant_line() + outcome_line(description=None), "does not match"),
@@ -449,3 +455,41 @@ def test_verify_reveal_uses_a_constant_time_compare(monkeypatch):
     commitment = canary.seal(TEXT, SALT)
     assert canary.verify_reveal(commitment, SALT, TEXT)
     assert calls == [(commitment, commitment)]
+
+
+def test_salt_already_revealed_for_another_lot_is_refused(ledger):
+    """D9 (reduced): a revealed salt belongs to one lot; reusing it for a second lot is refused."""
+    plant(ledger, "L1", text="first defect", salt=SALT)
+    plant(ledger, "L2", text="second defect", salt=SALT)  # sealed with the same salt: the plant cannot be seen
+    close(ledger, "L1", True, text="first defect", salt=SALT)
+    refused_unchanged(ledger, lambda: close(ledger, "L2", True, text="second defect", salt=SALT), "already revealed")
+    assert not canary.report_counts(ledger, "L2")
+    assert canary.detection_rates(ledger) == {"agy": {"found": 1, "closed": 1}}
+
+
+def test_fresh_salts_close_lots_of_the_same_verifier(ledger):
+    """Control of D9: the same text with another salt is no reuse, and both lots close."""
+    plant(ledger, "L1", salt=lot_salt("L1"))
+    plant(ledger, "L2", salt=lot_salt("L2"))
+    close(ledger, "L1", True, salt=lot_salt("L1"))
+    close(ledger, "L2", False, salt=lot_salt("L2"))
+    assert canary.detection_rates(ledger) == {"agy": {"found": 1, "closed": 2}}
+
+
+def test_salt_reuse_message_does_not_echo_the_salt(ledger):
+    plant(ledger, "L1", text="first defect")
+    plant(ledger, "L2", text="second defect")
+    close(ledger, "L1", True, text="first defect")
+    with pytest.raises(ValueError) as error:
+        close(ledger, "L2", True, text="second defect")
+    assert SALT.hex() not in str(error.value)
+
+
+def test_replay_in_another_ledger_is_a_known_limit(tmp_path):
+    """The tuple is not bound to a lot, repo or verifier: a copy in a separate ledger is accepted."""
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    for ledger in (first, second):
+        plant(ledger, "L1")
+        close(ledger, "L1", True)
+    assert canary.report_counts(first, "L1") and canary.report_counts(second, "L1")
+    assert "not detected" in canary.__doc__
