@@ -19,7 +19,7 @@ REQUEST_KIND = "review_request"
 VERDICT_KIND = "review_verdict"
 
 _UTC_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(?:Z|\+00:00)")
-# "name" or "owner/name", in the ASCII characters GitHub allows.
+# "name" or "owner/name", in the ASCII characters GitHub allows; a "." or ".." component is refused apart.
 _REPO_RE = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?")
 
 
@@ -42,7 +42,8 @@ def _require_name(value: Any, field: str) -> str:
 
 def _require_repo(value: Any, field: str) -> str:
     _require_name(value, field)
-    if _REPO_RE.fullmatch(value) is None:
+    # '.' and '..' fit the character set but name no repository (they are path components).
+    if _REPO_RE.fullmatch(value) is None or any(part in (".", "..") for part in value.split("/")):
         raise ValueError(f"{field} is not a repository name: {value!r}")
     return value
 

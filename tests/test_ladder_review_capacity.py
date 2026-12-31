@@ -295,6 +295,30 @@ def test_disguised_repo_names_are_refused(bad):
     assert lots_from_events([req(1, repo=bad)]).malformed_requests == 1
 
 
+@pytest.mark.parametrize("bad", [".", "..", "../..", "o/..", "../r", "./r", "o/.", ".\\.", "../../.."])
+def test_dot_components_are_not_repository_names(bad):
+    """D4: '.' and '..' fit the character set but are path components, not repositories."""
+    with pytest.raises(ValueError):
+        lot("c", repo=bad)
+    with pytest.raises(ValueError):
+        can_open_production([], bad)
+    with pytest.raises(ValueError):
+        pending([], bad)
+    with pytest.raises(ValueError):
+        queue_overdue([], bad, NOW)
+    assert lots_from_events([req(1, repo=bad)]).malformed_requests == 1
+    assert lots_from_events([ver(1, repo=bad)]).orphan_verdicts == 1
+
+
+@pytest.mark.parametrize("good", ["...", ".github", "o/.github", "a.b", "o/r.", "o/.r", "a..b", "o/a..b"])
+def test_names_that_only_contain_dots_are_still_repository_names(good):
+    """Control of D4: only a whole component made of one or two dots is refused."""
+    item = lot("a", repo=good)
+    assert pending([item], good) == 1
+    assert not can_open_production([item], good, max_pending=1)
+    assert lots_from_events([req(1, repo=good)]).malformed_requests == 0
+
+
 @pytest.mark.parametrize("bad", [" a", "a ", "a\u200b"])
 def test_disguised_lot_ids_are_refused(bad):
     with pytest.raises(ValueError):
