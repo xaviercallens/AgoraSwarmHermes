@@ -155,6 +155,8 @@ class RouteDecision:
     # True when the repository already has as many lots waiting for review as allowed:
     # the task must wait, the router does not open new production work.
     queued_for_review_capacity: bool = False
+    # True when the caller allowed abstention and no specialist matched: no model is named.
+    abstained: bool = False
 
 
 @dataclass
@@ -257,6 +259,7 @@ def route_task(
     verification_kind: VerificationKind | None = None,
     pending_reviews: int = 0,
     max_pending_reviews: int = DEFAULT_MAX_PENDING_REVIEWS,
+    allow_abstain: bool = False,
 ) -> RouteDecision:
     """Route a task with >=40% local open-weight priority, Lesson I4 split, and TSV-M rule."""
     matches = _match_specialists(prompt)
@@ -291,6 +294,22 @@ def route_task(
             fusion_mode="frontier_direct",
             max_local_repair_turns=0,
             rationale="High epistemic risk (strategy/conjecture/manuscript): routed directly to frontier with mandatory cross-family Elenchus advisor.",
+        )
+    elif allow_abstain and not matches:
+        ver_family, _ = pick_cross_family_advisor("local_open_weight")
+        decision = RouteDecision(
+            execution_tier="local_open_weight",
+            primary_model="",
+            adapter_id="",
+            domain="",
+            sub_role="",
+            producer_family="",
+            verifier_advisor_model="",
+            verifier_family=ver_family,
+            fusion_mode="abstain",
+            max_local_repair_turns=0,
+            rationale="Abstained: no specialist keyword matched; no model is called.",
+            abstained=True,
         )
     else:
         distinct_domains = {SPECIALIST_CATALOG[aid].domain for aid, _ in matches}
@@ -334,7 +353,7 @@ def route_task(
             rationale=decision.rationale + note,
         )
 
-    # A queued task makes no model call, so it is not counted as one.
-    if telemetry is not None and not decision.queued_for_review_capacity:
+    # A queued or abstained task makes no model call, so it is not counted as one.
+    if telemetry is not None and not (decision.queued_for_review_capacity or decision.abstained):
         telemetry.record(tier=decision.execution_tier, model=decision.primary_model, domain=decision.domain)
     return decision
