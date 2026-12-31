@@ -178,3 +178,111 @@ def test_a_timeout_is_an_error_and_keeps_no_result(tmp_path: Path) -> None:
 
 def test_too_late_boundary() -> None:
     assert not k.too_late(NOON.replace(hour=15, minute=10)) and k.too_late(NOON.replace(hour=15, minute=11))
+
+
+# --- kepa_energie: a step job with its own pin entry and an auto checkout (KEPA PR 37 and 38) ---------------------------
+
+ENERGIE = BODY.replace("kepa_k2_seeds", "kepa_energie")
+E_COMMIT = "c" * 40
+E_SCRIPT = "#!/bin/bash\necho energie\n"
+
+
+def _energie_clone(tmp_path: Path, auto: bool = True) -> tuple[Path, Path]:
+    clone, pin = _clone(tmp_path)
+    (clone / "scripts" / "run_energie_t4.sh").write_text(E_SCRIPT)
+    data = json.loads(pin.read_text())
+    data["jobs"] = {"kepa_energie": {"commit": E_COMMIT, "script": "scripts/run_energie_t4.sh",
+                                     "script_sha256": hashlib.sha256(E_SCRIPT.encode()).hexdigest(), "auto_checkout": auto}}
+    pin.write_text(json.dumps(data))
+    return clone, pin
+
+
+def _steps(clone: Path, rows: list[dict], cuda: bool = True, extras: bool = True) -> None:
+    out = clone / "pilot" / "t4-energie"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "env.json").write_text(json.dumps({"cuda_available": cuda, "gpus": [{"name": "Tesla T4"}]}))
+    (out / "results.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n[1]\nnot json\n")
+    if extras:
+        h = {"n": 6000, "certifies": 3000, "atteignables": 400}
+        for name, key in (("H5b", "rho_g_r"), ("H5c", "rho_partiel_g_r_sachant_tau"), ("H5d", "diff_abs_rho"),
+                          ("H5e", "rho_g_echec_atteignables")):
+            h[name] = {key: 0.031, "ic95": [0.004, 0.06], "verdict": "réussite"}
+        h["H5e"] = "not a dict"
+        (out / "h5_ecart_issue_pilote.json").write_text(json.dumps(h))
+        (out / "gpu_G.json").write_text(json.dumps({"E8": {"G": 0.07168, "ref": 0.071682, "z": 0.1}, "Leech": []}))
+
+
+def _ok_steps() -> list[dict]:
+    return [{"etape": s, "exit": 0, "secondes": 10} for s in ("tests", "entr_g1", *k.KEPA_STEP_JOBS["kepa_energie"][1:])]
+
+
+def test_energie_pin_entry_is_used_and_clone_checked_out(tmp_path: Path) -> None:
+    clone, pin = _energie_clone(tmp_path)
+    p = k.load_pin(pin, "kepa_energie")
+    assert p["commit"] == E_COMMIT and p["script"] == "scripts/run_energie_t4.sh" and p["auto_checkout"] == "true"
+    assert k.load_pin(pin)["script"] == "scripts/run_k2_t4.sh" and "auto_checkout" not in k.load_pin(pin, "kepa_k2_seeds")
+    r = Runner(head=E_COMMIT, body=ENERGIE, on_run=lambda: _steps(clone, _ok_steps()))
+    ev = w.one_pass(_args(tmp_path, clone, pin), runner=r, gpu=_free, now=NOON.replace(hour=11))
+    assert ev[0]["status"] == "ran" and ev[0]["verdict"] == "pass"
+    gits = [c for c in r.calls if c[:1] == ["git"]]
+    assert ["git", "-C", str(clone), "fetch", "--tags", "origin", E_COMMIT] in gits
+    assert ["git", "-C", str(clone), "checkout", "--detach", E_COMMIT] in gits
+    run = next(c for c in r.calls if c[:1] == ["env"])
+    assert run[-2:] == ["bash", "scripts/run_energie_t4.sh"] and "N_PROBLEMES=1000" in run and "SEEDS=1 2 3" in run
+    comment = next(c for c in r.calls if "comment" in c)[-1]
+    assert "6 of 6 required steps passed" in comment and "- H5b: 0.0310 [0.0040, 0.0600], réussite" in comment
+    assert "- H5e: n/a [n/a, n/a], n/a" in comment and "second moment E8: G 0.0717" in comment and "Leech" not in comment
+
+
+def test_energie_waits_after_its_own_last_start_and_refuses_a_bad_entry(tmp_path: Path) -> None:
+    clone, pin = _energie_clone(tmp_path)
+    ev = w.one_pass(_args(tmp_path, clone, pin), runner=Runner(head=E_COMMIT, body=ENERGIE), gpu=_free, now=NOON.replace(minute=1))
+    assert ev[0]["status"] == "waiting" and "(12, 0)" in ev[0]["reason"]
+    assert k.too_late(NOON.replace(hour=12, minute=1), "kepa_energie") and not k.too_late(NOON.replace(hour=12, minute=1))
+    data = json.loads(pin.read_text())
+    data["jobs"]["kepa_energie"] = "nope"
+    pin.write_text(json.dumps(data))
+    with pytest.raises(k.KepaPinError):
+        k.load_pin(pin, "kepa_energie")
+
+
+def test_energie_clone_preparation_failures_do_not_run(tmp_path: Path) -> None:
+    clone, pin = _energie_clone(tmp_path)
+
+    class GitFails(Runner):
+        def __call__(self, cmd, timeout=0):
+            if cmd[:1] == ["git"] and "checkout" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "dirty")
+            return super().__call__(cmd, timeout)
+    ev = w.one_pass(_args(tmp_path, clone, pin), runner=GitFails(head=E_COMMIT, body=ENERGIE), gpu=_free, now=NOON.replace(hour=10))
+    assert ev[0]["status"] == "not_run" and "`git checkout` failed" in ev[0]["reason"]
+
+    def broken(cmd, timeout=0):
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    assert k.prepare_clone(clone, k.load_pin(pin, "kepa_energie"), broken) == (False, "KEPA clone not prepared (TimeoutExpired)")
+    assert k.prepare_clone(clone, k.load_pin(pin), broken) == (True, "owner-managed clone")
+
+
+def test_energie_verdict_is_never_pass_without_t4_or_with_a_missing_or_failed_step(tmp_path: Path) -> None:
+    clone = tmp_path / "c"
+    _steps(clone, _ok_steps(), cuda=False)
+    assert k.verdict("kepa_energie", 0, clone)[0] == "not_run"
+    _steps(clone, _ok_steps()[:-1], extras=False)
+    st, lines = k.verdict("kepa_energie", 0, clone)
+    assert st == "fail" and "missing second_moment" in lines[2] and lines[-1].endswith("missing or failed")
+    rows = _ok_steps()
+    rows[2]["exit"] = 124
+    rows.append({"etape": "entr_g2", "exit": True})
+    _steps(clone, rows)
+    st, lines = k.verdict("kepa_energie", 0, clone)
+    assert st == "fail" and "failed dump_g1, entr_g2" in lines[2]
+    _steps(clone, _ok_steps())
+    assert k.verdict("kepa_energie", 1, clone)[0] == "fail" and k.verdict("kepa_energie", 0, clone)[0] == "pass"
+    (clone / "pilot" / "t4-energie" / "gpu_G.json").write_text("[]")
+    assert k.verdict("kepa_energie", 0, clone)[0] == "pass"
+
+
+def test_repo_pin_file_has_the_energie_entry() -> None:
+    p = k.load_pin(k.PIN_FILE, "kepa_energie")
+    assert p["script"] == "scripts/run_energie_t4.sh" and p["auto_checkout"] == "true" and len(p["commit"]) == 40
+    assert "kepa_energie" in w.JOBS and w.JOB_REQUIRED_FREE_MIB["kepa_energie"] == 4300

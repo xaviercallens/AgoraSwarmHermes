@@ -2,8 +2,8 @@
 """One pass of the T4 PR watcher (run from cron): execute the allow-listed T4 job of labelled owner PRs.
 
 A PR is picked up when it is open, authored by ``--author``, carries the label ``agora:t4`` and its body holds an accepted
-``agora_task`` contract with ``t4_job: <jepa_x|gwaya|gwen|quantumlm|biolm|seclm|egm_quantum_w25|kepa_k2_seeds|kepa_k2_knee>``.
-KEPA jobs run KEPA's pinned ``scripts/run_k2_t4.sh`` with the fixed parameters of ``agora_control.kepa_t4.KEPA_JOBS``.
+``agora_task`` contract with ``t4_job: <jepa_x|gwaya|gwen|quantumlm|biolm|seclm|egm_quantum_w25|kepa_k2_seeds|kepa_k2_knee|kepa_energie>``.
+KEPA jobs run KEPA's pinned script (``scripts/run_k2_t4.sh``, or the job's own entry in the pin file) with the fixed\nparameters of ``agora_control.kepa_t4.KEPA_JOBS``.
 
 Safety: nothing from the PR is executed. The job runs this checkout's ``agora-ctl t4-exec`` (not the PR head's code) with the
 enum value only. The watcher never merges or pushes. ``~/ops/PAUSE`` stops it.
@@ -242,13 +242,15 @@ def one_pass(
                 events.append(ev | {"status": "waiting", "reason": f"outside UTC window {WINDOW_UTC}"})
                 continue
             kepa = job in kepa_t4.KEPA_JOBS
-            if kepa and kepa_t4.too_late(now):
-                events.append(ev | {"status": "waiting", "reason": f"no KEPA start after {kepa_t4.KEPA_LAST_START_UTC} UTC"})
+            if kepa and kepa_t4.too_late(now, job):
+                events.append(ev | {"status": "waiting", "reason": f"no KEPA start after {kepa_t4.last_start(job)} UTC"})
                 continue
             if kepa:
                 try:
-                    pin = kepa_t4.load_pin(args.kepa_pin)
-                    pinned, pin_why = kepa_t4.check_clone(args.kepa_clone, pin, runner)
+                    pin = kepa_t4.load_pin(args.kepa_pin, job)
+                    pinned, pin_why = kepa_t4.prepare_clone(args.kepa_clone, pin, runner)
+                    if pinned:
+                        pinned, pin_why = kepa_t4.check_clone(args.kepa_clone, pin, runner)
                 except kepa_t4.KepaPinError as exc:
                     pinned, pin_why = False, str(exc)
                 if not pinned:  # the PR keeps its attempt; the clone or the pin must be fixed by the owner
