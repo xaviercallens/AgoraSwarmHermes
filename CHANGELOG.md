@@ -8,7 +8,7 @@ pull requests on GitHub.
 ### Added
 - **Goal `G6` and loop `L-LADDER-01`: verification ladder and producer/verifier router.** `docs/PLAN_VERIFICATION_LADDER.md` turns the proposal of 30 Dec 2026
   into eight work packages in two lots, with a specification per module; `configs/loops/verification_ladder_loop.yaml` fixes who produces and who verifies
-  (Claude Code and agy, never the same family) and the stop criteria. Plan only: the modules come in later pull requests. No tier is set.
+  (Claude Code and agy, never the same family) and the stop criteria. The modules follow in the next bullet. No tier is set.
 - **Verification ladder modules and `agora-ctl ladder` commands** (`agora_control.ladder`): levels and proposed-tier stamps, review scope, blind pack, canary, review capacity, scoreboard and producer/verifier pairing, plus abstention in the router (`route_task(..., allow_abstain=True)`); `agora-ctl ladder stamp | scope | pack | verify-pack | canary-seal | canary-reveal | capacity | scoreboard` expose them (exit 0 accepted, 1 refused, 2 invalid input), and the `agora_task` block accepts an optional `verification_kind`. No tier is set.
 
 ### Security
