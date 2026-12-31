@@ -452,11 +452,11 @@ def test_path_arguments_of_the_wrong_type(repo):
 
 @pytest.mark.parametrize("forbidden", [["a.py"], ["print", "a.py"]])
 def test_forbidden_string_in_a_path_is_not_echoed(repo, tmp_path, forbidden):
-    with pytest.raises(ValueError, match="in the path of member") as info:
+    with pytest.raises(ValueError, match="in the path of member 1") as info:
         build(repo, tmp_path / "p.tar", forbidden_strings=forbidden)
     assert "a.py" not in str(info.value)
-    path = make_tar(tmp_path / "t.tar", info_for("src/a.py", b"print"))
-    with pytest.raises(ValueError, match="in the path of member") as info:
+    path = make_tar(tmp_path / "t.tar", info_for("a", b"ok"), info_for("src/a.py", b"print"))
+    with pytest.raises(ValueError, match="in the path of member 1") as info:
         verify_blind_pack(path, EXCLUDE, forbidden)
     assert "a.py" not in str(info.value)
 
@@ -484,8 +484,8 @@ def test_excluded_path_in_another_normal_form(tmp_path, member, pattern):
 
 
 def test_normalisation_does_not_remove_a_raw_match():
-    # Two "?" match the decomposed letter as stored, not its composed form.
-    assert blind_pack._matches(nfd("\u00e9"), "??")
+    # A mixed path has 3 characters as stored, 2 composed and 4 decomposed.
+    assert blind_pack._matches("\u00e9e\u0301", "???")
 
 
 @pytest.mark.parametrize(
