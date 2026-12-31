@@ -2,7 +2,8 @@
 
 Each verification lot carries one known defect. Its commitment is written to an
 append-only JSONL ledger before the review; the salt and the description are
-written only with the outcome. Specification: docs/PLAN_VERIFICATION_LADDER.md (WP4).
+written only with the outcome. Identifiers must be in canonical form: a name
+variant is refused, never normalised. Specification: docs/PLAN_VERIFICATION_LADDER.md (WP4).
 """
 
 import hashlib
@@ -16,6 +17,9 @@ from pathlib import Path
 
 SALT_BYTES = 32
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
+# ASCII letters and digits joined by single separators, e.g. "qwen2.5-coder:7b".
+_VERIFIER = re.compile(r"[a-z0-9]+(?:[._:/-][a-z0-9]+)*")
+_LOT_ID = re.compile(r"[A-Za-z0-9]+(?:[._:/-][A-Za-z0-9]+)*")
 _PLANT_KEYS = frozenset({"kind", "lot_id", "repo", "verifier", "commitment", "utc"})
 _OUTCOME_KEYS = frozenset({"kind", "lot_id", "found", "salt", "description", "utc"})
 
@@ -61,7 +65,17 @@ def _require_text(value: object, name: str) -> None:
         raise ValueError(f"{name} must be a non-empty string")
 
 
-def _require_utc(value: object) -> None:
+def _require_lot_id(value: object) -> None:
+    if not isinstance(value, str) or not _LOT_ID.fullmatch(value):
+        raise ValueError("lot_id must be ASCII letters and digits joined by . _ : / or -")
+
+
+def _require_verifier(value: object) -> None:
+    if not isinstance(value, str) or not _VERIFIER.fullmatch(value):
+        raise ValueError("verifier must be lowercase ASCII letters or digits joined by . _ : / -")
+
+
+def _require_utc(value: object) -> datetime:
     _require_text(value, "utc")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -69,11 +83,13 @@ def _require_utc(value: object) -> None:
         raise ValueError("utc is not an ISO 8601 timestamp") from None
     if parsed.utcoffset() != timedelta(0):
         raise ValueError("utc must carry a zero UTC offset")
+    return parsed
 
 
 def _check_plant(entry: dict) -> None:
-    for name in ("lot_id", "repo", "verifier"):
-        _require_text(entry[name], name)
+    _require_lot_id(entry["lot_id"])
+    _require_text(entry["repo"], "repo")
+    _require_verifier(entry["verifier"])
     commitment = entry["commitment"]
     if not isinstance(commitment, str) or not _HEX_64.fullmatch(commitment):
         raise ValueError("commitment must be 64 lowercase hex characters")
@@ -83,7 +99,8 @@ def _check_plant(entry: dict) -> None:
 def _check_outcome(entry: dict, plant: dict) -> None:
     if not isinstance(entry["found"], bool):
         raise ValueError("found must be True or False")
-    _require_utc(entry["utc"])
+    if _require_utc(entry["utc"]) < _require_utc(plant["utc"]):
+        raise ValueError("outcome is dated before its plant")
     salt_hex = entry["salt"]
     if not isinstance(salt_hex, str) or not _HEX_64.fullmatch(salt_hex):
         raise ValueError("salt must be 64 lowercase hex characters")
@@ -93,6 +110,18 @@ def _check_outcome(entry: dict, plant: dict) -> None:
 
 def _committed(plants: dict, commitment: str) -> bool:
     return any(plant["commitment"] == commitment for plant in plants.values())
+
+
+def _planted(plants: dict, lot_id: str) -> bool:
+    # Ids differing only by case name the same lot.
+    return any(known.casefold() == lot_id.casefold() for known in plants)
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    entry = dict(pairs)
+    if len(entry) != len(pairs):
+        raise ValueError("duplicate key in a ledger line")
+    return entry
 
 
 def _load(ledger: str | Path) -> tuple[dict, dict]:
@@ -110,21 +139,23 @@ def _load(ledger: str | Path) -> tuple[dict, dict]:
         raise ValueError("ledger ends with a truncated line")
     for number, line in enumerate(text.split("\n")[:-1], start=1):
         try:
-            entry = json.loads(line)
+            entry = json.loads(line, object_pairs_hook=_unique_keys)
         except json.JSONDecodeError:
             raise ValueError(f"ledger line {number} is not JSON") from None
+        except RecursionError:
+            raise ValueError(f"ledger line {number} is nested too deeply") from None
         if not isinstance(entry, dict):
             raise ValueError(f"ledger line {number} is not an object")
         keys = set(entry)
         if entry.get("kind") == "plant" and keys == _PLANT_KEYS:
             _check_plant(entry)
-            if entry["lot_id"] in plants:
+            if _planted(plants, entry["lot_id"]):
                 raise ValueError(f"ledger line {number}: second plant for one lot")
             if _committed(plants, entry["commitment"]):
                 raise ValueError(f"ledger line {number}: commitment reused")
             plants[entry["lot_id"]] = entry
         elif entry.get("kind") == "outcome" and keys == _OUTCOME_KEYS:
-            _require_text(entry["lot_id"], "lot_id")
+            _require_lot_id(entry["lot_id"])
             if entry["lot_id"] not in plants:
                 raise ValueError(f"ledger line {number}: outcome for an unknown lot")
             if entry["lot_id"] in outcomes:
@@ -160,7 +191,7 @@ def record_plant(
     }
     _check_plant(entry)
     plants, _ = _load(ledger)
-    if lot_id in plants:
+    if _planted(plants, lot_id):
         raise ValueError("a canary is already planted for this lot")
     if _committed(plants, commitment):
         raise ValueError("this commitment is already used by another lot")
@@ -171,6 +202,7 @@ def record_outcome(
     ledger: str | Path, lot_id: str, found: bool, salt: bytes, description: str, utc: str
 ) -> None:
     """Append whether the verifier found the canary, revealing salt and description."""
+    _require_lot_id(lot_id)
     plants, outcomes = _load(ledger)
     if lot_id not in plants:
         raise ValueError("no canary was planted for this lot")
@@ -208,6 +240,7 @@ def detection_rates(ledger: str | Path) -> dict[str, dict[str, int]]:
 
 def report_counts(ledger: str | Path, lot_id: str) -> bool:
     """True only if the lot is closed and its canary was found."""
+    _require_lot_id(lot_id)
     _, outcomes = _load(ledger)
     return lot_id in outcomes and outcomes[lot_id]["found"]
 
@@ -220,9 +253,10 @@ def may_review_alone(
     Lots are ordered by when their outcome was appended. With fewer than `window`
     closed lots the answer is yes, with the reason `not enough lots`.
     """
-    _require_text(verifier, "verifier")
-    if window < 1 or not 1 <= min_found <= window:
-        raise ValueError("need window >= 1 and 1 <= min_found <= window")
+    _require_verifier(verifier)
+    # Exact int: a float window would fail open, and True is not a count.
+    if type(window) is not int or type(min_found) is not int or not 1 <= min_found <= window:
+        raise ValueError("need integers with window >= 1 and 1 <= min_found <= window")
     results = _closed_by_verifier(ledger).get(verifier, [])
     if len(results) < window:
         return ReviewAlone(True, "not enough lots")
