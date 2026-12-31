@@ -32,8 +32,13 @@ def review(**kwargs) -> Check:
 
 
 def test_level_names_and_tiers() -> None:
-    assert sorted(LEVEL_NAMES) == [0, 1, 2, 3, 4]
-    assert LEVEL_NAMES[0] == "none"
+    assert LEVEL_NAMES == {
+        0: "none",
+        1: "exact machine check",
+        2: "independent recomputation",
+        3: "blind review by another model family",
+        4: "human specialist",
+    }
     assert TIERS == ("A", "B", "L", "C", "X")
 
 
@@ -53,6 +58,8 @@ def test_check_defaults_and_frozen() -> None:
         {"level": "1"},
         {"verifier": " "},
         {"verifier": None},
+        {"verifier": 3},
+        {"family": 3},
         {"family": ""},
         {"family": None},
         {"passed": "False"},
@@ -220,3 +227,80 @@ def test_parse_french_stamp() -> None:
 def test_parse_stamp_refuses(text) -> None:
     with pytest.raises(ValueError):
         parse_stamp(text)
+
+
+@pytest.mark.parametrize(
+    ("producer", "reviewer"),
+    [
+        (" Anthropic ", "anthropic"),
+        ("ANTHROPIC", "anthropic"),
+        ("\uff41\uff4e\uff54\uff48\uff52\uff4f\uff50\uff49\uff43", "anthropic"),
+        ("claude", "anthropic"),
+        ("anthropic", "Claude"),
+        ("google", "gemini"),
+        ("local-open-weight", "local_open_weight"),
+        ("local_open_weight", "Local-Open-Weight"),
+    ],
+)
+def test_same_family_written_differently_is_a_self_review(producer, reviewer) -> None:
+    assert levels_passed([check(2, reviewer), review(family=reviewer)], producer) == ()
+
+
+def test_other_identified_families_still_count() -> None:
+    assert levels_passed([check(2, "google"), review(family="openai")], "claude") == (2, 3)
+
+
+@pytest.mark.parametrize(
+    "family",
+    [
+        "unknown",
+        "Unknown",
+        "none",
+        "null",
+        "na",
+        "n-a",
+        "n/a",
+        "unspecified",
+        "other",
+        "tbd",
+        "?",
+        "anthropic\u200b",
+        "anthropic\ufeff",
+        "\u0430nthropic",  # Cyrillic first letter
+        "gro\u00df",
+        "anthropic_",
+        "local__open_weight",
+        "3",
+        "claude-opus",
+        "claude_sonnet_5",
+        "claude2",
+        "google-gemini",
+        "anthropic_api",
+    ],
+)
+def test_unidentified_family_is_refused(family) -> None:
+    with pytest.raises(ValueError):
+        check(2, family)
+    with pytest.raises(ValueError):
+        levels_passed([check(1)], family)
+
+
+def test_human_producer() -> None:
+    assert levels_passed([check(4, "human")], "human") == (4,)
+    assert levels_passed([check(2, "human"), review(family="human")], "human") == ()
+
+
+@pytest.mark.parametrize(
+    ("helper", "args"),
+    [
+        (levels_passed, (None, PRODUCER)),
+        (levels_passed, (check(1), PRODUCER)),
+        (needs_escalation, (None,)),
+        (missing_levels, (None, "exact")),
+        (format_stamp, ("B", None)),
+        (format_stamp, ("B", 3)),
+    ],
+)
+def test_non_iterable_argument_is_refused(helper, args) -> None:
+    with pytest.raises(ValueError):
+        helper(*args)

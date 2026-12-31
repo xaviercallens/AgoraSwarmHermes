@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 import re
+import unicodedata
 
 from agora_control.routing import VERIFICATION_LEVELS
 
@@ -23,6 +24,14 @@ TIERS: tuple[str, ...] = ("A", "B", "L", "C", "X")
 HUMAN_FAMILY = "human"
 # Levels that a check made by the producer's own family can never reach.
 _CROSS_FAMILY_LEVELS = (2, 3)
+# A family name is a plain ASCII identifier once normalised.
+_FAMILY_PATTERN = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
+# Words that say the family is not identified.
+_PLACEHOLDER_FAMILIES = frozenset({"unknown", "none", "null", "na", "n_a", "unspecified", "other", "tbd"})
+# Model names commonly written in place of their family.
+_FAMILY_ALIASES = {"claude": "anthropic", "gemini": "google"}
+# A name that mentions one of these must be exactly the family or its alias ('claude_opus' is refused).
+_RESERVED_NAMES = ("anthropic", "claude", "google", "gemini")
 
 
 def _is_level(value: object) -> bool:
@@ -31,10 +40,17 @@ def _is_level(value: object) -> bool:
 
 
 def _family(name: object) -> str:
-    """Normalise a family name, so that case or blanks cannot make one family look like two."""
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError(f"family must be a non-empty string, got {name!r}")
-    return name.strip().casefold()
+    """Normalise a family name, so that one family cannot look like two. Unidentified names are refused."""
+    if not isinstance(name, str):
+        raise ValueError(f"family must be a string, got {name!r}")
+    # lower(), not casefold(): casefold would turn some non-ASCII letters into ASCII ones.
+    family = unicodedata.normalize("NFKC", name).strip().lower().replace("-", "_")
+    if not _FAMILY_PATTERN.fullmatch(family) or family in _PLACEHOLDER_FAMILIES:
+        raise ValueError(f"family is not identified: {name!r}")
+    family = _FAMILY_ALIASES.get(family, family)
+    if family not in _RESERVED_NAMES and any(word in family for word in _RESERVED_NAMES):
+        raise ValueError(f"ambiguous family name, give the family itself: {name!r}")
+    return family
 
 
 @dataclass(frozen=True)
@@ -60,8 +76,17 @@ class Check:
             raise ValueError(f"canary_found must be True, False or None, got {self.canary_found!r}")
 
 
+def _as_tuple(values: object) -> tuple:
+    """Read a collection argument, refusing a value that cannot be iterated."""
+    try:
+        iterator = iter(values)  # type: ignore[call-overload]
+    except TypeError:
+        raise ValueError(f"expected a collection, got {values!r}") from None
+    return tuple(iterator)
+
+
 def _as_checks(checks: Iterable[Check]) -> tuple[Check, ...]:
-    items = tuple(checks)
+    items = _as_tuple(checks)
     for item in items:
         if not isinstance(item, Check):
             raise ValueError(f"not a Check: {item!r}")
@@ -105,7 +130,7 @@ def needs_escalation(checks: Iterable[Check]) -> bool:
 
 def _as_levels(levels: Iterable[int]) -> tuple[int, ...]:
     """Validate a collection of passed levels and return it sorted. Duplicates are refused."""
-    items = tuple(levels)
+    items = _as_tuple(levels)
     for item in items:
         if not _is_level(item):
             raise ValueError(f"level must be an integer from 1 to 4, got {item!r}")
