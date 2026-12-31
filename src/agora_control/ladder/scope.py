@@ -183,6 +183,9 @@ def changed_paths_from_name_status(output: str) -> list[str]:
 
 
 def _git(repo: str, *args: str) -> str:
+    # An empty path would make git silently read the current directory.
+    if not isinstance(repo, str) or not repo:
+        raise ValueError(f"repository path must be a non-empty string: {repo!r}")
     # GIT_DIR and friends would silently override --repo.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     done = subprocess.run(

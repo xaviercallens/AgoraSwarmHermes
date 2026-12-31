@@ -191,6 +191,27 @@ def test_main_invalid_inputs(repo, tmp_path):
     assert main(["--help"]) == 2  # help must not read as "in scope"
 
 
+def test_empty_repo_path_never_means_the_current_directory(repo, tmp_path, monkeypatch, capsys):
+    """D6: ``--repo ""`` used to run git in the current directory and give a verdict."""
+    base = git(repo, "rev-parse", "HEAD").strip()
+    head = commit(repo, {"reviews/r.md": "ok\n"})
+    request = tmp_path / "request.md"
+    monkeypatch.chdir(repo)
+    # Control: the same call with an explicit directory gives a verdict.
+    assert main(["--base", base, "--head", head, "--request", str(request), "--repo", "."]) == 0
+    capsys.readouterr()
+    assert main(["--base", base, "--head", head, "--request", str(request), "--repo", ""]) == 2
+    assert "repository path" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", ["", None, 5, b".", Path(".")])
+def test_git_helper_refuses_empty_or_non_string_repo(bad):
+    from agora_control.ladder.scope import _git
+
+    with pytest.raises(ValueError, match="repository path"):
+        _git(bad, "status")
+
+
 def test_main_unrelated_histories(repo):
     base = git(repo, "rev-parse", "HEAD").strip()
     git(repo, "switch", "-q", "--orphan", "other")
