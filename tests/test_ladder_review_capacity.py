@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import itertools
 import json
 
@@ -564,3 +565,14 @@ def test_ledger_path_that_is_a_directory_is_a_value_error(tmp_path):
     path = tmp_path / "ledger.jsonl"  # control: a file path in the same directory works, as str or Path
     append_event(str(path), req(1))
     assert len(load_ledger(path)) == 1
+
+
+def test_default_limits_are_pinned_to_the_plan():
+    """WP5: two lots waiting close production; the excess is overdue after seven days.
+
+    A silent change of these defaults must fail here, not pass unnoticed.
+    """
+    overdue = inspect.signature(queue_overdue).parameters
+    assert overdue["max_pending"].default == 2
+    assert overdue["max_days"].default == 7
+    assert inspect.signature(can_open_production).parameters["max_pending"].default == 2
