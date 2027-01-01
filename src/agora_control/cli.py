@@ -55,17 +55,30 @@ def _print_json(data: object) -> None:
 
 def _verification_block(contract: PRTaskContract, verification_kind: str, ledger: Path | None) -> dict[str, object]:
     """Advisory verification block of `loop plan`; raises ValueError on an unusable ledger or repository."""
-    pending_reviews = 0
+    lots = None
+    orphans: int | None = None
     if ledger is not None:
-        pending_reviews = pending(lots_from_events(load_ledger(ledger)).lots, contract.repo)
+        loaded = lots_from_events(load_ledger(ledger))
+        if loaded.malformed_requests:  # such a request may hide a waiting lot: the queue would look emptier than it is
+            raise ValueError(f"the ledger holds {loaded.malformed_requests} malformed review request(s): the queue cannot be counted")
+        lots, orphans = loaded.lots, loaded.orphan_verdicts
     block: dict[str, object] = {
         "verification_kind": verification_kind,
         "levels_required": list(VERIFICATION_LEVELS[verification_kind]),
         "review_ledger": str(ledger) if ledger is not None else None,
-        "pending_reviews": pending_reviews,
-        "queued": pending_reviews >= DEFAULT_MAX_PENDING_REVIEWS,
+        "ledger_orphan_verdicts": orphans,
+        "pending_reviews": 0,
+        "queued": False,
         "pairing": None,
     }
+    pending_reviews = 0
+    if lots is not None:
+        try:
+            pending_reviews = pending(lots, contract.repo)
+        except ValueError as exc:  # the contract's repo is not a repository name: advisory, not a ledger error
+            block.update(pending_reviews=None, queued=None, pending_error=str(exc))
+            return block
+        block.update(pending_reviews=pending_reviews, queued=pending_reviews >= DEFAULT_MAX_PENDING_REVIEWS)
     if contract.task_type is not None and contract.review_dir is not None:
         card = TaskCard(contract.task_type, verification_kind, contract.repo, contract.review_dir)
         try:

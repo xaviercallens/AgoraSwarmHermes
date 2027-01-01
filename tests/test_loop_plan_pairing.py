@@ -153,6 +153,7 @@ def test_kind_alone_gives_levels_and_no_pairing(plan, kind):
         "verification_kind": kind,
         "levels_required": list(VERIFICATION_LEVELS[kind]),
         "review_ledger": None,
+        "ledger_orphan_verdicts": None,
         "pending_reviews": 0,
         "queued": False,
         "pairing": None,
@@ -229,7 +230,7 @@ def test_queue_is_shown_even_without_a_pairing(plan):
     assert out["verification"]["queued"] is True and out["verification"]["pairing"] is None
 
 
-def test_final_audit_is_not_queued_by_a_full_queue_and_needs_the_producer_family(plan):
+def test_final_audit_needs_the_producer_family_so_it_has_no_pairing_only_the_queue_count(plan):
     ledger = request("a", 1) + "\n" + request("b", 2) + "\n"
     code, out = plan(body("  verification_kind: review\n  task_type: final_audit\n  review_dir: r\n"), ledger=ledger)
     assert code == 0
@@ -261,9 +262,16 @@ def test_a_repository_name_the_pairing_refuses_is_reported_without_a_ledger(plan
     assert code == 0 and out["verification"]["pairing"] is None and out["verification"]["pairing_error"]
 
 
-def test_a_bad_repository_name_with_a_ledger_is_exit_2(plan):
-    code, out = plan(body(CARD).replace("owner/repo", "a b"), ledger=request("a", 1) + "\n")
-    assert code == 2 and out["accepted"] is False and "repo" in out["reason"]
+@pytest.mark.parametrize("extra", [CARD, "  verification_kind: review\n"])
+def test_a_repository_name_the_ledger_cannot_count_is_reported_and_keeps_the_exit_code(plan, extra):
+    text = body(extra).replace("owner/repo", "a b")
+    baseline_code, baseline = plan(text)
+    code, out = plan(text, ledger=request("a", 1, "owner/repo") + "\n")  # a perfectly good ledger
+    assert code == baseline_code == 0 and out["plan"] == baseline["plan"]
+    block = out["verification"]
+    assert block["pending_reviews"] is None and block["queued"] is None and block["pairing"] is None
+    assert "repo" in block["pending_error"] and block["ledger_orphan_verdicts"] == 0
+    assert "pending_error" not in baseline["verification"]
 
 
 def test_a_rejected_plan_keeps_exit_1_and_still_carries_the_advisory_block(plan):
@@ -325,6 +333,40 @@ def test_a_ledger_error_wins_over_a_rejected_plan(plan):
 def test_control_a_good_ledger_is_not_an_error(plan):
     code, out = plan(body(CARD), ledger=request("a", 1) + "\n")
     assert code == 0 and "reason" not in out
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"kind": "review_request", "utc": "2027-13-01T00:00:00Z", "data": {"repo": "owner/repo", "lot_id": "a"}}',
+        '{"kind": "review_request", "utc": "2027-01-01T00:00:00Z", "data": {"lot_id": "a"}}',
+        '{"kind": "review_request", "utc": "2027-01-01T00:00:00Z"}',
+        '{"kind": "Review_Request", "utc": "2027-01-01T00:00:00Z", "data": {"repo": "owner/repo", "lot_id": "a"}}',
+        '{"kind": " review_request", "utc": "2027-01-01T00:00:00Z", "data": {"repo": "owner/repo", "lot_id": "a"}}',
+        '{"utc": "2027-01-01T00:00:00Z", "data": {"repo": "owner/repo", "lot_id": "a"}}',
+    ],
+)
+def test_a_valid_json_line_that_is_a_broken_request_is_exit_2_not_an_emptier_queue(plan, line):
+    code, out = plan(body(CARD), ledger=request("a", 1) + "\n" + line + "\n")
+    assert code == 2 and out["accepted"] is False
+    assert out["reason"].startswith("invalid review ledger: ") and "malformed review request" in out["reason"]
+
+
+def test_orphan_verdicts_are_counted_in_the_block_like_ladder_capacity_does(plan):
+    code, out = plan(body(CARD), ledger=verdict("ghost", 1) + "\n" + request("a", 2) + "\n")
+    assert code == 0
+    assert out["verification"]["ledger_orphan_verdicts"] == 1 and out["verification"]["pending_reviews"] == 1
+
+
+def test_control_other_kinds_are_ignored_not_malformed(plan):
+    note = '{"kind": "note", "utc": "not a date", "data": 1}'
+    code, out = plan(body(CARD), ledger=note + "\n" + request("a", 1) + "\n")
+    assert code == 0 and out["verification"]["pending_reviews"] == 1 and out["verification"]["ledger_orphan_verdicts"] == 0
+
+
+def test_without_a_ledger_the_orphan_count_is_null(plan):
+    _, out = plan(body(CARD))
+    assert out["verification"]["ledger_orphan_verdicts"] is None
 
 
 # --- the contract through the command ---------------------------------------------------------------------
