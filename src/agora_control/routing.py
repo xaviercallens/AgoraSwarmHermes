@@ -22,6 +22,26 @@ VERIFICATION_LEVELS: dict[str, tuple[int, ...]] = {
     "human": (3, 4),
 }
 DEFAULT_MAX_PENDING_REVIEWS = 2
+# Types of task a task card can name (also exported as ladder.pairing.TASK_TYPES).
+TASK_TYPES: tuple[str, ...] = (
+    "recompute",
+    "code_with_tests",
+    "lean_proof",
+    "literature",
+    "specification",
+    "hand_proof",
+    "final_audit",
+)
+# Specialist chosen from the task card; None means no local specialist exists: the task goes straight to the frontier.
+TASK_TYPE_SPECIALISTS: dict[str, str | None] = {
+    "lean_proof": "lean4_prover_p0",
+    "code_with_tests": "gwaya_gwen_coder",
+    "literature": "wiki_summarizer_local",
+    "recompute": "gwaya_gwen_coder",
+    "specification": None,
+    "hand_proof": None,
+    "final_audit": None,
+}
 
 
 @dataclass(frozen=True)
@@ -283,21 +303,35 @@ def route_task(
     pending_reviews: int = 0,
     max_pending_reviews: int = DEFAULT_MAX_PENDING_REVIEWS,
     allow_abstain: bool = False,
+    task_type: str | None = None,
 ) -> RouteDecision:
     """Route a task with >=40% local open-weight priority, Lesson I4 split, and TSV-M rule.
 
     With ``allow_abstain=True`` a prompt that matches no specialist abstains, even at high epistemic risk.
     ``prefer_frontier_family`` must be exactly ``"anthropic"`` or ``"google"`` and ``allow_abstain`` a real
     ``bool``; anything else is a ``ValueError``, whatever the risk level.
+
+    With ``task_type`` (one of ``TASK_TYPES``, otherwise ``ValueError``) the specialist comes from the task card
+    (``TASK_TYPE_SPECIALISTS``) and the prompt keywords are not read; ``specification``, ``hand_proof`` and
+    ``final_audit`` have no local specialist and go straight to the frontier, whatever ``epistemic_risk`` says.
+    ``allow_abstain`` only applies when no ``task_type`` is given. Without ``task_type`` nothing changes.
     """
     _require_family(prefer_frontier_family, "prefer_frontier_family", _FRONTIER_FAMILIES)
     if type(allow_abstain) is not bool:
         raise ValueError(f"allow_abstain must be True or False: got {allow_abstain!r}")
-    matches = _match_specialists(prompt)
+    if task_type is not None and (type(task_type) is not str or task_type not in TASK_TYPES):
+        raise ValueError(f"task_type must be None or one of {list(TASK_TYPES)}: got {task_type!r}")
+    # A task card names the specialist itself; the keywords are only the fallback when there is no card.
+    card_specialist = TASK_TYPE_SPECIALISTS[task_type] if task_type is not None else None
+    matches = [] if task_type is not None else _match_specialists(prompt)
 
     # Lesson I4 explicit disambiguation for security patching vs CVE triage
     lower = (prompt or "").lower()
-    if matches:
+    if card_specialist is not None:
+        spec: SpecialistProfile | None = SPECIALIST_CATALOG[card_specialist]
+    elif task_type is not None:
+        spec = None  # no local specialist for this type of task
+    elif matches:
         top_id = matches[0][0]
         if top_id in ("seclm_reviewer_p0", "seclm_asan_patcher_p0"):
             if any(tok in lower for tok in ("patch", "fix ", "asan", "ubsan", "buffer overflow")):
@@ -308,8 +342,8 @@ def route_task(
     else:
         spec = SPECIALIST_CATALOG["gwaya_gwen_coder"]
 
-    # Abstention comes first: an unmatched prompt names no model, whatever its risk.
-    if allow_abstain and not matches:
+    # Abstention comes first: an unmatched prompt names no model, whatever its risk. A task card is never unmatched.
+    if allow_abstain and task_type is None and not matches:
         ver_family, _ = pick_cross_family_advisor("local_open_weight")
         decision = RouteDecision(
             execution_tier="local_open_weight",
@@ -326,22 +360,26 @@ def route_task(
             abstained=True,
         )
     # High-risk strategic conjecture/architecture goes directly to frontier UNLESS local ratio is critically starved
-    elif epistemic_risk == "high":
+    elif epistemic_risk == "high" or spec is None:
         prod_family = prefer_frontier_family
         prod_model = "claude-ultra" if prod_family == "anthropic" else "gemini-ultra"
         ver_family, ver_model = pick_cross_family_advisor(prod_family)
         decision = RouteDecision(
             execution_tier="frontier_subscription",
             primary_model=prod_model,
-            adapter_id=spec.adapter_id,
-            domain=spec.domain,
-            sub_role=spec.sub_role,
+            adapter_id=spec.adapter_id if spec is not None else "",
+            domain=spec.domain if spec is not None else "",
+            sub_role=spec.sub_role if spec is not None else "",
             producer_family=prod_family,
             verifier_advisor_model=ver_model,
             verifier_family=ver_family,
             fusion_mode="frontier_direct",
             max_local_repair_turns=0,
-            rationale="High epistemic risk (strategy/conjecture/manuscript): routed directly to frontier with mandatory cross-family Elenchus advisor.",
+            rationale=(
+                "High epistemic risk (strategy/conjecture/manuscript): routed directly to frontier with mandatory cross-family Elenchus advisor."
+                if epistemic_risk == "high"
+                else f"Task type {task_type} has no local specialist: routed directly to frontier with mandatory cross-family Elenchus advisor."
+            ),
         )
     else:
         distinct_domains = {SPECIALIST_CATALOG[aid].domain for aid, _ in matches}
@@ -361,6 +399,17 @@ def route_task(
             rationale=(
                 f"Local-first maieutics (target >= {int(target_local_ratio * 100)}%) via {spec.adapter_id} "
                 f"({spec.openrouter_model}); mode={fusion_mode}; 3-turn oracle repair before frontier escalation."
+            ),
+        )
+
+    if task_type is not None:
+        decision = replace(
+            decision,
+            rationale=decision.rationale
+            + (
+                f" Specialist taken from the task card (task_type={task_type}): {spec.adapter_id}."
+                if spec is not None
+                else f" Task card (task_type={task_type}) names no local specialist."
             ),
         )
 

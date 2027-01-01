@@ -13,15 +13,8 @@ from pathlib import PurePosixPath
 from agora_control.ladder._validate import require_repo
 from agora_control.routing import DEFAULT_MAX_PENDING_REVIEWS, VERIFICATION_LEVELS, check_review_counts
 
-TASK_TYPES: tuple[str, ...] = (
-    "recompute",
-    "code_with_tests",
-    "lean_proof",
-    "literature",
-    "specification",
-    "hand_proof",
-    "final_audit",
-)
+# Defined in routing, which this module imports (the reverse would be an import cycle); re-exported here.
+from agora_control.routing import TASK_TYPES as TASK_TYPES
 
 # Family of every producer and verifier this module can name.
 AGENT_FAMILIES: dict[str, str] = {
