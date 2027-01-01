@@ -229,8 +229,24 @@ def check_review_counts(pending_reviews: int, max_pending_reviews: int) -> None:
             raise ValueError(f"pending_reviews and max_pending_reviews must be integers >= 0: got {value!r}")
 
 
+# Exact spellings: "Anthropic", "claude" or " google" are refused, never normalised, because a silent
+# guess could pair a producer with a verifier of its own family.
+_FRONTIER_FAMILIES = ("anthropic", "google")
+_LOCAL_FAMILY = "local_open_weight"
+
+
+def _require_family(value: object, name: str, allowed: tuple[str, ...]) -> str:
+    if type(value) is not str or value not in allowed:
+        raise ValueError(f"{name} must be exactly one of {list(allowed)}: got {value!r}")
+    return value
+
+
 def pick_cross_family_advisor(producer_family: str) -> tuple[FrontierFamily, str]:
-    """Enforce Producer != Verifier: Anthropic producers are audited by Gemini Ultra and vice versa."""
+    """Enforce Producer != Verifier: Anthropic producers are audited by Gemini Ultra and vice versa.
+
+    Only ``"anthropic"``, ``"google"`` and ``"local_open_weight"`` are accepted; anything else is a ``ValueError``.
+    """
+    _require_family(producer_family, "producer_family", (*_FRONTIER_FAMILIES, _LOCAL_FAMILY))
     if producer_family == "anthropic":
         return "google", "gemini-ultra"
     if producer_family == "google":
@@ -271,7 +287,12 @@ def route_task(
     """Route a task with >=40% local open-weight priority, Lesson I4 split, and TSV-M rule.
 
     With ``allow_abstain=True`` a prompt that matches no specialist abstains, even at high epistemic risk.
+    ``prefer_frontier_family`` must be exactly ``"anthropic"`` or ``"google"`` and ``allow_abstain`` a real
+    ``bool``; anything else is a ``ValueError``, whatever the risk level.
     """
+    _require_family(prefer_frontier_family, "prefer_frontier_family", _FRONTIER_FAMILIES)
+    if type(allow_abstain) is not bool:
+        raise ValueError(f"allow_abstain must be True or False: got {allow_abstain!r}")
     matches = _match_specialists(prompt)
 
     # Lesson I4 explicit disambiguation for security patching vs CVE triage

@@ -83,3 +83,53 @@ def test_route_task_refuses_bad_counts(name, value):
 def test_allow_abstain_is_keyword_only():
     with pytest.raises(TypeError):
         route_task(NO_MATCH, True)  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------- exact family names and a real bool (D2, D8)
+
+from agora_control.routing import pick_cross_family_advisor  # noqa: E402
+
+WRONG_FAMILIES = ["Anthropic", "claude", "GOOGLE", " google", "google\n", "gemini", "", "local_open_weight", None, 1, b"google", ["google"]]
+
+
+@pytest.mark.parametrize("family", WRONG_FAMILIES)
+@pytest.mark.parametrize("risk", ["low", "medium", "high"])
+def test_prefer_frontier_family_must_be_exact_at_every_risk_level(family, risk):
+    telemetry = RoutingTelemetry()
+    with pytest.raises(ValueError, match="prefer_frontier_family"):
+        route_task(MATCH, epistemic_risk=risk, prefer_frontier_family=family, telemetry=telemetry)
+    assert telemetry.total_calls == 0  # nothing is counted for a refused call
+
+
+@pytest.mark.parametrize(
+    ("family", "model", "verifier"),
+    [("anthropic", "claude-ultra", "google"), ("google", "gemini-ultra", "anthropic")],
+)
+def test_a_valid_frontier_family_keeps_its_route_and_its_opposite_verifier(family, model, verifier):
+    decision = route_task(MATCH, epistemic_risk="high", prefer_frontier_family=family)
+    assert (decision.primary_model, decision.producer_family, decision.verifier_family) == (model, family, verifier)
+
+
+@pytest.mark.parametrize("family", ["Anthropic", "claude", "GOOGLE", "", " anthropic", None, 1, ("google",)])
+def test_the_advisor_is_picked_only_for_an_exact_family(family):
+    with pytest.raises(ValueError, match="producer_family"):
+        pick_cross_family_advisor(family)
+
+
+def test_the_advisor_keeps_its_three_accepted_families():
+    assert pick_cross_family_advisor("anthropic") == ("google", "gemini-ultra")
+    assert pick_cross_family_advisor("google") == ("anthropic", "claude-ultra")
+    assert pick_cross_family_advisor("local_open_weight") == ("anthropic", "claude-ultra")
+
+
+@pytest.mark.parametrize("value", [1, 0, "True", "yes", None, [], 1.0, (True,)])
+def test_allow_abstain_must_be_a_real_bool(value):
+    telemetry = RoutingTelemetry()
+    with pytest.raises(ValueError, match="allow_abstain"):
+        route_task(NO_MATCH, allow_abstain=value, telemetry=telemetry)
+    assert telemetry.total_calls == 0
+
+
+def test_allow_abstain_true_and_false_keep_their_behaviour():
+    assert route_task(NO_MATCH, allow_abstain=True).abstained is True
+    assert route_task(NO_MATCH, allow_abstain=False).abstained is False
