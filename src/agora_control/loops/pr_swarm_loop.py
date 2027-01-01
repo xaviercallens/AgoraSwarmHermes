@@ -170,7 +170,12 @@ def plan_pr_dispatch(
             requires_human_merge=True,
         )
 
-    for rel_path in contract.touched_paths:
+    guarded = list(contract.touched_paths)
+    if contract.review_dir is not None:
+        # The verifier writes there, so the firewall covers it too. Normalised first: the firewall sees
+        # `agora-wiki\\raw` as `agora-wiki//raw` and would miss the marker.
+        guarded.append(check_review_dir(contract.review_dir))
+    for rel_path in guarded:
         blocked, msg = is_protected_path(rel_path)
         if blocked:
             return DispatchPlan(

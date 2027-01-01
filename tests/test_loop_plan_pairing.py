@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 import inspect
 import json
 from pathlib import Path
@@ -11,8 +11,9 @@ import pytest
 
 from agora_control import cli
 from agora_control.cli import main as cli_main
+from agora_control.goals import load_goal_register
 from agora_control.ladder.pairing import TASK_TYPES
-from agora_control.loops.pr_swarm_loop import PRTaskContract, parse_pr_task_contract
+from agora_control.loops.pr_swarm_loop import PRTaskContract, parse_pr_task_contract, plan_pr_dispatch
 from agora_control.routing import VERIFICATION_LEVELS
 
 BASE = "agora_task:\n  id: T1\n  goal_id: G6\n  repo: owner/repo\n"
@@ -452,3 +453,31 @@ def test_a_misspelt_optional_field_is_refused_and_the_right_name_given(plan, wro
 def test_control_other_unknown_keys_are_still_accepted(plan):
     code, out = plan(body("  t4_job: nightly\n  Task-Type: x\n  task_types: y\n"))
     assert code == 0 and out["plan"]["accepted"] is True
+
+
+# --- the path firewall also covers review_dir (Rule R-82) --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["agora-wiki/raw", "agora-wiki/raw/x", ".claude/settings.json", "corpus/manifest.json", "agora-wiki//raw", "'agora-wiki\\\\\\\\raw'", "'agora-wiki\\raw'"],
+)
+def test_a_protected_review_dir_rejects_the_plan(plan, value):
+    code, out = plan(body(f"  verification_kind: review\n  review_dir: {value}\n"))
+    assert code == 1 and out["plan"]["accepted"] is False
+    assert "Rule R-82" in out["plan"]["reason"] and out["plan"]["command_preview"] == ""
+    assert out["plan"]["worktree_dir"] is None and out["plan"]["requires_human_merge"] is True
+
+
+def test_control_an_ordinary_review_dir_is_accepted(plan):
+    code, out = plan(body("  verification_kind: review\n  review_dir: reviews/t1\n  touched_paths: [docs/a.md]\n"))
+    assert code == 0 and out["plan"]["accepted"] is True
+
+
+@pytest.mark.parametrize("value", [3, b"reviews", "", "/abs"])
+def test_a_bad_review_dir_of_a_hand_built_contract_is_a_value_error(value, tmp_path):
+    contract = replace(parse_pr_task_contract(body()), review_dir=value)
+    reg, errs = load_goal_register(REPO_ROOT / "goals" / "goals.yaml")
+    assert not errs
+    with pytest.raises(ValueError, match="review_dir"):
+        plan_pr_dispatch(contract, goal_register=reg, worktrees_root=tmp_path)
