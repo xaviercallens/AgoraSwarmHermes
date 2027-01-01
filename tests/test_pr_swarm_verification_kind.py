@@ -22,7 +22,7 @@ def body(extra: str = "") -> str:
 def test_absent_field_changes_nothing():
     contract = parse_pr_task_contract(body())
     assert contract.verification_kind is None
-    legacy = {key: value for key, value in asdict(contract).items() if key != "verification_kind"}
+    legacy = {key: value for key, value in asdict(contract).items() if key not in ("verification_kind", "task_type", "review_dir")}
     assert legacy == {
         "task_id": "T1", "goal_id": "G6", "repo": "owner/repo", "domain": "general_code",
         "target_epistemic_tier": "X", "execution_mode": "single_harness", "preferred_harness": "auto",

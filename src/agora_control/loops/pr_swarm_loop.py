@@ -12,6 +12,7 @@ import yaml
 from agora_control.config import is_protected_path
 from agora_control.goals import GoalRegister
 from agora_control.ladder._validate import require_path
+from agora_control.ladder.pairing import TASK_TYPES, check_review_dir
 from agora_control.routing import VERIFICATION_LEVELS
 
 
@@ -38,6 +39,9 @@ class PRTaskContract:
     touched_paths: tuple[str, ...]
     auto_merge_eligible: bool
     verification_kind: str | None = None
+    # Both optional, and only with a verification_kind: together they let `agora-ctl loop plan` name the pairing.
+    task_type: str | None = None
+    review_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,19 @@ def parse_pr_task_contract(markdown_body: str) -> PRTaskContract:
             raise ValueError(
                 f"Unsupported verification_kind {verification_kind!r} (allowed: {', '.join(VERIFICATION_LEVELS)})"
             )
+    task_type = None
+    if "task_type" in task:
+        task_type = task["task_type"]
+        if not isinstance(task_type, str) or task_type not in TASK_TYPES:
+            raise ValueError(f"Unsupported task_type {task_type!r} (allowed: {', '.join(TASK_TYPES)})")
+    review_dir = None
+    if "review_dir" in task:
+        review_dir = task["review_dir"]
+        if not isinstance(review_dir, str) or not review_dir.strip():
+            raise ValueError(f"review_dir must be a non-empty string, got {review_dir!r}")
+        check_review_dir(review_dir)  # the rule of the pairing; the value itself is kept as written
+    if (task_type is not None or review_dir is not None) and verification_kind is None:
+        raise ValueError("task_type and review_dir need verification_kind: a pairing needs all of them")
     # A list: a bare string would be read one character at a time and slip past the path firewall.
     touched_paths = task.get("touched_paths", [])
     if not isinstance(touched_paths, list):
@@ -88,6 +105,8 @@ def parse_pr_task_contract(markdown_body: str) -> PRTaskContract:
         touched_paths=tuple(str(p) for p in touched_paths),
         auto_merge_eligible=bool(task.get("auto_merge_eligible", False)),
         verification_kind=verification_kind,
+        task_type=task_type,
+        review_dir=review_dir,
     )
 
 

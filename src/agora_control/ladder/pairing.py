@@ -103,7 +103,7 @@ def check_families(producers: tuple[str, ...], verifier_family: str, audited_fam
         raise ValueError(f"producer and verifier share the family {verifier_family!r}")
 
 
-def _check_review_dir(directory: str) -> str:
+def check_review_dir(directory: str) -> str:
     """Return the normalised POSIX form of a directory inside the repository, or refuse."""
     path = PurePosixPath(directory.replace("\\", "/"))
     bad_part = any(
@@ -118,6 +118,9 @@ def _check_review_dir(directory: str) -> str:
     if path.is_absolute() or not path.parts or bad_part:
         raise ValueError(f"review_dir must be a relative directory inside the repository: {directory!r}")
     return path.as_posix()
+
+
+_check_review_dir = check_review_dir  # the former private name
 
 
 def _check_card(card: TaskCard) -> str:
