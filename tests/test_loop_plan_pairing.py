@@ -503,3 +503,17 @@ def test_a_bad_review_dir_of_a_hand_built_contract_is_a_value_error(value, tmp_p
     assert not errs
     with pytest.raises(ValueError, match="review_dir"):
         plan_pr_dispatch(contract, goal_register=reg, worktrees_root=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "value", ["!!timestamp foo", "!!bool foo", "!!int ''", "!!float ''", "[" * 5000], ids=["timestamp", "bool", "int", "float", "deep"]
+)
+def test_a_scalar_or_nesting_the_loader_crashes_on_is_a_value_error_too(plan, value):
+    with pytest.raises(ValueError, match="invalid YAML"):
+        parse_pr_task_contract(body(f"  domain: {value}\n"))
+    code, out = plan(body(f"  domain: {value}\n"))
+    assert code == 2 and "invalid YAML" in out["reason"]
+
+
+def test_control_a_well_formed_tagged_scalar_still_parses():
+    assert parse_pr_task_contract(body("  domain: !!str 12\n  auto_merge_eligible: !!bool true\n")).domain == "12"

@@ -90,7 +90,8 @@ def parse_pr_task_contract(markdown_body: str) -> PRTaskContract:
     raw_yaml = m.group(1) if m else markdown_body
     try:
         parsed: Any = yaml.load(raw_yaml, Loader=_UniqueKeyLoader)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, AttributeError, IndexError, KeyError, TypeError, RecursionError) as exc:
+        # PyYAML leaks plain Python errors on a badly tagged scalar (`!!bool foo`) or a very deep nesting.
         raise ValueError(f"invalid YAML in the PR body: {exc}") from exc
     if not isinstance(parsed, dict) or "agora_task" not in parsed:
         raise ValueError("PR body does not contain a valid 'agora_task:' YAML contract")
