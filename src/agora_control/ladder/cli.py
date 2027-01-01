@@ -142,17 +142,23 @@ def _canary_reveal(args: argparse.Namespace) -> int:
 def _canary_status(args: argparse.Namespace) -> int:
     with open(args.ledger, "rb"):
         pass
+    if args.verifier is None and (args.min_found is not None or args.window is not None):
+        raise ValueError("--min-found and --window need --verifier")
     rates = canary.detection_rates(args.ledger)
     payload: dict[str, Any] = {"rates": rates}
     if args.verifier is not None:
-        alone = canary.may_review_alone(args.ledger, args.verifier, args.min_found, args.window)
+        min_found = 2 if args.min_found is None else args.min_found
+        window = 5 if args.window is None else args.window
+        alone = canary.may_review_alone(args.ledger, args.verifier, min_found, window)
         payload.update(
             {
                 "verifier": args.verifier,
+                # 0 for a verifier the ledger has never closed a lot for, a mistyped name included
+                "closed": rates.get(args.verifier, {}).get("closed", 0),
                 "may_review_alone": alone.allowed,
                 "reason": alone.reason,
-                "min_found": args.min_found,
-                "window": args.window,
+                "min_found": min_found,
+                "window": window,
             }
         )
         _emit(payload)
@@ -164,8 +170,14 @@ def _canary_status(args: argparse.Namespace) -> int:
 def _capacity(args: argparse.Namespace) -> int:
     ledger = review_capacity.lots_from_events(review_capacity.load_ledger(args.ledger))
     may_open = review_capacity.can_open_production(ledger.lots, args.repo, args.max_pending)
-    now_utc = _now_utc() if args.now_utc is None else args.now_utc
-    overdue = review_capacity.queue_overdue(ledger.lots, args.repo, now_utc, args.max_pending, args.max_days)
+    # Only on request: queue_overdue refuses an event dated after now, and a clock skew between two
+    # machines must not hide the capacity answer.
+    overdue: bool | None = None
+    max_days: int | None = args.max_days
+    if args.now_utc is not None or max_days is not None:
+        now_utc = _now_utc() if args.now_utc is None else args.now_utc
+        max_days = 7 if max_days is None else max_days
+        overdue = review_capacity.queue_overdue(ledger.lots, args.repo, now_utc, args.max_pending, max_days)
     _emit(
         {
             "repo": args.repo,
@@ -173,7 +185,7 @@ def _capacity(args: argparse.Namespace) -> int:
             "max_pending": args.max_pending,
             "may_open_production": may_open,
             "overdue": overdue,
-            "max_days": args.max_days,
+            "max_days": max_days,
             "orphan_verdicts": ledger.orphan_verdicts,
             "malformed_requests": ledger.malformed_requests,
         }
@@ -254,15 +266,15 @@ def register(subparsers: Any) -> argparse.ArgumentParser:
     p = command("canary-status", _canary_status, "Show canary detection rates and check if a verifier may review alone")
     p.add_argument("--ledger", required=True)
     p.add_argument("--verifier", help="check may_review_alone for this verifier; exit 1 when below threshold")
-    p.add_argument("--min-found", type=int, default=2)
-    p.add_argument("--window", type=int, default=5)
+    p.add_argument("--min-found", type=int, help="canaries to find in the window (default: 2; needs --verifier)")
+    p.add_argument("--window", type=int, help="last closed lots looked at (default: 5; needs --verifier)")
 
     p = command("capacity", _capacity, "Count the lots waiting for review; exit 1 when no production lot may open")
     p.add_argument("--ledger", required=True)
     p.add_argument("--repo", required=True)
     p.add_argument("--max-pending", type=int, default=2)
-    p.add_argument("--now-utc", help="reference timestamp for overdue check (default: now)")
-    p.add_argument("--max-days", type=int, default=7)
+    p.add_argument("--now-utc", help="compute 'overdue' at this time (default: now when --max-days is given)")
+    p.add_argument("--max-days", type=int, help="compute 'overdue' with this age limit (default: 7 when --now-utc is given)")
 
     p = command("scoreboard", _scoreboard, "Summarise the result rows")
     p.add_argument("--rows", required=True)

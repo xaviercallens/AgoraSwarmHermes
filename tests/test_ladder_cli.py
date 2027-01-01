@@ -576,7 +576,7 @@ def test_capacity_open(tmp_path, capsys):
     assert code == 0
     assert payload == {
         "repo": "owner/repo", "pending": 1, "max_pending": 2, "may_open_production": True,
-        "overdue": False, "max_days": 7, "orphan_verdicts": 0, "malformed_requests": 0,
+        "overdue": None, "max_days": None, "orphan_verdicts": 0, "malformed_requests": 0,
     }
 
 
@@ -597,6 +597,31 @@ def test_capacity_overdue(tmp_path, capsys):
         "--now-utc", "2026-12-11T00:00:00Z", "--max-days", 7,
     )
     assert (code, payload["may_open_production"], payload["overdue"]) == (1, False, True)
+    # each flag alone asks for the check, with the default of the other
+    code, payload, _ = ladder_json(
+        capsys, "capacity", "--ledger", ledger, "--repo", "owner/repo", "--now-utc", "2026-12-11T00:00:00Z"
+    )
+    assert (code, payload["overdue"], payload["max_days"]) == (1, True, 7)
+    code, payload, _ = ladder_json(capsys, "capacity", "--ledger", ledger, "--repo", "owner/repo", "--max-days", 1)
+    assert (code, payload["overdue"], payload["max_days"]) == (1, True, 1)
+    # the cap is the caller's: with three lots allowed, nothing is in excess
+    code, payload, _ = ladder_json(
+        capsys, "capacity", "--ledger", ledger, "--repo", "owner/repo", "--max-pending", 3,
+        "--now-utc", "2026-12-11T00:00:00Z",
+    )
+    assert (code, payload["overdue"]) == (1, False)
+
+
+@pytest.mark.parametrize("kinds", [("review_request",), ("review_request", "review_verdict")])
+def test_capacity_still_answers_when_an_event_is_dated_in_the_future(tmp_path, capsys, kinds):
+    times = ["2026-12-01T00:00:00Z", "2999-01-01T00:00:00Z"][-len(kinds):]
+    ledger = write_events(
+        tmp_path / "events.jsonl",
+        [{"kind": k, "utc": t, "data": {"repo": "owner/repo", "lot_id": "l1"}} for k, t in zip(kinds, times)],
+    )
+    code, payload, _ = ladder_json(capsys, "capacity", "--ledger", ledger, "--repo", "owner/repo")
+    assert (code, payload["may_open_production"], payload["overdue"]) == (0, True, None)
+    invalid(capsys, "capacity", "--ledger", ledger, "--repo", "owner/repo", "--max-days", 7)
 
 
 def test_capacity_full_queue_is_exit_1(tmp_path, capsys):
@@ -652,8 +677,12 @@ def test_canary_status_rates_and_may_review_alone(tmp_path, capsys):
     code, payload, _ = ladder_json(capsys, "canary-status", "--ledger", ledger, "--verifier", "agy", "--min-found", 1, "--window", 5)
     assert (code, payload["may_review_alone"]) == (0, True)
 
+    # only lot-1 was found, so a window of the last 4 lots holds no canary found
+    code, payload, _ = ladder_json(capsys, "canary-status", "--ledger", ledger, "--verifier", "agy", "--min-found", 1, "--window", 4)
+    assert (code, payload["may_review_alone"], payload["window"], payload["closed"]) == (1, False, 4, 5)
+
     code, payload, _ = ladder_json(capsys, "canary-status", "--ledger", ledger, "--verifier", "claude")
-    assert (code, payload["may_review_alone"], payload["reason"]) == (0, True, "not enough lots")
+    assert (code, payload["may_review_alone"], payload["reason"], payload["closed"]) == (0, True, "not enough lots", 0)
 
 
 def test_canary_status_invalid_inputs_are_exit_2(tmp_path, capsys):
@@ -665,6 +694,8 @@ def test_canary_status_invalid_inputs_are_exit_2(tmp_path, capsys):
     seal(capsys, *plant_args(ledger))
     invalid(capsys, "canary-status", "--ledger", ledger, "--verifier", "agy", "--min-found", 6, "--window", 5)
     invalid(capsys, "canary-status", "--ledger", ledger, "--verifier", "agy", "--min-found", 0, "--window", 5)
+    invalid(capsys, "canary-status", "--ledger", ledger, "--min-found", 2)
+    invalid(capsys, "canary-status", "--ledger", ledger, "--window", 5)
 
 
 # ---------------------------------------------------------------- scoreboard
