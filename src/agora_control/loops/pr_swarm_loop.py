@@ -11,6 +11,7 @@ import yaml
 
 from agora_control.config import is_protected_path
 from agora_control.goals import GoalRegister
+from agora_control.ladder._validate import require_path
 from agora_control.routing import VERIFICATION_LEVELS
 
 
@@ -52,12 +53,16 @@ class DispatchPlan:
 
 def parse_pr_task_contract(markdown_body: str) -> PRTaskContract:
     """Extract and validate an `agora_task` YAML block from a PR/Issue description."""
+    if not isinstance(markdown_body, str):
+        raise ValueError(f"the PR body must be a string, got {type(markdown_body).__name__}")
     m = _YAML_BLOCK_RE.search(markdown_body)
     raw_yaml = m.group(1) if m else markdown_body
     parsed: Any = yaml.safe_load(raw_yaml)
     if not isinstance(parsed, dict) or "agora_task" not in parsed:
         raise ValueError("PR body does not contain a valid 'agora_task:' YAML contract")
     task = parsed["agora_task"]
+    if not isinstance(task, dict):
+        raise ValueError(f"'agora_task' must be a mapping, got {type(task).__name__}")
     mode = str(task.get("execution_mode", "single_harness"))
     if mode not in ("single_harness", "cas_factory", "cs_interactive", "xdeer_research"):
         raise ValueError(f"Unsupported execution_mode '{mode}'")
@@ -68,6 +73,10 @@ def parse_pr_task_contract(markdown_body: str) -> PRTaskContract:
             raise ValueError(
                 f"Unsupported verification_kind {verification_kind!r} (allowed: {', '.join(VERIFICATION_LEVELS)})"
             )
+    # A list: a bare string would be read one character at a time and slip past the path firewall.
+    touched_paths = task.get("touched_paths", [])
+    if not isinstance(touched_paths, list):
+        raise ValueError(f"touched_paths must be a list of paths, got {type(touched_paths).__name__}")
     return PRTaskContract(
         task_id=str(task["id"]),
         goal_id=str(task.get("goal_id", "")),
@@ -76,7 +85,7 @@ def parse_pr_task_contract(markdown_body: str) -> PRTaskContract:
         target_epistemic_tier=str(task.get("target_epistemic_tier", "X")),
         execution_mode=mode,  # type: ignore[arg-type]
         preferred_harness=str(task.get("preferred_harness", "auto")),
-        touched_paths=tuple(str(p) for p in task.get("touched_paths", [])),
+        touched_paths=tuple(str(p) for p in touched_paths),
         auto_merge_eligible=bool(task.get("auto_merge_eligible", False)),
         verification_kind=verification_kind,
     )
@@ -89,6 +98,17 @@ def plan_pr_dispatch(
     worktrees_root: Path,
 ) -> DispatchPlan:
     """Validate Goal Register membership, Path Firewall, and construct isolated Disk-2 worktree command."""
+    if not isinstance(contract, PRTaskContract):
+        raise ValueError(f"contract must be a PRTaskContract, got {type(contract).__name__}")
+    if not isinstance(goal_register, GoalRegister):
+        raise ValueError(f"goal_register must be a GoalRegister, got {type(goal_register).__name__}")
+    worktrees_root = require_path(worktrees_root, "worktrees_root")
+    if not isinstance(contract.touched_paths, (tuple, list)) or not all(
+        isinstance(path, str) for path in contract.touched_paths
+    ):
+        raise ValueError("contract.touched_paths must be a tuple or list of strings")
+    if not all(isinstance(field, str) for field in (contract.task_id, contract.goal_id, contract.repo)):
+        raise ValueError("contract.task_id, goal_id and repo must be strings")
     if not contract.goal_id or goal_register.get(contract.goal_id) is None:
         return DispatchPlan(
             accepted=False,
