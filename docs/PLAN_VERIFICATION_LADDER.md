@@ -93,6 +93,7 @@ Règles communes à tous les modules :
 - `overlay` remplace le contenu de fichiers dans l'archive seulement : c'est par là que l'erreur témoin entre, sans toucher la branche.
 - Archive déterministe : entrées triées, dates et propriétaires à zéro. Deux constructions donnent la même empreinte.
 - Manifeste rendu et écrit à côté : commit, empreinte de l'archive, empreinte de chaque fichier, motifs et nombre de fichiers exclus, `overlay_applied` (vrai ou faux, sans dire quel fichier).
+- Option `manifest_out` (`agora-ctl ladder pack --manifest-out CHEMIN`) : écrit le manifeste ailleurs qu'à côté de l'archive. Règle : le manifeste et le registre des erreurs témoins scellées restent chez l'orchestrateur, hors du dossier de travail du relecteur et hors de tout dossier où le relecteur peut lire le dépôt. Le manifeste donne le commit et l'empreinte de chaque fichier ; avec le dépôt, ces empreintes désignent le fichier superposé. `overlay_applied` et les empreintes ne doivent donc jamais être visibles du relecteur : on ne lui remet que l'archive.
 - `verify_blind_pack(tar_path, exclude_globs, forbidden_strings=())` relit l'archive et refuse tout membre exclu, absolu ou avec `..`.
 
 ### WP4 : `ladder/canary.py` (règle 8)
@@ -126,16 +127,19 @@ Règles communes à tous les modules :
 - `TaskCard` (gelé) : `task_type`, `verification_kind`, `repo`, `review_dir`. Types de tâche : `recompute`, `code_with_tests`, `lean_proof`, `literature`, `specification`, `hand_proof`, `final_audit`.
 - `plan_pair(card, pending_reviews, max_pending_reviews=2, producer_family_for_audit=None)` rend une `PairDecision` : cascade de producteurs, signal de montée, vérificateur, famille du vérificateur, dossier de relecture, `blind_pack_required`, `canary_required`, `queued`, motif.
 - Refus : type de vérification absent ou inconnu ; type de tâche inconnu ; `final_audit` sans famille du producteur.
-- File pleine : `queued` est vrai et aucun producteur n'est désigné.
+- File pleine : `queued` est vrai et aucun producteur n'est désigné. Exception : `final_audit` n'ouvre aucun travail de production, donc il n'est jamais mis en file (`queued` reste faux), file pleine ou non.
+- `repo` suit la règle de `review_capacity` : `nom` ou `propriétaire/nom`, sans composant `.` ou `..`, sans tiret en tête, sans chemin absolu ni caractère de contrôle. Une carte qui n'est pas un `TaskCard` est refusée avec `ValueError`.
 - Vérification exacte : cascade du moins cher au plus cher, montée sur le seul verdict du vérificateur exact. Lean : batterie de tactiques, modèle local, agy, Claude. Code avec tests : codeur local, agy, Claude. Le vérificateur est la machine ; aucun modèle juge n'accepte.
 - Sans vérification exacte : spécification et preuve à la main vont à Claude, relues par agy puis par un humain si `human` ; recalcul et littérature vont à agy, vérifiés par Claude.
 - `final_audit` : famille opposée au producteur.
 - Toute relecture de niveau 3 exige l'archive à l'aveugle et l'erreur témoin. Le producteur et le vérificateur ne sont jamais de la même famille : le module le vérifie avant de rendre sa décision.
+- `routing.route_task` refuse avec `ValueError` un `prefer_frontier_family` qui n'est pas exactement `"anthropic"` ou `"google"`, et un `allow_abstain` qui n'est pas un vrai booléen ; `pick_cross_family_advisor` n'accepte que `"anthropic"`, `"google"` et `"local_open_weight"`. Aucune normalisation : `"Anthropic"` ou `"claude"` sont refusés.
 - `routing.route_task(..., allow_abstain=False)` : avec `allow_abstain=True`, une invite qui ne correspond à aucun spécialiste rend une décision `abstained=True`, sans appel compté, au lieu de partir vers le codeur par défaut. Le comportement par défaut ne change pas.
 
 ### WP8 : commandes et contrat de PR
 
 - `agora-ctl ladder stamp | scope | pack | verify-pack | canary-seal | canary-reveal | capacity | scoreboard`, chacune en façade mince d'un module, avec les mêmes codes de sortie (0 accepté, 1 refusé, 2 entrée invalide).
+- Code 1 seulement pour un refus de la logique de vérification : archive qui contient un membre exclu ou une chaîne interdite, révélation qui n'ouvre pas l'engagement, lot inconnu, seconde issue, sel déjà révélé. Tout argument mal formé (glob vide, identifiant de lot, sel qui n'a pas 64 caractères hexadécimaux, horodatage non canonique) et tout fichier absent, illisible ou corrompu (dont le registre) donnent 2.
 - Bloc `agora_task` : champ `verification_kind` facultatif pour l'instant, validé quand il est présent. Le rendre obligatoire est une décision de Xav.
 - Entrée dans `CHANGELOG.md` et paragraphe dans `docs/AI_SESSIONS_AGORA_SWARM_GUIDE.md`.
 
