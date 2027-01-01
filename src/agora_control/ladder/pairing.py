@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from agora_control.ladder._validate import require_repo
+from agora_control.ladder._validate import require_repo, require_text
 from agora_control.routing import DEFAULT_MAX_PENDING_REVIEWS, VERIFICATION_LEVELS, check_review_counts
 
 # Defined in routing, which this module imports (the reverse would be an import cycle); re-exported here.
@@ -98,7 +98,8 @@ def check_families(producers: tuple[str, ...], verifier_family: str, audited_fam
 
 def check_review_dir(directory: str) -> str:
     """Return the normalised POSIX form of a directory inside the repository, or refuse."""
-    path = PurePosixPath(directory.replace("\\", "/"))
+    text = require_text(directory, "review_dir")  # a non-string or a hidden or filler character: ValueError
+    path = PurePosixPath(text.replace("\\", "/"))
     bad_part = any(
         part != part.strip()
         or not part.isprintable()
