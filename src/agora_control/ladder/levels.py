@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
-from agora_control.ladder._validate import require_name
+from agora_control.ladder._validate import require_name, require_text
 from agora_control.routing import VERIFICATION_LEVELS
 
 LEVEL_NAMES: dict[int, str] = {
@@ -39,10 +39,12 @@ _FAMILY_ALIASES = {
     "gemini": "google",
     "agy": "google",  # the Gemini command-line agent
 }
-# A name that mentions one of these must be exactly the family or its alias ('claude_opus' is refused).
-_RESERVED_NAMES = ("anthropic", "google", *(alias for alias in _FAMILY_ALIASES if alias != "agy"))
-# 'agy' is too short to be searched inside a word ('pedagogy'): it is reserved as a word, with a version.
-_AGY_WORD = re.compile(r"agy[0-9]*")
+# 'anthropic' and 'google' are refused anywhere inside a longer name ('anthropic_api').
+_RESERVED_SUBSTRINGS = ("anthropic", "google")
+# The short model and tool names are reserved as whole tokens (split on '_' and on digit boundaries), so that
+# 'opus_4' and 'claude_opus' are refused while 'octopus' and 'pedagogy' are families of their own.
+_RESERVED_TOKENS = frozenset(_FAMILY_ALIASES)
+_TOKEN = re.compile(r"[a-z]+|[0-9]+")
 
 
 def _is_level(value: object) -> bool:
@@ -54,13 +56,14 @@ def _family(name: object) -> str:
     """Normalise a family name, so that one family cannot look like two. Unidentified names are refused."""
     if not isinstance(name, str):
         raise ValueError(f"family must be a string, got {name!r}")
+    require_text(name, "family")  # on the raw string: a control or invisible character is not stripped away
     # lower(), not casefold(): casefold would turn some non-ASCII letters into ASCII ones.
     family = unicodedata.normalize("NFKC", name).strip().lower().replace("-", "_")
     if not _FAMILY_PATTERN.fullmatch(family) or family in _PLACEHOLDER_FAMILIES:
         raise ValueError(f"family is not identified: {name!r}")
     if family not in _FAMILY_ALIASES and family not in _FAMILY_ALIASES.values() and (
-        any(word in family for word in _RESERVED_NAMES)
-        or any(_AGY_WORD.fullmatch(word) for word in family.split("_"))
+        any(word in family for word in _RESERVED_SUBSTRINGS)
+        or any(token in _RESERVED_TOKENS for token in _TOKEN.findall(family))
     ):
         raise ValueError(f"ambiguous family name, give the family itself: {name!r}")
     return _FAMILY_ALIASES.get(family, family)
@@ -89,7 +92,9 @@ class Check:
 
 
 def _as_tuple(values: object) -> tuple:
-    """Read a collection argument, refusing a value that cannot be iterated."""
+    """Read a collection argument, refusing a value that cannot be iterated and a string (``""`` is not a collection)."""
+    if isinstance(values, (str, bytes, bytearray)):
+        raise ValueError(f"expected a collection, got {values!r}")
     try:
         iterator = iter(values)  # type: ignore[call-overload]
     except TypeError:

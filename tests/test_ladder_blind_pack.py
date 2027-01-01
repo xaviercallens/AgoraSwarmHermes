@@ -8,7 +8,7 @@ import unicodedata
 import pytest
 
 from agora_control.ladder import blind_pack
-from agora_control.ladder.blind_pack import build_blind_pack, verify_blind_pack
+from agora_control.ladder.blind_pack import UnreadableArchiveError, build_blind_pack, verify_blind_pack
 
 EXCLUDE = ["results/*"]
 
@@ -340,8 +340,16 @@ def test_verify_refuses_compressed_broken_and_absent(tmp_path):
     compressed = make_tar(tmp_path / "t.tgz", info_for("a"), mode="w:gz")
     (tmp_path / "junk").write_bytes(b"junk" * 300)
     for path in (compressed, tmp_path / "junk", tmp_path / "absent"):
-        with pytest.raises(ValueError, match="cannot read the archive"):
+        with pytest.raises(UnreadableArchiveError, match="cannot read the archive"):
             verify_blind_pack(path, EXCLUDE)
+
+
+def test_unreadable_archive_error_is_a_value_error_and_a_leak_is_not_one(tmp_path):
+    assert issubclass(UnreadableArchiveError, ValueError)
+    leaky = make_tar(tmp_path / "t.tar", info_for("results/x"))
+    with pytest.raises(ValueError, match="excluded file") as excinfo:
+        verify_blind_pack(leaky, ["results/**"])
+    assert not isinstance(excinfo.value, UnreadableArchiveError)
 
 
 def test_verify_argument_refusals(tmp_path):
@@ -545,3 +553,55 @@ def test_build_and_verify_refuse_a_glob_with_seven_segments_and_write_nothing(re
     assert good.exists()
     with pytest.raises(ValueError, match="segments"):
         verify_blind_pack(good, ["**/" * 7 + "results/*"])
+
+
+# ---------------------------------------------------------------- manifest_out (D10)
+
+def test_manifest_out_moves_the_manifest_away_from_the_archive(repo, tmp_path):
+    handed = tmp_path / "reviewer"
+    handed.mkdir()
+    kept = tmp_path / "orchestrator" / "m.json"
+    kept.parent.mkdir()
+    manifest = build(repo, handed / "pack.tar", manifest_out=kept)
+    assert json.loads(kept.read_text()) == manifest
+    assert [path.name for path in handed.iterdir()] == ["pack.tar"]  # control: the default puts one beside it
+
+
+def test_manifest_out_default_is_next_to_the_archive(repo, tmp_path):
+    build(repo, tmp_path / "pack.tar", manifest_out=None)
+    assert (tmp_path / "pack.tar.manifest.json").is_file()
+
+
+def test_manifest_out_is_never_overwritten(repo, tmp_path):
+    target = tmp_path / "m.json"
+    target.write_text("keep")
+    with pytest.raises(ValueError, match="already exists"):
+        build(repo, tmp_path / "pack.tar", manifest_out=target)
+    assert target.read_text() == "keep" and not (tmp_path / "pack.tar").exists()
+
+
+def test_manifest_out_cannot_be_the_archive(repo, tmp_path):
+    out = tmp_path / "pack.tar"
+    for same in (out, tmp_path / "." / "pack.tar"):
+        with pytest.raises(ValueError, match="same file"):
+            build(repo, out, manifest_out=same)
+    assert not out.exists()
+
+
+def test_manifest_out_in_a_missing_directory_leaves_nothing(repo, tmp_path):
+    out = tmp_path / "pack.tar"
+    with pytest.raises(ValueError, match="cannot write"):
+        build(repo, out, manifest_out=tmp_path / "no" / "such" / "m.json")
+    assert not out.exists()
+
+
+def test_manifest_out_of_a_wrong_type_is_refused(repo, tmp_path):
+    with pytest.raises(ValueError, match="not a path"):
+        build(repo, tmp_path / "pack.tar", manifest_out=b"m.json")  # a bytes path-like is not text
+
+
+def test_check_arguments_refuses_what_the_builder_refuses(repo):
+    blind_pack.check_arguments(["results/*"], ["SECRET"])
+    for exclude, forbid in (([], []), ([""], []), (["results/*"], [""]), (["**/" * 7], []), ("results/*", [])):
+        with pytest.raises(ValueError):
+            blind_pack.check_arguments(exclude, forbid)

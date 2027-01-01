@@ -281,6 +281,51 @@ def test_agy_is_reserved_as_a_word_not_inside_other_words(family) -> None:
     assert levels_passed([check(2, family), review(family=family)], "anthropic") == (2, 3)
 
 
+@pytest.mark.parametrize("family", ["octopus", "pedagogy", "opusculum", "claudette", "geminis", "haikus", "sonnets", "fables"])
+def test_short_names_are_reserved_as_whole_tokens_not_as_substrings(family) -> None:
+    """R5: 'octopus' contains 'opus' but is a family of its own."""
+    assert levels_passed([check(2, family), review(family=family)], "anthropic") == (2, 3)
+
+
+@pytest.mark.parametrize(
+    "family", ["opus_4", "claude_opus", "opus4", "claude-3", "my_gemini_2", "gemini2", "fable_x", "x_haiku", "sonnet_5_x"]
+)
+def test_a_reserved_token_inside_a_longer_name_is_refused(family) -> None:
+    with pytest.raises(ValueError, match="ambiguous"):
+        check(2, family)
+
+
+@pytest.mark.parametrize("family", ["anthropicx", "my_google", "googles", "xanthropic", "anthropic_api"])
+def test_anthropic_and_google_keep_the_substring_refusal(family) -> None:
+    with pytest.raises(ValueError, match="ambiguous"):
+        check(2, family)
+
+
+@pytest.mark.parametrize("family", ["\ngoogle\t", "\ngoogle", "google\r", "goo\x00gle", "google\u2028", "\u3164google", "a\u2800b", "\ud800x"])
+def test_a_control_character_is_refused_before_the_family_is_stripped(family) -> None:
+    """R5: validation runs on the raw string, so '\\ngoogle\\t' is not read as 'google'."""
+    with pytest.raises(ValueError, match="family"):
+        check(2, family)
+    with pytest.raises(ValueError, match="family"):
+        levels_passed([check(1)], family)
+    assert levels_passed([check(2, "google"), review(family="openai")], " Anthropic ") == (2, 3)  # control: spaces are stripped
+
+
+@pytest.mark.parametrize("empty", ["", b"", bytearray(), "12", b"\x01"])
+def test_a_string_is_not_a_collection(empty) -> None:
+    """R5: '' was read as an empty collection, b'\\x01' as the level 1."""
+    with pytest.raises(ValueError, match="collection"):
+        levels_passed(empty, PRODUCER)
+    with pytest.raises(ValueError, match="collection"):
+        needs_escalation(empty)
+    with pytest.raises(ValueError, match="collection"):
+        missing_levels(empty, "exact")
+    with pytest.raises(ValueError, match="collection"):
+        format_stamp("B", empty)
+    assert missing_levels((), "exact") == missing_levels([], "exact")  # control: an empty list is a collection
+    assert levels_passed((), PRODUCER) == ()
+
+
 def test_other_identified_families_still_count() -> None:
     assert levels_passed([check(2, "google"), review(family="openai")], "claude") == (2, 3)
 

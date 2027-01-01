@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import itertools
 import json
 
@@ -310,6 +311,21 @@ def test_dot_components_are_not_repository_names(bad):
     assert lots_from_events([ver(1, repo=bad)]).orphan_verdicts == 1
 
 
+@pytest.mark.parametrize("bad", ["-rf", "-x/r", "o/-r", "--help", "-"])
+def test_a_repository_component_with_a_leading_dash_is_refused(bad):
+    """D5: the one repository rule of the ladder (shared with the pairing card) refuses a leading dash."""
+    with pytest.raises(ValueError, match="repository name"):
+        lot("c", repo=bad)
+    with pytest.raises(ValueError, match="repository name"):
+        pending([], bad)
+    assert lots_from_events([req(1, repo=bad)]).malformed_requests == 1
+
+
+@pytest.mark.parametrize("good", ["a-b", "o/r-2", "o-1/r", "a--b", "x-"])
+def test_a_dash_inside_a_repository_name_is_accepted(good):  # control
+    assert pending([lot("a", repo=good)], good) == 1
+
+
 @pytest.mark.parametrize("good", ["...", ".github", "o/.github", "a.b", "o/r.", "o/.r", "a..b", "o/a..b"])
 def test_names_that_only_contain_dots_are_still_repository_names(good):
     """Control of D4: only a whole component made of one or two dots is refused."""
@@ -549,3 +565,14 @@ def test_ledger_path_that_is_a_directory_is_a_value_error(tmp_path):
     path = tmp_path / "ledger.jsonl"  # control: a file path in the same directory works, as str or Path
     append_event(str(path), req(1))
     assert len(load_ledger(path)) == 1
+
+
+def test_default_limits_are_pinned_to_the_plan():
+    """WP5: two lots waiting close production; the excess is overdue after seven days.
+
+    A silent change of these defaults must fail here, not pass unnoticed.
+    """
+    overdue = inspect.signature(queue_overdue).parameters
+    assert overdue["max_pending"].default == 2
+    assert overdue["max_days"].default == 7
+    assert inspect.signature(can_open_production).parameters["max_pending"].default == 2

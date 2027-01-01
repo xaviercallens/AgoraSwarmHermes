@@ -21,6 +21,7 @@ from agora_control.integrations.lean4_certificate import (
 )
 from agora_control.integrations.lean4_oracle import verify_lean_file
 from agora_control.integrations.redis_stm_collector import RedisCliClient
+from agora_control.ladder.cli import register as register_ladder, run as run_ladder
 from agora_control.loops.daily_posttrain_engine import run_daily_dream_posttraining_cycle
 from agora_control.loops.dream_lora_rl_pipeline import verify_p0_nullspace_lora_and_grpo_step
 from agora_control.loops.egm_goldfish_verifier import (
@@ -160,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
 
     add_node_parser(sub)
     add_autonomy_parser(sub)
+    register_ladder(sub)
 
     p_loop = sub.add_parser("loop", help="PR task orchestration (plan only; never executes or merges)")
     lsub = p_loop.add_subparsers(dest="loop_cmd", required=True)
@@ -372,6 +374,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "autonomy":
         return run_autonomy(args)
+
+    if args.cmd == "ladder":
+        return run_ladder(args)
 
     if args.cmd == "loop" and args.loop_cmd == "plan":
         reg, errs = load_goal_register(paths.repo_root / "goals" / "goals.yaml")

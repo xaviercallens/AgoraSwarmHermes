@@ -204,12 +204,31 @@ def test_empty_repo_path_never_means_the_current_directory(repo, tmp_path, monke
     assert "repository path" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("bad", ["", None, 5, b".", Path(".")])
-def test_git_helper_refuses_empty_or_non_string_repo(bad):
+class _BytesPath:
+    def __fspath__(self):
+        return b"."
+
+
+@pytest.mark.parametrize("bad", ["", " ", "a\x00b", None, 5, b".", _BytesPath()])
+def test_git_helper_refuses_empty_or_non_path_repo(bad):
     from agora_control.ladder.scope import _git
 
     with pytest.raises(ValueError, match="repository path"):
         _git(bad, "status")
+
+
+def test_run_accepts_a_path_like_repo(repo, tmp_path):
+    from agora_control.ladder.scope import _run
+
+    """R4: the empty-repo fix made a Path repository fail; a str and a Path give the same verdict."""
+    base = head_of(repo)
+    head = commit(repo, {"reviews/r.md": "ok\n"})
+    (tmp_path / "request.md").write_text("```yaml\nreview_scope:\n  allowed_paths: [reviews]\n```\n")
+    by_str = _run(base, head, str(tmp_path / "request.md"), str(repo))
+    by_path = _run(base, head, str(tmp_path / "request.md"), repo)
+    assert by_str == by_path and by_path.in_scope
+    with pytest.raises(ValueError, match="repository path"):
+        _run(base, head, str(tmp_path / "request.md"), _BytesPath())
 
 
 def test_main_unrelated_histories(repo):

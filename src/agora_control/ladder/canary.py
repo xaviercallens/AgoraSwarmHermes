@@ -21,9 +21,17 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from agora_control.ladder._validate import parse_utc, require_name, require_path, require_text
+from agora_control.ladder._validate import parse_utc, require_path, require_repo, require_text
 
 SALT_BYTES = 32
+
+
+class Refusal(ValueError):
+    """A reveal that the ledger refuses on its own rules: an unknown lot, a second outcome, a salt
+    shown before or a reveal that does not open the commitment. Any other ``ValueError`` is a
+    malformed argument or an unreadable ledger; a command-line front end maps the two differently."""
+
+
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
 # ASCII letters and digits joined by single separators, e.g. "qwen2.5-coder:7b".
 _VERIFIER = re.compile(r"[a-z0-9]+(?:[._:/-][a-z0-9]+)*")
@@ -84,7 +92,7 @@ def _require_utc(value: object) -> datetime:
 
 def _check_plant(entry: dict) -> None:
     _require_lot_id(entry["lot_id"])
-    require_name(entry["repo"], "repo")
+    require_repo(entry["repo"], "repo")
     _require_verifier(entry["verifier"])
     commitment = entry["commitment"]
     if not isinstance(commitment, str) or not _HEX_64.fullmatch(commitment):
@@ -102,9 +110,9 @@ def _check_outcome(entry: dict, plant: dict, outcomes: dict) -> None:
         raise ValueError("salt must be 64 lowercase hex characters")
     # A salt shown once is public: reusing it for another lot would let anyone seal a copy of a canary.
     if any(other["salt"] == salt_hex for other in outcomes.values()):
-        raise ValueError("this salt was already revealed for another lot")
+        raise Refusal("this salt was already revealed for another lot")
     if not verify_reveal(plant["commitment"], bytes.fromhex(salt_hex), entry["description"]):
-        raise ValueError("reveal does not match the commitment")
+        raise Refusal("reveal does not match the commitment")
 
 
 def _committed(plants: dict, commitment: str) -> bool:
@@ -162,7 +170,10 @@ def _load(ledger: str | Path) -> tuple[dict, dict]:
                 raise ValueError(f"ledger line {number}: outcome for an unknown lot")
             if entry["lot_id"] in outcomes:
                 raise ValueError(f"ledger line {number}: second outcome for one lot")
-            _check_outcome(entry, plants[entry["lot_id"]], outcomes)
+            try:
+                _check_outcome(entry, plants[entry["lot_id"]], outcomes)
+            except Refusal as exc:  # inside a ledger this is corruption, not a refused reveal
+                raise ValueError(f"ledger line {number}: {exc}") from None
             outcomes[entry["lot_id"]] = entry
         else:
             raise ValueError(f"ledger line {number} has an unknown kind or wrong fields")
@@ -210,9 +221,9 @@ def record_outcome(
     _require_lot_id(lot_id)
     plants, outcomes = _load(ledger)
     if lot_id not in plants:
-        raise ValueError("no canary was planted for this lot")
+        raise Refusal("no canary was planted for this lot")
     if lot_id in outcomes:
-        raise ValueError("this lot already has an outcome")
+        raise Refusal("this lot already has an outcome")
     if not isinstance(salt, bytes):
         raise ValueError("salt must be bytes")
     entry = {

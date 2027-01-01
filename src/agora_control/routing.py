@@ -155,6 +155,8 @@ class RouteDecision:
     # True when the repository already has as many lots waiting for review as allowed:
     # the task must wait, the router does not open new production work.
     queued_for_review_capacity: bool = False
+    # True when the caller allowed abstention and no specialist matched: no model is named.
+    abstained: bool = False
 
 
 @dataclass
@@ -220,8 +222,31 @@ class RoutingTelemetry:
         self.history.append({"tier": tier, "model": model, "domain": domain, "escalated": str(escalated)})
 
 
+def check_review_counts(pending_reviews: int, max_pending_reviews: int) -> None:
+    """Refuse anything but plain non-negative integers: NaN or infinity would never fill the queue."""
+    for value in (pending_reviews, max_pending_reviews):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"pending_reviews and max_pending_reviews must be integers >= 0: got {value!r}")
+
+
+# Exact spellings: "Anthropic", "claude" or " google" are refused, never normalised, because a silent
+# guess could pair a producer with a verifier of its own family.
+_FRONTIER_FAMILIES = ("anthropic", "google")
+_LOCAL_FAMILY = "local_open_weight"
+
+
+def _require_family(value: object, name: str, allowed: tuple[str, ...]) -> str:
+    if type(value) is not str or value not in allowed:
+        raise ValueError(f"{name} must be exactly one of {list(allowed)}: got {value!r}")
+    return value
+
+
 def pick_cross_family_advisor(producer_family: str) -> tuple[FrontierFamily, str]:
-    """Enforce Producer != Verifier: Anthropic producers are audited by Gemini Ultra and vice versa."""
+    """Enforce Producer != Verifier: Anthropic producers are audited by Gemini Ultra and vice versa.
+
+    Only ``"anthropic"``, ``"google"`` and ``"local_open_weight"`` are accepted; anything else is a ``ValueError``.
+    """
+    _require_family(producer_family, "producer_family", (*_FRONTIER_FAMILIES, _LOCAL_FAMILY))
     if producer_family == "anthropic":
         return "google", "gemini-ultra"
     if producer_family == "google":
@@ -257,8 +282,17 @@ def route_task(
     verification_kind: VerificationKind | None = None,
     pending_reviews: int = 0,
     max_pending_reviews: int = DEFAULT_MAX_PENDING_REVIEWS,
+    allow_abstain: bool = False,
 ) -> RouteDecision:
-    """Route a task with >=40% local open-weight priority, Lesson I4 split, and TSV-M rule."""
+    """Route a task with >=40% local open-weight priority, Lesson I4 split, and TSV-M rule.
+
+    With ``allow_abstain=True`` a prompt that matches no specialist abstains, even at high epistemic risk.
+    ``prefer_frontier_family`` must be exactly ``"anthropic"`` or ``"google"`` and ``allow_abstain`` a real
+    ``bool``; anything else is a ``ValueError``, whatever the risk level.
+    """
+    _require_family(prefer_frontier_family, "prefer_frontier_family", _FRONTIER_FAMILIES)
+    if type(allow_abstain) is not bool:
+        raise ValueError(f"allow_abstain must be True or False: got {allow_abstain!r}")
     matches = _match_specialists(prompt)
 
     # Lesson I4 explicit disambiguation for security patching vs CVE triage
@@ -274,8 +308,25 @@ def route_task(
     else:
         spec = SPECIALIST_CATALOG["gwaya_gwen_coder"]
 
+    # Abstention comes first: an unmatched prompt names no model, whatever its risk.
+    if allow_abstain and not matches:
+        ver_family, _ = pick_cross_family_advisor("local_open_weight")
+        decision = RouteDecision(
+            execution_tier="local_open_weight",
+            primary_model="",
+            adapter_id="",
+            domain="",
+            sub_role="",
+            producer_family="",
+            verifier_advisor_model="",
+            verifier_family=ver_family,
+            fusion_mode="abstain",
+            max_local_repair_turns=0,
+            rationale="Abstained: no specialist keyword matched; no model is called.",
+            abstained=True,
+        )
     # High-risk strategic conjecture/architecture goes directly to frontier UNLESS local ratio is critically starved
-    if epistemic_risk == "high":
+    elif epistemic_risk == "high":
         prod_family = prefer_frontier_family
         prod_model = "claude-ultra" if prod_family == "anthropic" else "gemini-ultra"
         ver_family, ver_model = pick_cross_family_advisor(prod_family)
@@ -316,8 +367,7 @@ def route_task(
     if verification_kind is not None:
         if verification_kind not in VERIFICATION_LEVELS:
             raise ValueError(f"unknown verification_kind: {verification_kind!r}")
-        if pending_reviews < 0 or max_pending_reviews < 0:
-            raise ValueError("pending_reviews and max_pending_reviews must be >= 0")
+        check_review_counts(pending_reviews, max_pending_reviews)
         queued = pending_reviews >= max_pending_reviews
         note = f" Verification: {verification_kind} (levels {list(VERIFICATION_LEVELS[verification_kind])})."
         if queued:
@@ -334,7 +384,7 @@ def route_task(
             rationale=decision.rationale + note,
         )
 
-    # A queued task makes no model call, so it is not counted as one.
-    if telemetry is not None and not decision.queued_for_review_capacity:
+    # A queued or abstained task makes no model call, so it is not counted as one.
+    if telemetry is not None and not (decision.queued_for_review_capacity or decision.abstained):
         telemetry.record(tier=decision.execution_tier, model=decision.primary_model, domain=decision.domain)
     return decision
