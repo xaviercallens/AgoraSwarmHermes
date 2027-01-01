@@ -10,18 +10,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from agora_control.ladder._validate import require_repo
+from agora_control.ladder._validate import require_repo, require_text
 from agora_control.routing import DEFAULT_MAX_PENDING_REVIEWS, VERIFICATION_LEVELS, check_review_counts
 
-TASK_TYPES: tuple[str, ...] = (
-    "recompute",
-    "code_with_tests",
-    "lean_proof",
-    "literature",
-    "specification",
-    "hand_proof",
-    "final_audit",
-)
+# Defined in routing, which this module imports (the reverse would be an import cycle); re-exported here.
+from agora_control.routing import TASK_TYPES as TASK_TYPES
 
 # Family of every producer and verifier this module can name.
 AGENT_FAMILIES: dict[str, str] = {
@@ -103,9 +96,10 @@ def check_families(producers: tuple[str, ...], verifier_family: str, audited_fam
         raise ValueError(f"producer and verifier share the family {verifier_family!r}")
 
 
-def _check_review_dir(directory: str) -> str:
+def check_review_dir(directory: str) -> str:
     """Return the normalised POSIX form of a directory inside the repository, or refuse."""
-    path = PurePosixPath(directory.replace("\\", "/"))
+    text = require_text(directory, "review_dir")  # a non-string or a hidden or filler character: ValueError
+    path = PurePosixPath(text.replace("\\", "/"))
     bad_part = any(
         part != part.strip()
         or not part.isprintable()
@@ -118,6 +112,9 @@ def _check_review_dir(directory: str) -> str:
     if path.is_absolute() or not path.parts or bad_part:
         raise ValueError(f"review_dir must be a relative directory inside the repository: {directory!r}")
     return path.as_posix()
+
+
+_check_review_dir = check_review_dir  # the former private name
 
 
 def _check_card(card: TaskCard) -> str:

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+from pathlib import Path
 
 import pytest
 
 from agora_control.ladder import pairing
-from agora_control.ladder.pairing import TaskCard, check_families, plan_pair
+from agora_control.ladder.pairing import TaskCard, check_families, check_review_dir, plan_pair
 
 
 def card(task_type="specification", verification_kind="review", repo="demo", review_dir="reviews/lot1"):
@@ -279,3 +280,10 @@ def test_check_families_refuses_wrong_typed_producers_with_value_error(producers
     with pytest.raises(ValueError):
         check_families(producers, "google")
     check_families(["claude"], "google")  # control: a list of names is as good as a tuple
+
+
+@pytest.mark.parametrize("value", ["reviews/\u2800", "reviews/a\u3164b", "\u3164", None, 3, Path("reviews"), b"reviews", ["reviews"]])
+def test_check_review_dir_refuses_fillers_and_non_strings_with_value_error(value):
+    with pytest.raises(ValueError, match="review_dir"):
+        check_review_dir(value)
+    assert check_review_dir("reviews//t1/") == "reviews/t1"
