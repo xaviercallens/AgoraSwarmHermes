@@ -24,6 +24,33 @@ SINGLE_HARNESSES: tuple[str, ...] = ("auto", "hermes", "claude", "agy", "opencod
 
 _YAML_BLOCK_RE = re.compile(r"```yaml\s*\n(.*?)\n```", flags=re.DOTALL)
 
+# Near-misses of the optional fields: ignoring one would silently drop what the author asked for.
+# Every other unknown key stays accepted (PR bodies carry extra keys such as `t4_job`).
+_MISSPELT_FIELDS: dict[str, str] = {
+    "task-type": "task_type",
+    "tasktype": "task_type",
+    "review-dir": "review_dir",
+    "reviewdir": "review_dir",
+    "verification-kind": "verification_kind",
+    "verificationkind": "verification_kind",
+}
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """`SafeLoader` that refuses a key written twice in one mapping instead of keeping the last one."""
+
+    def compose_mapping_node(self, anchor: str | None) -> yaml.MappingNode:
+        # Checked on the keys as written, before merge keys are expanded: overriding a merged key is legal.
+        node = super().compose_mapping_node(anchor)
+        seen: set[tuple[str, str]] = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                continue  # a collection as a key is refused later, by the safe constructor
+            if (key.tag, key.value) in seen:
+                raise yaml.composer.ComposerError(None, None, f"duplicate key {key.value!r}", key.start_mark)
+            seen.add((key.tag, key.value))
+        return node
+
 
 @dataclass(frozen=True)
 class PRTaskContract:
@@ -61,12 +88,18 @@ def parse_pr_task_contract(markdown_body: str) -> PRTaskContract:
         raise ValueError(f"the PR body must be a string, got {type(markdown_body).__name__}")
     m = _YAML_BLOCK_RE.search(markdown_body)
     raw_yaml = m.group(1) if m else markdown_body
-    parsed: Any = yaml.safe_load(raw_yaml)
+    try:
+        parsed: Any = yaml.load(raw_yaml, Loader=_UniqueKeyLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"invalid YAML in the PR body: {exc}") from exc
     if not isinstance(parsed, dict) or "agora_task" not in parsed:
         raise ValueError("PR body does not contain a valid 'agora_task:' YAML contract")
     task = parsed["agora_task"]
     if not isinstance(task, dict):
         raise ValueError(f"'agora_task' must be a mapping, got {type(task).__name__}")
+    for wrong, right in _MISSPELT_FIELDS.items():
+        if wrong in task:
+            raise ValueError(f"unknown key '{wrong}' in agora_task: did you mean '{right}'?")
     mode = str(task.get("execution_mode", "single_harness"))
     if mode not in ("single_harness", "cas_factory", "cs_interactive", "xdeer_research"):
         raise ValueError(f"Unsupported execution_mode '{mode}'")

@@ -385,3 +385,70 @@ def test_the_command_refuses_a_bad_review_dir(plan):
 def test_the_contract_block_reports_the_two_new_fields(plan):
     _, out = plan(body(CARD))
     assert out["contract"]["task_type"] == "literature" and out["contract"]["review_dir"] == "reviews/t1"
+
+
+# --- YAML errors, duplicate keys and misspelt fields -------------------------------------------------------
+
+
+@pytest.mark.parametrize("extra", ["  touched_paths: [a\n", "  domain: 'open\n", "\tdomain: x\n", "  ? [a]\n  : b\n", "---\na: 1\n"])
+def test_invalid_yaml_is_a_value_error_and_exit_2(plan, extra):
+    with pytest.raises(ValueError, match="invalid YAML"):
+        parse_pr_task_contract(body(extra))
+    code, out = plan(body(extra))
+    assert code == 2 and out["accepted"] is False and "invalid YAML" in out["reason"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        body("  id: T2\n"),
+        body("  touched_paths: [agora-wiki/raw/x]\n  touched_paths: []\n"),
+        body().replace("```yaml\n", "```yaml\nagora_task: {id: T0, repo: a/b}\n"),
+        body("  t4_job: {n: 1, n: 2}\n"),
+        body("  <<: {domain: a}\n  <<: {domain: b}\n"),
+    ],
+)
+def test_duplicate_keys_are_refused(plan, text):
+    with pytest.raises(ValueError, match="duplicate key"):
+        parse_pr_task_contract(text)
+    code, out = plan(text)
+    assert code == 2 and "duplicate key" in out["reason"]
+
+
+def test_control_a_merge_key_may_be_overridden_and_an_alias_reused():
+    text = (
+        "shared: &s {domain: general_code, t4_job: x}\n"
+        "mid: &m {<<: *s, domain: lean}\n"
+        f"{BASE}  <<: *m\n  domain: docs\nagain: *m\n"
+    )
+    assert parse_pr_task_contract(text).domain == "docs"
+
+
+def test_the_loader_stays_a_safe_loader():
+    with pytest.raises(ValueError, match="invalid YAML"):
+        parse_pr_task_contract(body("  domain: !!python/name:os.system\n"))
+
+
+@pytest.mark.parametrize(
+    ("wrong", "right"),
+    [
+        ("task-type", "task_type"),
+        ("tasktype", "task_type"),
+        ("review-dir", "review_dir"),
+        ("reviewdir", "review_dir"),
+        ("verification-kind", "verification_kind"),
+        ("verificationkind", "verification_kind"),
+    ],
+)
+def test_a_misspelt_optional_field_is_refused_and_the_right_name_given(plan, wrong, right):
+    # With task_type present too: the misspelling is named, not the missing verification_kind.
+    extra = f"  {wrong}: x\n" + ("  task_type: literature\n" if right == "verification_kind" else "")
+    with pytest.raises(ValueError, match=f"'{wrong}'.*'{right}'"):
+        parse_pr_task_contract(body(extra))
+    code, out = plan(body(extra))
+    assert code == 2 and right in out["reason"]
+
+
+def test_control_other_unknown_keys_are_still_accepted(plan):
+    code, out = plan(body("  t4_job: nightly\n  Task-Type: x\n  task_types: y\n"))
+    assert code == 0 and out["plan"]["accepted"] is True
