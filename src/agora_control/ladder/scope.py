@@ -23,6 +23,8 @@ from pathlib import Path
 
 import yaml
 
+from agora_control.ladder._validate import require_path
+
 EXIT_IN_SCOPE = 0
 EXIT_OUT_OF_SCOPE = 1
 EXIT_INVALID = 2
@@ -185,10 +187,9 @@ def changed_paths_from_name_status(output: str) -> list[str]:
     return paths
 
 
-def _git(repo: str, *args: str) -> str:
-    # An empty path would make git silently read the current directory.
-    if not isinstance(repo, str) or not repo:
-        raise ValueError(f"repository path must be a non-empty string: {repo!r}")
+def _git(repo: str | os.PathLike[str], *args: str) -> str:
+    # An empty path would make git silently read the current directory; a path-like object giving bytes is refused.
+    repo = str(require_path(repo, "repository path"))
     # GIT_DIR and friends would silently override --repo.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     done = subprocess.run(
@@ -200,7 +201,7 @@ def _git(repo: str, *args: str) -> str:
     return done.stdout.decode("utf-8")
 
 
-def _locate_request(repo: str, request: str) -> tuple[Path, str | None]:
+def _locate_request(repo: str | os.PathLike[str], request: str) -> tuple[Path, str | None]:
     """Resolved request file, and its path inside a worktree of the repository (``None`` when outside all)."""
     listing = _git(repo, "worktree", "list", "--porcelain")
     roots = [Path(line.removeprefix("worktree ")).resolve()
@@ -225,7 +226,7 @@ def _locate_request(repo: str, request: str) -> tuple[Path, str | None]:
     return resolved, resolved.relative_to(deepest).as_posix()
 
 
-def _run(base: str, head: str, request: str, repo: str) -> ScopeVerdict:
+def _run(base: str, head: str, request: str, repo: str | os.PathLike[str]) -> ScopeVerdict:
     commits = [_git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
                for ref in (base, head)]
     merge_bases = _git(repo, "merge-base", "--all", *commits).split()
