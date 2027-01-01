@@ -417,7 +417,8 @@ def route_task(
         if verification_kind not in VERIFICATION_LEVELS:
             raise ValueError(f"unknown verification_kind: {verification_kind!r}")
         check_review_counts(pending_reviews, max_pending_reviews)
-        queued = pending_reviews >= max_pending_reviews
+        # A final audit opens no production work, so a full review queue does not hold it back (WP7).
+        queued = pending_reviews >= max_pending_reviews and task_type != "final_audit"
         note = f" Verification: {verification_kind} (levels {list(VERIFICATION_LEVELS[verification_kind])})."
         if queued:
             note += (

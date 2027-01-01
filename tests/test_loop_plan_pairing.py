@@ -237,7 +237,15 @@ def test_final_audit_needs_the_producer_family_so_it_has_no_pairing_only_the_que
     assert code == 0
     block = out["verification"]
     assert block["pairing"] is None and "final_audit" in block["pairing_error"]
-    assert block["queued"] is True  # the queue is full and there is no pairing to say otherwise
+    assert block["queued"] is False and block["pending_reviews"] == 2  # a final audit is never queued
+    _, other = plan(body("  verification_kind: review\n  task_type: literature\n  review_dir: r\n"), ledger=ledger)
+    assert other["verification"]["queued"] is True
+
+
+def test_final_audit_is_not_queued_even_when_the_lots_cannot_be_counted(plan):
+    text = body("  verification_kind: review\n  task_type: final_audit\n").replace("owner/repo", "a b")
+    _, out = plan(text, ledger=request("a", 1) + "\n")
+    assert out["verification"]["queued"] is False and out["verification"]["pending_reviews"] is None
 
 
 @pytest.mark.parametrize(

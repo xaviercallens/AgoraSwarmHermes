@@ -92,3 +92,20 @@ def test_accepted_ratio_counts_verdicts_not_calls() -> None:
     assert tel.rejected_frontier == 1
     tel.record_outcome(tier="local_open_weight", accepted=True)
     assert tel.meets_accepted_target()  # 2 of 4
+
+
+@pytest.mark.parametrize("pending, limit", [(2, 2), (9, 2), (0, 0)])
+def test_a_final_audit_is_never_queued_and_other_types_still_are(pending, limit):
+    telemetry = RoutingTelemetry()
+    args = {"verification_kind": "review", "pending_reviews": pending, "max_pending_reviews": limit}
+    audit = route_task("audit the lot", task_type="final_audit", telemetry=telemetry, **args)
+    assert audit.queued_for_review_capacity is False and "Queued" not in audit.rationale
+    assert telemetry.total_calls == 1  # not queued, so its call is counted
+    for task_type in ("literature", "specification", None):
+        assert route_task("write it", task_type=task_type, **args).queued_for_review_capacity is True
+
+
+@pytest.mark.parametrize("pending, limit", [(-1, 2), (True, 2), (0, -1), (1.5, 2)])
+def test_a_final_audit_still_has_its_counts_checked(pending, limit):
+    with pytest.raises(ValueError):
+        route_task("x", task_type="final_audit", verification_kind="review", pending_reviews=pending, max_pending_reviews=limit)

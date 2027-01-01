@@ -71,14 +71,15 @@ def _verification_block(contract: PRTaskContract, verification_kind: str, ledger
         "queued": False,
         "pairing": None,
     }
+    audit = contract.task_type == "final_audit"  # opens no production work: never queued, like `plan_pair`
     pending_reviews = 0
     if lots is not None:
         try:
             pending_reviews = pending(lots, contract.repo)
         except ValueError as exc:  # the contract's repo is not a repository name: advisory, not a ledger error
-            block.update(pending_reviews=None, queued=None, pending_error=str(exc))
+            block.update(pending_reviews=None, queued=False if audit else None, pending_error=str(exc))
             return block
-        block.update(pending_reviews=pending_reviews, queued=pending_reviews >= DEFAULT_MAX_PENDING_REVIEWS)
+        block.update(pending_reviews=pending_reviews, queued=not audit and pending_reviews >= DEFAULT_MAX_PENDING_REVIEWS)
     if contract.task_type is not None and contract.review_dir is not None:
         card = TaskCard(contract.task_type, verification_kind, contract.repo, contract.review_dir)
         try:
