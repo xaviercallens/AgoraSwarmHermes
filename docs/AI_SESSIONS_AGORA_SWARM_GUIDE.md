@@ -85,6 +85,12 @@ Une relecture de niveau 3 (`docs/PLAN_VERIFICATION_LADDER.md`) se demande ainsi,
 3. **Dossier de relecture** : la demande contient un bloc `review_scope:` avec `allowed_paths: [...]` ; `agora-ctl ladder scope --base … --head … --request DEMANDE.md` doit sortir avec 0 avant tout verdict.
 4. **Verdict** : le vérificateur rend son verdict dans ce dossier ; `canary-reveal … --found` (ou sans `--found`) enregistre si l'erreur témoin a été trouvée, et sans elle le rapport ne compte pas. `agora-ctl ladder capacity` dit si un nouveau lot peut s'ouvrir (code 1 : deux lots attendent déjà).
 
+Deux champs facultatifs du bloc `agora_task:` décrivent le couple producteur et vérificateur (ils exigent `verification_kind`, sinon le contrat est refusé) :
+
+- `task_type` : `recompute`, `code_with_tests`, `lean_proof`, `literature`, `specification`, `hand_proof` ou `final_audit`. `route_task(..., task_type=…)` en tire le spécialiste (`lean_proof` vers `lean4_prover_p0`, `code_with_tests` et `recompute` vers `gwaya_gwen_coder`, `literature` vers `wiki_summarizer_local`) ; `specification`, `hand_proof` et `final_audit` n'ont pas de spécialiste local et partent directement vers le frontier. Les mots-clés ne servent que sans `task_type`.
+- `review_dir` : dossier relatif du dépôt où le vérificateur dépose son verdict (même règle que `pairing`).
+- `agora-ctl loop plan --pr-body PR.md [--review-ledger JOURNAL.jsonl]` ajoute alors un bloc consultatif `verification` (niveaux requis et, avec les deux champs, le couple calculé par `plan_pair`). `JOURNAL.jsonl` est le journal des événements de relecture (`review_request`, `review_verdict`) ; sans lui aucun lot n'attend et `review_ledger` vaut `null`. Une file pleine s'affiche `queued: true` dans ce bloc seulement : ni `plan.accepted` ni le code de sortie ne changent. Un journal illisible ou corrompu donne le code 2.
+
 ## Intégration AMCP Kafka de Claude Code et agy (23 déc. 2026)
 - Commande commune pour toutes les sessions de la VM : `agora-share` (`bin/agora-share`, lien dans `~/.local/bin`), qui appelle
   `scripts/agora_share.py` avec l'environnement du dépôt : `inbox`, `publish --from <session> --kind result|doc|skill --summary … fichiers`, `pull <id>`.
