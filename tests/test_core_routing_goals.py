@@ -57,7 +57,8 @@ def test_goal_register_file_valid() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     reg, errs = load_goal_register(repo_root / "goals" / "goals.yaml")
     assert errs == []
-    assert len(reg.goals) == 6
+    assert len(reg.goals) == 7
+    assert reg.get("G6") is not None
     assert reg.get("G1") is not None
     assert reg.get("UNKNOWN") is None
 

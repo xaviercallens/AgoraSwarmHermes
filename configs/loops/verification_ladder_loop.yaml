@@ -1,0 +1,74 @@
+# Loop L-LADDER-01: Claude Code and agy implement and verify the verification ladder (goal G6).
+# Plan: docs/PLAN_VERIFICATION_LADDER.md. This file is read by people and by sessions; nothing executes it by itself.
+version: "1.0"
+loop_id: "L-LADDER-01"
+goal_id: "G6"
+title: "Verification ladder: produce with one model family, verify with the other, rules applied by the machine"
+owner: "xaviercallens"
+status: "active"
+
+actors:
+  orchestrator:
+    harness: "claude"            # Claude Code session on the node: plans, integrates, signs the hand-over
+    family: "anthropic"
+  producer_rigour:
+    harness: "claude"            # specifications, preregistrations, statements, code of the ladder itself
+    family: "anthropic"
+    models: {implementation: "sonnet", mechanical: "haiku", adversarial_gate: "opus"}
+  verifier_cross_family:
+    harness: "agy"               # Gemini: blind review in a read-only sandbox, own scripts, controls that must fail
+    family: "google"
+  producer_volume:
+    harness: "agy"               # recomputations, mutants, negative controls, tests in volume
+    family: "google"
+  verifier_of_volume:
+    harness: "claude"            # checks agy's lots: exact comparison first, then sample reading
+    family: "anthropic"
+  final_decision:
+    harness: "human"             # tiers, tags, releases and publications stay with the owner
+    family: "human"
+
+limits:
+  max_pending_review_lots_per_repo: 2     # rule 9: no new production lot above this
+  max_iterations: 10
+  max_repair_rounds_per_lot: 2
+  gpu: "none in phase A; phase B needs the GPU lease and the owner's go"
+
+# One iteration = one lot.
+steps:
+  - id: "S1-card"
+    actor: "orchestrator"
+    do: "Write the task card: goal_id G6, verification_kind (exact | recompute | review | human), touched paths, allowed review directory."
+    refuse_if: "verification_kind is missing, or 2 lots of the repository already wait for review"
+  - id: "S2-produce"
+    actor: "producer_rigour or producer_volume, chosen from the task card"
+    do: "Produce the lot on a branch. For exact verification use the cascade: cheapest tool first, escalate only on the verifier's refusal."
+  - id: "S3-machine"
+    actor: "orchestrator"
+    do: "Level 1: tests with mutants, coverage, repository gate (agora-ctl ratchet --all). A lot that fails stops here."
+  - id: "S4-pack"
+    actor: "orchestrator"
+    do: "Build the blind archive from the commit (no results, no reviewer notes), plant one known error in the archive copy only, publish the sha256 commitment of its description."
+  - id: "S5-review"
+    actor: "verifier_cross_family or verifier_of_volume (the family opposite to the producer)"
+    do: "Review the archive only. Write the report and scripts in the allowed review directory. Verdict: ACCEPT | ACCEPT WITH NOTES | REJECT, saying what was replayed and what was only read."
+  - id: "S6-reveal"
+    actor: "orchestrator"
+    do: "Reveal the planted error. A report that did not find it does not count as level 3. Record acceptance, canary detection and cost in the scoreboard."
+  - id: "S7-decide"
+    actor: "orchestrator, then final_decision"
+    do: "Fix confirmed defects (new commit, never a force-push). Stamp the result: proposed tier and the levels passed. Merge by the owner's standing rule; tiers, tags and releases by the owner only."
+  - id: "S8-next"
+    actor: "orchestrator"
+    do: "Next lot, or stop on a stop criterion."
+
+stop_criteria:
+  - "agy finds fewer than 2 of 5 planted errors: agy's reports alone no longer count as level 3"
+  - "more than 2 lots wait for review in one repository for more than a week: the cap is not applied, fix that first"
+  - "a lot fails level 1 twice after repair: stop and report to the owner"
+  - "any disagreement between two verifiers: escalate to the other family or to the owner, never count votes"
+
+lots:
+  - {id: "A", content: "rules applied by the machine: levels and stamp, review scope, blind archive, sealed canary, review capacity", work_packages: ["WP1", "WP2", "WP3", "WP4", "WP5"]}
+  - {id: "B", content: "router: scoreboard, producer/verifier pairing with cascade and abstention, agora-ctl ladder commands", work_packages: ["WP6", "WP7", "WP8"]}
+  - {id: "C", content: "phase B, after the KEPA work on the T4 and the RTX 2070, on the owner's go: Mathlib in the premise index, X3R3-Lean encoder (preregistration to freeze first), encoder served on the RTX 2070", work_packages: ["WP9", "WP10", "WP11"]}

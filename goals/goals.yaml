@@ -62,3 +62,12 @@ goals:
     kill_criterion: "Reject any LoRA/RL checkpoint failing any of the 5 ratchet gates; defer local T4 training while nocturnal jobs or CellGemma hold VRAM."
     linked_scenarios: ["S01", "S02", "S04", "S06", "S08", "S10"]
     budget_ceiling_usd: 50.0
+  - id: "G6"
+    title: "Verification Ladder & Producer/Verifier Router (machine-applied multi-model verification)"
+    status: "active"
+    epistemic_tier_target: "C"
+    metric: "review_canary_detection_rate_and_pending_review_lots_le_2_per_repo"
+    target_value: 1.0
+    kill_criterion: "Stop counting a verifier's reports as level 3 if it finds fewer than 2 of 5 planted canary errors; stop opening production lots in a repository while more than 2 lots wait for review; drop the tooling step if Lean checking throughput is not multiplied by 3."
+    linked_scenarios: ["S01", "S02", "S04", "S08"]
+    budget_ceiling_usd: 0.0

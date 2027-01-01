@@ -5,6 +5,11 @@ pull requests on GitHub.
 
 ## Unreleased
 
+### Added
+- **Goal `G6` and loop `L-LADDER-01`: verification ladder and producer/verifier router.** `docs/PLAN_VERIFICATION_LADDER.md` turns the proposal of 30 Dec 2026
+  into eight work packages in two lots, with a specification per module; `configs/loops/verification_ladder_loop.yaml` fixes who produces and who verifies
+  (Claude Code and agy, never the same family) and the stop criteria. Plan only: the modules come in later pull requests. No tier is set.
+
 ### Security
 - **The statement lock now covers definitions** (`agora_control.lean_lock`): a candidate could keep the text of a theorem, replace a definition behind it by something trivial, and get Tier A from `verify_lean_file`. The
   caller now gives the definitions (`expected_context`); without them, a candidate that declares its own definitions for a locked statement gets no tier. Lean comments are read as Lean reads them (nested, and not
