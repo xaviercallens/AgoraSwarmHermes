@@ -310,6 +310,21 @@ def test_dot_components_are_not_repository_names(bad):
     assert lots_from_events([ver(1, repo=bad)]).orphan_verdicts == 1
 
 
+@pytest.mark.parametrize("bad", ["-rf", "-x/r", "o/-r", "--help", "-"])
+def test_a_repository_component_with_a_leading_dash_is_refused(bad):
+    """D5: the one repository rule of the ladder (shared with the pairing card) refuses a leading dash."""
+    with pytest.raises(ValueError, match="repository name"):
+        lot("c", repo=bad)
+    with pytest.raises(ValueError, match="repository name"):
+        pending([], bad)
+    assert lots_from_events([req(1, repo=bad)]).malformed_requests == 1
+
+
+@pytest.mark.parametrize("good", ["a-b", "o/r-2", "o-1/r", "a--b", "x-"])
+def test_a_dash_inside_a_repository_name_is_accepted(good):  # control
+    assert pending([lot("a", repo=good)], good) == 1
+
+
 @pytest.mark.parametrize("good", ["...", ".github", "o/.github", "a.b", "o/r.", "o/.r", "a..b", "o/a..b"])
 def test_names_that_only_contain_dots_are_still_repository_names(good):
     """Control of D4: only a whole component made of one or two dots is refused."""

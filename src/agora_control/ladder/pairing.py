@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from agora_control.ladder._validate import require_repo
 from agora_control.routing import DEFAULT_MAX_PENDING_REVIEWS, VERIFICATION_LEVELS, check_review_counts
 
 TASK_TYPES: tuple[str, ...] = (
@@ -83,9 +84,13 @@ class PairDecision:
 
 def check_families(producers: tuple[str, ...], verifier_family: str, audited_family: str | None = None) -> None:
     """Refuse a pairing where any producer (or the audited author) shares the verifier's family."""
+    try:
+        agents = list(producers)
+    except TypeError:
+        raise ValueError(f"producers must be a sequence of agent names: got {producers!r}") from None
     families = []
-    for agent in producers:
-        if agent not in AGENT_FAMILIES:
+    for agent in agents:
+        if not isinstance(agent, str) or agent not in AGENT_FAMILIES:
             raise ValueError(f"unknown producer: {agent!r}")
         families.append(AGENT_FAMILIES[agent])
     if audited_family is not None:
@@ -113,6 +118,8 @@ def _check_review_dir(directory: str) -> str:
 
 def _check_card(card: TaskCard) -> str:
     """Refuse a bad card; return the normalised review directory."""
+    if not isinstance(card, TaskCard):
+        raise ValueError(f"card must be a TaskCard: got {type(card).__name__}")
     for name in ("task_type", "verification_kind", "repo", "review_dir"):
         value = getattr(card, name)
         if not isinstance(value, str) or not value.strip():
@@ -126,9 +133,7 @@ def _check_card(card: TaskCard) -> str:
         raise ValueError(f"no route for task_type {card.task_type!r} with verification_kind {card.verification_kind!r}")
     if card.verification_kind == "recompute" and card.task_type in REREAD_TASKS:
         raise ValueError(f"{card.task_type} is re-read, not recomputed: verification_kind must be 'review' or 'human'")
-    repo_parts = PurePosixPath(card.repo.replace("\\", "/")).parts
-    if card.repo != card.repo.strip() or not card.repo.isprintable() or ".." in repo_parts:
-        raise ValueError(f"repo is not a plain repository name: {card.repo!r}")
+    require_repo(card.repo, "repo")  # the rule of review_capacity: name or owner/name, never a path
     return _check_review_dir(card.review_dir)
 
 
@@ -170,7 +175,8 @@ def plan_pair(
     check_families(producers, verifier_family, audited_family)
 
     levels = VERIFICATION_LEVELS[card.verification_kind]
-    queued = pending_reviews >= max_pending_reviews
+    # A final audit produces nothing, so a full review queue does not hold it back.
+    queued = pending_reviews >= max_pending_reviews and card.task_type != "final_audit"
     if queued:
         producers = ()
         reason += (

@@ -178,3 +178,79 @@ def test_plan_pair_checks_families_before_answering(monkeypatch):
 def test_records_are_frozen(value):
     with pytest.raises(dataclasses.FrozenInstanceError):
         value.review_dir = "elsewhere"
+
+
+# ---------------------------------------------------------------- repository name, final audit in a full queue, wrong types
+
+@pytest.mark.parametrize(
+    "repo",
+    ["/abs/path", "/", "-rf", "-x/name", "owner/-name", "owner/name/extra", "./demo", "owner/.", "a b", "a\tb", "a\0b", "é/x", "a//b", "a/", "/a"],
+)
+def test_refuses_a_repo_that_is_a_path_or_an_option(repo):
+    with pytest.raises(ValueError, match="repo"):
+        plan_pair(card(repo=repo), 0)
+
+
+@pytest.mark.parametrize("repo", ["demo", "owner/name", "a.b_c-d/e.f", "x", "a-b"])
+def test_accepts_a_plain_repository_name(repo):  # control of the repository rule
+    assert plan_pair(card(repo=repo), 0).verifier == "agy"
+
+
+def test_pairing_and_review_capacity_share_one_repository_rule():
+    from agora_control.ladder import review_capacity
+
+    for repo in ("/abs", "-x", "owner/-x", "a/../b", "owner/name", "demo"):
+        try:
+            review_capacity.pending([], repo)
+            capacity_accepts = True
+        except ValueError:
+            capacity_accepts = False
+        try:
+            plan_pair(card(repo=repo), 0)
+            pairing_accepts = True
+        except ValueError:
+            pairing_accepts = False
+        assert capacity_accepts == pairing_accepts, repo
+
+
+@pytest.mark.parametrize("audited,verifier", [("anthropic", "agy"), ("google", "claude")])
+@pytest.mark.parametrize("kind", ["review", "human"])
+@pytest.mark.parametrize("pending", [2, 3, 99])
+def test_final_audit_is_not_queued_when_the_review_queue_is_full(audited, verifier, kind, pending):
+    full = plan_pair(card("final_audit", kind), pending, producer_family_for_audit=audited)
+    assert full.queued is False and full.verifier == verifier and full.producers == ()
+    assert "Queued" not in full.reason and "queue" not in full.reason.lower()
+    empty = plan_pair(card("final_audit", kind), 0, producer_family_for_audit=audited)
+    assert empty.queued is False and empty.reason == full.reason
+
+
+def test_final_audit_in_a_queue_with_no_room_is_not_queued_and_still_checks_the_counts():
+    assert plan_pair(card("final_audit", "review"), 0, max_pending_reviews=0, producer_family_for_audit="anthropic").queued is False
+    with pytest.raises(ValueError, match=">= 0"):
+        plan_pair(card("final_audit", "review"), -1, producer_family_for_audit="anthropic")
+
+
+def test_every_other_task_is_still_queued_when_the_queue_is_full():  # control of the final-audit exception
+    for task_type, kind in (("specification", "review"), ("hand_proof", "human"), ("recompute", "recompute"),
+                            ("literature", "review"), ("lean_proof", "exact"), ("code_with_tests", "exact")):
+        assert plan_pair(card(task_type, kind), 2).queued is True, task_type
+
+
+@pytest.mark.parametrize("wrong", [None, 5, "card", ("specification", "review", "demo", "reviews/lot1"), {"task_type": "x"}, object()])
+def test_a_card_that_is_not_a_task_card_is_refused_with_value_error(wrong):
+    with pytest.raises(ValueError, match="TaskCard"):
+        plan_pair(wrong, 0)
+
+
+def test_a_task_card_subclass_is_still_accepted():  # control of the type check
+    class Mine(TaskCard):
+        pass
+
+    assert plan_pair(Mine("specification", "review", "demo", "reviews/lot1"), 0).verifier == "agy"
+
+
+@pytest.mark.parametrize("producers", [None, 5, object(), [["claude"]], [{"a": 1}], [["agy"], "claude"], [None], [5]])
+def test_check_families_refuses_wrong_typed_producers_with_value_error(producers):
+    with pytest.raises(ValueError):
+        check_families(producers, "google")
+    check_families(["claude"], "google")  # control: a list of names is as good as a tuple

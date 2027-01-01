@@ -10,17 +10,13 @@ from datetime import datetime, timedelta
 import json
 import math
 from pathlib import Path
-import re
 from typing import Any, Iterable, NamedTuple
 
-from agora_control.ladder._validate import parse_utc, require_path
+from agora_control.ladder._validate import parse_utc, require_path, require_repo
 from agora_control.routing import DEFAULT_MAX_PENDING_REVIEWS, RouteDecision, route_task
 
 REQUEST_KIND = "review_request"
 VERDICT_KIND = "review_verdict"
-
-# "name" or "owner/name", in the ASCII characters GitHub allows; a "." or ".." component is refused apart.
-_REPO_RE = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?")
 
 
 def _parse_utc(value: Any) -> datetime:
@@ -37,11 +33,7 @@ def _require_name(value: Any, field: str) -> str:
 
 
 def _require_repo(value: Any, field: str) -> str:
-    _require_name(value, field)
-    # '.' and '..' fit the character set but name no repository (they are path components).
-    if _REPO_RE.fullmatch(value) is None or any(part in (".", "..") for part in value.split("/")):
-        raise ValueError(f"{field} is not a repository name: {value!r}")
-    return value
+    return require_repo(value, field)  # the one repository-name rule of the ladder
 
 
 def _require_count(value: Any, field: str) -> int:
