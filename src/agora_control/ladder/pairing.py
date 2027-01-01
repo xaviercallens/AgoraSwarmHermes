@@ -88,6 +88,10 @@ def check_families(producers: tuple[str, ...], verifier_family: str, audited_fam
         agents = list(producers)
     except TypeError:
         raise ValueError(f"producers must be a sequence of agent names: got {producers!r}") from None
+    if not agents and not isinstance(producers, (tuple, list)):  # '' and {} are not 'no producer'
+        raise ValueError(f"producers must be a tuple or a list when empty: got {producers!r}")
+    if not isinstance(verifier_family, str):
+        raise ValueError(f"verifier_family must be a string: got {verifier_family!r}")
     families = []
     for agent in agents:
         if not isinstance(agent, str) or agent not in AGENT_FAMILIES:

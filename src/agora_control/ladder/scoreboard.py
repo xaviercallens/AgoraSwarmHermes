@@ -6,14 +6,13 @@ a result that no verifier judged (``accepted`` is None) is neither accepted nor 
 
 from __future__ import annotations
 
-from datetime import datetime
 import json
 import math
 from pathlib import Path
 import re
 from typing import Iterable, Mapping
 
-from agora_control.ladder._validate import require_path
+from agora_control.ladder._validate import parse_utc, require_path
 from agora_control.routing import VERIFICATION_LEVELS
 
 ROW_FIELDS = (
@@ -36,8 +35,6 @@ TASK_TYPES = (
     "hand_proof",
     "final_audit",
 )
-# One accepted form on every supported Python: fromisoformat alone differs between versions.
-_UTC_FORM = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.([0-9]{3}){1,2})?(Z|\+00:00)")
 # Families are lower-case identifiers, so that a change of case cannot open a second family.
 _FAMILY_FORM = re.compile(r"[a-z][a-z0-9_]*")
 SUMMARY_FIELDS = (
@@ -63,12 +60,8 @@ def _check_family(field: str, value: object) -> None:
 
 
 def _check_utc(value: object) -> None:
-    if not isinstance(value, str) or not _UTC_FORM.fullmatch(value):
-        raise ValueError(f"utc must be YYYY-MM-DDTHH:MM:SS[.fff[fff]] followed by Z or +00:00: {value!r}")
-    try:
-        datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ValueError(f"utc is not a real date and time: {value!r}") from exc
+    """The timestamp form of the whole ladder: ``YYYY-MM-DDTHH:MM:SS[.f]Z`` (``parse_utc``)."""
+    parse_utc(value, "utc")
 
 
 def _check_cost(value: object) -> None:
@@ -109,6 +102,8 @@ def _validate_rows(rows: Iterable[Mapping]) -> list[dict]:
         items = list(rows)
     except TypeError:
         raise ValueError(f"rows must be an iterable of mappings, got {type(rows).__name__}") from None
+    if not items and not isinstance(rows, (list, tuple)):  # '' and {} are not 'no rows'
+        raise ValueError(f"rows must be a list or a tuple when empty, got {type(rows).__name__}")
     checked = [_validate_row(row) for row in items]
     families: dict[str, str] = {}
     for row in checked:
@@ -229,7 +224,11 @@ def _cell(field: str, value: object) -> str:
     if field == "acceptance_rate":
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"acceptance_rate must be a number or None: {value!r}")
-        return f"{value:.6g}"
+        try:
+            finite = math.isfinite(value)
+        except OverflowError:  # an integer too large for a float
+            finite = False
+        return f"{value:.6g}" if finite else "-"
     # A cell stays on one line: every character that does not print (newline, tab, line separator,
     # zero-width) becomes a space. Then the two characters that would end or split a cell are escaped.
     text = "".join(char if char.isprintable() else " " for char in str(value))

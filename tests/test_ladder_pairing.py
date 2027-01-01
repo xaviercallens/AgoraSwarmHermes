@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 
 import pytest
 
@@ -247,6 +248,30 @@ def test_a_task_card_subclass_is_still_accepted():  # control of the type check
         pass
 
     assert plan_pair(Mine("specification", "review", "demo", "reviews/lot1"), 0).verifier == "agy"
+
+
+@pytest.mark.parametrize("producers", ["", {}, set(), b""])
+def test_check_families_refuses_an_empty_non_sequence(producers):
+    """R6: '' was read as an empty cascade."""
+    with pytest.raises(ValueError, match="tuple or a list"):
+        check_families(producers, "google")
+    check_families((), "google")  # control: an empty tuple or list is an empty cascade
+    check_families([], "google")
+
+
+@pytest.mark.parametrize("family", [None, 5, b"google", ["google"], object()])
+def test_check_families_refuses_a_verifier_family_that_is_not_a_string(family):
+    """R6: None never shares a family, so the check passed silently."""
+    with pytest.raises(ValueError, match="verifier_family"):
+        check_families(("claude",), family)
+    with pytest.raises(ValueError, match="verifier_family"):
+        check_families((), family, "google")
+    check_families(("claude",), "google")  # control
+
+
+def test_plan_pair_default_queue_limit_is_pinned():
+    """The plan (WP7): two lots waiting for review close the production queue."""
+    assert inspect.signature(plan_pair).parameters["max_pending_reviews"].default == 2
 
 
 @pytest.mark.parametrize("producers", [None, 5, object(), [["claude"]], [{"a": 1}], [["agy"], "claude"], [None], [5]])

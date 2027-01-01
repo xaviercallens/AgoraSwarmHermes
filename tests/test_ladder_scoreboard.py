@@ -96,7 +96,7 @@ def test_bad_shape_is_refused(row):
 @pytest.mark.parametrize("kind", sorted(VERIFICATION_LEVELS))
 def test_append_and_load_round_trip(tmp_path, kind):
     path = tmp_path / "board.jsonl"
-    first = make_row(verification_kind=kind, cost_usd=2, utc="2026-12-31T10:00:00+00:00")
+    first = make_row(verification_kind=kind, cost_usd=2, utc="2026-12-31T10:00:00Z")
     second = make_row(accepted=None, canary_found=False)
     sb.append_row(path, first)
     sb.append_row(str(path), second)
@@ -153,9 +153,43 @@ def test_every_task_type_of_the_plan_is_accepted(task_type):
     assert list(sb.summarise([make_row(task_type=task_type)])) == [("gwaya", task_type)]
 
 
-@pytest.mark.parametrize("utc", ["2026-12-31T10:00:00.123Z", "2026-12-31T10:00:00.123456+00:00"])
+@pytest.mark.parametrize(
+    "utc", ["2026-12-31T10:00:00.123Z", "2026-12-31T10:00:00.123456Z", "2026-12-31T10:00:00.5Z", "2026-12-31T10:00:00.1234Z"]
+)
 def test_fractional_seconds_are_accepted(utc):
+    """R6: the shared parser takes 1 to 6 digits, like the canary ledger."""
     assert sb.summarise([make_row(utc=utc)])
+
+
+@pytest.mark.parametrize(
+    "utc",
+    ["2026-12-31T10:00:00+00:00", "2026-12-31T10:00:00.123+00:00", "2026-12-31T10:00:00.1234567Z", "2026-12-31T10:00:00.Z"],
+)
+def test_the_canonical_timestamp_is_the_only_form(utc):
+    with pytest.raises(ValueError, match="utc"):
+        sb.summarise([make_row(utc=utc)])
+
+
+@pytest.mark.parametrize("make_empty", [lambda: "", dict, set, lambda: iter(()), lambda: b""])
+def test_an_empty_non_sequence_is_not_a_list_of_rows(make_empty):
+    """R6: '' and {} were read as no rows."""
+    for function in (sb.summarise, sb.accepted_local_ratio, sb.ready_for_learned_router):
+        with pytest.raises(ValueError, match="rows"):
+            function(make_empty())
+    assert sb.summarise([]) == {} and sb.summarise(()) == {}  # control: an empty list or tuple is no rows
+
+
+@pytest.mark.parametrize("rate", [float("nan"), float("inf"), float("-inf"), 10**400])
+def test_a_non_finite_rate_is_printed_as_a_dash(rate):
+    """R6: 'nan' and 'inf' in a cell are not a rate."""
+    table = sb.render_markdown({("gwaya", "lean_proof"): {**ONE_ROW_STATS, "acceptance_rate": rate}})
+    assert "| - |" in table.splitlines()[2] and "nan" not in table and "inf" not in table
+    assert "| 0.5 |" in sb.render_markdown({("gwaya", "lean_proof"): {**ONE_ROW_STATS, "acceptance_rate": 0.5}})  # control
+
+
+def test_ready_for_learned_router_default_is_pinned():
+    """The plan (WP6): a learned router needs at least 200 judged results per task type."""
+    assert inspect.signature(sb.ready_for_learned_router).parameters["min_per_task_type"].default == 200
 
 
 @pytest.mark.parametrize("first,second", TWO_FAMILIES)
