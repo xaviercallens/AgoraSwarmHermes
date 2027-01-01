@@ -532,8 +532,24 @@ def test_record_plant_refuses_hidden_or_padded_verifier(ledger, verifier):
 
 def test_record_plant_accepts_visible_repo_names(ledger):
     plant(ledger, "L1", repo="owner/some-repo")
-    plant(ledger, "L2", repo="my repo", salt=lot_salt("L2"))
+    plant(ledger, "L2", repo="my-repo.v2", salt=lot_salt("L2"))
     assert canary.detection_rates(ledger) == {}
+
+
+@pytest.mark.parametrize(
+    "repo", ["..", ".", "../x", "a/..", "/abs/path", "/", "-rf", "owner/-x", "my repo", "a/b/c", "a//b", "x\ud800y", "caf\u00e9"]
+)
+def test_record_plant_refuses_what_is_not_a_repository_name(ledger, repo):
+    """R2: the repository rule is the one of review_capacity, not only 'no hidden character'."""
+    refused_unchanged(ledger, lambda: plant(ledger, repo=repo), "repo")
+    assert not ledger.exists()
+
+
+@pytest.mark.parametrize("repo", ["..", "my repo", "-rf", "/abs"])
+def test_a_ledger_plant_with_a_bad_repo_is_refused_on_read(ledger, repo):
+    ledger.write_text(plant_line(repo=repo))
+    with pytest.raises(ValueError, match="repo"):
+        canary.report_counts(ledger, "L1")
 
 
 def test_outcome_with_a_hidden_character_in_the_description_is_refused(ledger):

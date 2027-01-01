@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from agora_control.ladder._validate import parse_utc, require_name, require_path, require_text
+from agora_control.ladder._validate import parse_utc, require_path, require_repo, require_text
 
 SALT_BYTES = 32
 
@@ -92,7 +92,7 @@ def _require_utc(value: object) -> datetime:
 
 def _check_plant(entry: dict) -> None:
     _require_lot_id(entry["lot_id"])
-    require_name(entry["repo"], "repo")
+    require_repo(entry["repo"], "repo")
     _require_verifier(entry["verifier"])
     commitment = entry["commitment"]
     if not isinstance(commitment, str) or not _HEX_64.fullmatch(commitment):
