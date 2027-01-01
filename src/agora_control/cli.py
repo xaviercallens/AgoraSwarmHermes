@@ -22,6 +22,8 @@ from agora_control.integrations.lean4_certificate import (
 from agora_control.integrations.lean4_oracle import verify_lean_file
 from agora_control.integrations.redis_stm_collector import RedisCliClient
 from agora_control.ladder.cli import register as register_ladder, run as run_ladder
+from agora_control.ladder.pairing import TaskCard, plan_pair
+from agora_control.ladder.review_capacity import load_ledger, lots_from_events, pending
 from agora_control.loops.daily_posttrain_engine import run_daily_dream_posttraining_cycle
 from agora_control.loops.dream_lora_rl_pipeline import verify_p0_nullspace_lora_and_grpo_step
 from agora_control.loops.egm_goldfish_verifier import (
@@ -29,7 +31,7 @@ from agora_control.loops.egm_goldfish_verifier import (
     run_egm_goldfish_t4_verification,
 )
 from agora_control.loops.nightly_distillation_loop import run_nightly_cycle
-from agora_control.loops.pr_swarm_loop import parse_pr_task_contract, plan_pr_dispatch
+from agora_control.loops.pr_swarm_loop import PRTaskContract, parse_pr_task_contract, plan_pr_dispatch
 from agora_control.loops.socrate_hermes_eval_loop import FOUR_STAGE_LADDER, OPENWEIGHT_CASCADE_ORDER
 from agora_control.node_fidelity.cli import add_parser as add_node_parser, run as run_node
 from agora_control.hourly_improve.cli import add_parser as add_autonomy_parser, run as run_autonomy
@@ -41,7 +43,7 @@ from agora_control.loops.t4_gpu_execution import (
     probe_t4_device,
 )
 from agora_control.ratchet import run_ratchet
-from agora_control.routing import route_task
+from agora_control.routing import DEFAULT_MAX_PENDING_REVIEWS, VERIFICATION_LEVELS, route_task
 from agora_control.second_brain.mcp_server import serve_stdio
 from agora_control.second_brain.tri_store import compile_wiki_to_cypher
 from agora_control.second_brain.wiki_engine import ingest_page, lint_wiki, query_wiki, seal_raw_manifest
@@ -49,6 +51,31 @@ from agora_control.second_brain.wiki_engine import ingest_page, lint_wiki, query
 
 def _print_json(data: object) -> None:
     sys.stdout.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def _verification_block(contract: PRTaskContract, verification_kind: str, ledger: Path | None) -> dict[str, object]:
+    """Advisory verification block of `loop plan`; raises ValueError on an unusable ledger or repository."""
+    pending_reviews = 0
+    if ledger is not None:
+        pending_reviews = pending(lots_from_events(load_ledger(ledger)).lots, contract.repo)
+    block: dict[str, object] = {
+        "verification_kind": verification_kind,
+        "levels_required": list(VERIFICATION_LEVELS[verification_kind]),
+        "review_ledger": str(ledger) if ledger is not None else None,
+        "pending_reviews": pending_reviews,
+        "queued": pending_reviews >= DEFAULT_MAX_PENDING_REVIEWS,
+        "pairing": None,
+    }
+    if contract.task_type is not None and contract.review_dir is not None:
+        card = TaskCard(contract.task_type, verification_kind, contract.repo, contract.review_dir)
+        try:
+            pairing = asdict(plan_pair(card, pending_reviews))
+        except ValueError as exc:  # advisory: a card that cannot be paired is reported, never a failure of the plan
+            block["pairing_error"] = str(exc)
+        else:
+            block["pairing"] = pairing
+            block["queued"] = pairing["queued"]
+    return block
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -168,6 +195,12 @@ def main(argv: list[str] | None = None) -> int:
     l_plan = lsub.add_parser("plan", help="Parse a PR body's agora_task block and print its dispatch plan")
     l_plan.add_argument("--pr-body", type=Path, required=True, help="File holding the PR/Issue description")
     l_plan.add_argument("--worktrees-root", type=Path, default=None, help="Override Disk-2 worktrees root")
+    l_plan.add_argument(
+        "--review-ledger",
+        type=Path,
+        default=None,
+        help="JSONL of review events; counts the lots waiting for review in the advisory verification block",
+    )
 
     args = parser.parse_args(argv)
     paths = AgoraPaths.resolve(control_root=args.control_root)
@@ -388,6 +421,13 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, KeyError) as exc:
             _print_json({"accepted": False, "reason": f"invalid agora_task contract: {exc}"})
             return 2
+        verification: dict[str, object] | None = None
+        if contract.verification_kind is not None:
+            try:
+                verification = _verification_block(contract, contract.verification_kind, args.review_ledger)
+            except ValueError as exc:
+                _print_json({"accepted": False, "reason": f"invalid review ledger: {exc}"})
+                return 2
         plan = plan_pr_dispatch(
             contract,
             goal_register=reg,
@@ -395,7 +435,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         out = asdict(plan)
         out["worktree_dir"] = str(plan.worktree_dir) if plan.worktree_dir else None
-        _print_json({"contract": asdict(contract), "plan": out})
+        report: dict[str, object] = {"contract": asdict(contract), "plan": out}
+        if verification is not None:
+            report["verification"] = verification  # advisory: never changes the plan or the exit code
+        _print_json(report)
         return 0 if plan.accepted else 1
 
     return 1
