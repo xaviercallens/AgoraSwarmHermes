@@ -8,7 +8,7 @@ import unicodedata
 import pytest
 
 from agora_control.ladder import blind_pack
-from agora_control.ladder.blind_pack import build_blind_pack, verify_blind_pack
+from agora_control.ladder.blind_pack import UnreadableArchiveError, build_blind_pack, verify_blind_pack
 
 EXCLUDE = ["results/*"]
 
@@ -340,8 +340,16 @@ def test_verify_refuses_compressed_broken_and_absent(tmp_path):
     compressed = make_tar(tmp_path / "t.tgz", info_for("a"), mode="w:gz")
     (tmp_path / "junk").write_bytes(b"junk" * 300)
     for path in (compressed, tmp_path / "junk", tmp_path / "absent"):
-        with pytest.raises(ValueError, match="cannot read the archive"):
+        with pytest.raises(UnreadableArchiveError, match="cannot read the archive"):
             verify_blind_pack(path, EXCLUDE)
+
+
+def test_unreadable_archive_error_is_a_value_error_and_a_leak_is_not_one(tmp_path):
+    assert issubclass(UnreadableArchiveError, ValueError)
+    leaky = make_tar(tmp_path / "t.tar", info_for("results/x"))
+    with pytest.raises(ValueError, match="excluded file") as excinfo:
+        verify_blind_pack(leaky, ["results/**"])
+    assert not isinstance(excinfo.value, UnreadableArchiveError)
 
 
 def test_verify_argument_refusals(tmp_path):

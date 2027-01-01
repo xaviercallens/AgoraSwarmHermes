@@ -223,9 +223,26 @@ def test_verify_pack_refuses_a_non_canonical_archive(tmp_path, capsys):
         tar.addfile(info, io.BytesIO(b"x = 1"))
     code, payload, _ = ladder_json(capsys, "verify-pack", "--archive", forged, "--exclude", "results/**")
     assert code == 1 and payload["accepted"] is False
+
+
+@pytest.mark.parametrize("content", [b"not a tar archive" * 100, b"", b"\x00" * 5])
+def test_verify_pack_unreadable_archive_is_exit_2(tmp_path, capsys, content):
+    # WP8: a corrupt, empty or non-tar file is a bad input (exit 2), not a verdict (exit 1).
     garbage = tmp_path / "garbage.tar"
-    garbage.write_bytes(b"not a tar archive" * 100)
-    assert ladder_json(capsys, "verify-pack", "--archive", garbage, "--exclude", "results/**")[0] == 1
+    garbage.write_bytes(content)
+    invalid(capsys, "verify-pack", "--archive", garbage, "--exclude", "results/**")
+
+
+def test_verify_pack_truncated_archive_is_exit_2(repo, tmp_path, capsys):
+    good = tmp_path / "good.tar"
+    ladder(capsys, *pack_args(repo, good))
+    data = good.read_bytes()
+    assert len(data) > 600
+    truncated = tmp_path / "truncated.tar"
+    truncated.write_bytes(data[:600])  # inside the data of the first member
+    invalid(capsys, "verify-pack", "--archive", truncated, "--exclude", "results/**")
+    # control: the complete archive is still read
+    assert ladder_json(capsys, "verify-pack", "--archive", good, "--exclude", "results/**")[0] == 0
 
 
 def test_verify_pack_missing_archive_is_exit_2(tmp_path, capsys):

@@ -294,6 +294,10 @@ def build_blind_pack(
     return manifest
 
 
+class UnreadableArchiveError(ValueError):
+    """The archive file cannot be read or is not a tar archive (a bad input, not a verdict on its content)."""
+
+
 def verify_blind_pack(tar_path, exclude_globs, forbidden_strings=()):
     """Re-read an archive and return its member names, or refuse it.
 
@@ -322,7 +326,7 @@ def verify_blind_pack(tar_path, exclude_globs, forbidden_strings=()):
                 seen.add(name)
                 files.append((name, member.mode, data))
     except (OSError, tarfile.TarError) as exc:
-        raise ValueError(f"cannot read the archive: {exc}") from exc
+        raise UnreadableArchiveError(f"cannot read the archive: {exc}") from exc
     if not files:
         raise ValueError("the archive is empty")
     if any(mode not in _FILE_MODES.values() for _name, mode, _data in files):

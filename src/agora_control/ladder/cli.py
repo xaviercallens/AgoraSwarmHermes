@@ -91,8 +91,10 @@ def _verify_pack(args: argparse.Namespace) -> int:
         pass
     try:
         members = blind_pack.verify_blind_pack(args.archive, args.exclude, args.forbid)
+    except blind_pack.UnreadableArchiveError:
+        raise  # a corrupt, truncated or non-tar file is a bad input: exit 2, like an absent file
     except ValueError as exc:
-        # The archive exists: what the module refuses is its content, a verdict and not a bad call.
+        # A well-formed archive: what the module refuses is its content, a verdict and not a bad call.
         _emit({"accepted": False, "reason": " ".join(str(exc).split())})
         return EXIT_REFUSED
     _emit({"accepted": True, "members": members})
