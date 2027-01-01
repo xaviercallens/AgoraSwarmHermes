@@ -344,8 +344,10 @@ def test_second_reveal_for_one_lot_is_refused(tmp_path, capsys):
     refused_reveal(capsys, ledger, sealed["salt"])
 
 
-def test_reveal_refused_when_the_ledger_does_not_exist(tmp_path, capsys):
-    refused_reveal(capsys, tmp_path / "missing.jsonl", canary.new_salt().hex())
+def test_reveal_with_a_ledger_that_does_not_exist_is_exit_2_and_creates_nothing(tmp_path, capsys):
+    missing = tmp_path / "missing.jsonl"
+    invalid(capsys, "canary-reveal", "--ledger", missing, "--lot-id", "lot-1", "--salt", "00" * 32, "--description", "x")
+    assert not missing.exists()
 
 
 def test_reveal_with_a_salt_that_is_not_hexadecimal_is_exit_2(tmp_path, capsys):
@@ -354,6 +356,190 @@ def test_reveal_with_a_salt_that_is_not_hexadecimal_is_exit_2(tmp_path, capsys):
 
 def test_reveal_with_an_unreadable_ledger_is_exit_2(tmp_path, capsys):
     invalid(capsys, "canary-reveal", "--ledger", tmp_path, "--lot-id", "lot-1", "--salt", "00" * 32, "--description", "x")  # a directory
+
+
+def planted_ledger(tmp_path: Path, capsys, name: str = "canary.jsonl") -> tuple[Path, str]:
+    ledger = tmp_path / name
+    return ledger, seal(capsys, *plant_args(ledger))[1]["salt"]
+
+
+def invalid_reveal(capsys, ledger: Path, **changes: object) -> None:
+    """A reveal with one bad argument is exit 2 and leaves the ledger as it was."""
+    args = {"lot-id": "lot-1", "salt": "00" * 32, "description": "off-by-one in the loop bound", "utc": UTC_OUTCOME}
+    args.update({key.replace("_", "-"): value for key, value in changes.items()})
+    before = ledger.read_bytes() if ledger.is_file() else None
+    argv: list[object] = ["canary-reveal", "--ledger", ledger]
+    for key, value in args.items():
+        argv += [f"--{key}", value]
+    invalid(capsys, *argv)
+    assert (ledger.read_bytes() if ledger.is_file() else None) == before
+
+
+@pytest.mark.parametrize(
+    "salt",
+    ["", "zz" * 32, "00" * 31, "00" * 33, " " + "00" * 32, "00 " * 31 + "00", "+" + "0" * 63, "0x" + "00" * 31],
+)
+def test_reveal_with_a_malformed_salt_is_exit_2(tmp_path, capsys, salt):
+    ledger, _ = planted_ledger(tmp_path, capsys)
+    invalid_reveal(capsys, ledger, salt=salt)
+
+
+def test_reveal_accepts_an_upper_case_salt(tmp_path, capsys):  # control of the salt check
+    ledger, salt = planted_ledger(tmp_path, capsys)
+    assert reveal(capsys, ledger, salt.upper())[0] == 0
+
+
+@pytest.mark.parametrize("lot_id", ["bad lot", "", "lot\n1", "abc/"])
+def test_reveal_with_a_malformed_lot_id_is_exit_2(tmp_path, capsys, lot_id):
+    ledger, salt = planted_ledger(tmp_path, capsys)
+    invalid_reveal(capsys, ledger, lot_id=lot_id, salt=salt)
+
+
+@pytest.mark.parametrize(
+    "utc",
+    ["", "yesterday", "2026-12-31T10:00:00+00:00", "2026-12-31", "2026-13-31T10:00:00Z", "2026-12-31T10:00:00 Z", "2026-12-31T10:00:00Z\n"],
+)
+def test_reveal_with_a_malformed_utc_is_exit_2(tmp_path, capsys, utc):
+    ledger, salt = planted_ledger(tmp_path, capsys)
+    invalid_reveal(capsys, ledger, salt=salt, utc=utc)
+
+
+def test_reveal_dated_before_its_plant_is_exit_2(tmp_path, capsys):
+    ledger, salt = planted_ledger(tmp_path, capsys)
+    invalid_reveal(capsys, ledger, salt=salt, utc="2026-12-29T10:00:00Z")
+
+
+@pytest.mark.parametrize("description", ["", "   ", "off-by-one\nin the loop", "tab\tsep", "zero\u200bwidth"])
+def test_reveal_with_a_malformed_description_is_exit_2(tmp_path, capsys, description):
+    ledger, salt = planted_ledger(tmp_path, capsys)
+    invalid_reveal(capsys, ledger, salt=salt, description=description)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"not json\n",
+        b"{}\n",
+        b'{"kind": "plant"}\n',
+        b"truncated line without newline",
+        b"\xff\xfe\n",
+    ],
+)
+def test_reveal_with_a_corrupt_ledger_is_exit_2(tmp_path, capsys, content):
+    ledger = tmp_path / "canary.jsonl"
+    ledger.write_bytes(content)
+    invalid_reveal(capsys, ledger)
+
+
+def test_reveal_with_a_ledger_that_is_already_inconsistent_is_exit_2(tmp_path, capsys):
+    # Two lots closed with one salt: the second line is corruption of the ledger, not a refused reveal.
+    ledger, salt = planted_ledger(tmp_path, capsys)
+    assert reveal(capsys, ledger, salt, "--found")[0] == 0
+    lines = ledger.read_text(encoding="utf-8").splitlines()
+    plant = json.loads(lines[0])
+    second_commitment = canary.seal("another defect", bytes.fromhex(salt))
+    forged_plant = {**plant, "lot_id": "lot-2", "commitment": second_commitment}
+    forged_outcome = {**json.loads(lines[1]), "lot_id": "lot-2", "description": "another defect"}
+    with ledger.open("a", encoding="utf-8") as handle:
+        for entry in (forged_plant, forged_outcome):
+            handle.write(json.dumps(entry, sort_keys=True) + "\n")
+    invalid_reveal(capsys, ledger, lot_id="lot-3", salt=salt)
+
+
+def test_reveal_with_a_read_only_ledger_is_exit_2(tmp_path, capsys):
+    ledger, salt = planted_ledger(tmp_path, capsys)
+    ledger.chmod(0o444)
+    if os.access(ledger, os.W_OK):
+        pytest.skip("permissions are not enforced for this user")
+    invalid_reveal(capsys, ledger, salt=salt)
+
+
+def test_reveal_of_a_reused_salt_is_refused_with_exit_1(tmp_path, capsys):
+    ledger, salt = planted_ledger(tmp_path, capsys)
+    assert reveal(capsys, ledger, salt, "--found")[0] == 0
+    # A second lot sealed with the salt that lot-1 has just made public.
+    canary.record_plant(ledger, "lot-2", "owner/repo", "agy", canary.seal("second defect", bytes.fromhex(salt)), UTC_PLANT)
+    before = ledger.read_bytes()
+    code, payload, err = reveal(capsys, ledger, salt, lot_id="lot-2", description="second defect")
+    assert (code, payload["recorded"], err) == (1, False, "")
+    assert "already revealed" in payload["reason"]
+    assert ledger.read_bytes() == before
+
+
+def test_reveal_of_a_closed_lot_and_of_an_unknown_lot_name_their_reason(tmp_path, capsys):
+    ledger, salt = planted_ledger(tmp_path, capsys)
+    assert reveal(capsys, ledger, salt)[0] == 0
+    assert "already has an outcome" in reveal(capsys, ledger, salt)[1]["reason"]
+    assert "no canary was planted" in reveal(capsys, ledger, salt, lot_id="lot-9")[1]["reason"]
+
+
+def test_seal_with_an_empty_utc_is_exit_2(tmp_path, capsys):
+    ledger = tmp_path / "canary.jsonl"
+    invalid(capsys, "canary-seal", "--description", "x", *plant_args(ledger)[:-2], "--utc", "")  # not "now" in disguise
+    assert not ledger.exists()
+
+
+# ---------------------------------------------------------------- verify-pack: malformed calls are exit 2
+
+def built_archive(repo: Path, tmp_path: Path, capsys, name: str = "blind.tar") -> Path:
+    out = tmp_path / name
+    assert ladder(capsys, *pack_args(repo, out))[0] == 0
+    return out
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("--exclude", ""),  # an empty glob
+        ("--forbid", ""),  # an empty forbidden string
+        ("--exclude", "**/" * 7 + "x"),  # a glob that is too expensive
+    ],
+)
+def test_verify_pack_with_a_malformed_argument_is_exit_2(repo, tmp_path, capsys, extra):
+    out = built_archive(repo, tmp_path, capsys)
+    invalid(capsys, "verify-pack", "--archive", out, "--exclude", "results/**", *extra)
+
+
+def test_verify_pack_with_an_unreadable_archive_is_exit_2(repo, tmp_path, capsys):
+    out = built_archive(repo, tmp_path, capsys)
+    out.chmod(0)
+    if os.access(out, os.R_OK):
+        pytest.skip("permissions are not enforced for this user")
+    invalid(capsys, "verify-pack", "--archive", out, "--exclude", "results/**")
+
+
+def test_verify_pack_still_refuses_with_exit_1_when_the_arguments_are_well_formed(repo, tmp_path, capsys):
+    leaky = tmp_path / "leaky.tar"
+    ladder(capsys, *pack_args(repo, leaky, exclude=("src/**",)))
+    assert ladder_json(capsys, "verify-pack", "--archive", leaky, "--exclude", "results/**")[0] == 1
+    assert ladder_json(capsys, "verify-pack", "--archive", leaky, "--exclude", "src/**", "--forbid", "SECRET")[0] == 1
+
+
+# ---------------------------------------------------------------- pack --manifest-out
+
+def test_pack_manifest_out_writes_the_manifest_elsewhere(repo, tmp_path, capsys):
+    kept = tmp_path / "orchestrator"
+    kept.mkdir()
+    handed = tmp_path / "reviewer"
+    handed.mkdir()
+    out = handed / "blind.tar"
+    manifest_path = kept / "blind.manifest.json"
+    code, manifest, _ = ladder_json(capsys, *pack_args(repo, out, "--manifest-out", manifest_path))
+    assert code == 0
+    assert json.loads(manifest_path.read_text(encoding="utf-8")) == manifest
+    assert sorted(path.name for path in handed.iterdir()) == ["blind.tar"]  # nothing beside the archive
+
+
+def test_pack_manifest_out_refusals_are_exit_2_and_write_nothing(repo, tmp_path, capsys):
+    taken = tmp_path / "taken.json"
+    taken.write_text("keep", encoding="utf-8")
+    invalid(capsys, *pack_args(repo, tmp_path / "a.tar", "--manifest-out", taken))  # never overwritten
+    assert taken.read_text(encoding="utf-8") == "keep" and not (tmp_path / "a.tar").exists()
+    same = tmp_path / "b.tar"
+    invalid(capsys, *pack_args(repo, same, "--manifest-out", same))  # the archive is not its own manifest
+    assert not same.exists()
+    invalid(capsys, *pack_args(repo, tmp_path / "c.tar", "--manifest-out", tmp_path / "no" / "dir" / "m.json"))
+    assert not (tmp_path / "c.tar").exists()
 
 
 # ---------------------------------------------------------------- capacity

@@ -1,7 +1,11 @@
 """``agora-ctl ladder``: thin command-line facade over the ladder modules (work package WP8).
 
-Every subcommand calls one module of this package and adds no check of its own.
-Exit codes: 0 accepted, 1 refused, 2 invalid input (one line on stderr, never a traceback).
+Every subcommand calls one module of this package. The only checks made here are the ones that tell
+a malformed call from a refusal (a flag, a file that must exist, a salt that must be 64 hexadecimal
+characters), which the module would report the same way.
+Exit codes: 0 accepted, 1 refused by the verification logic (a leaking archive, a reveal that does not
+open its commitment, an unknown lot, a second outcome, a reused salt), 2 invalid input (a malformed
+argument, a missing or unreadable or corrupt file; one line on stderr, never a traceback).
 Output is JSON on stdout, except ``scoreboard --markdown`` which prints the table.
 Nothing here sets an epistemic tier: ``stamp`` only formats and reads a proposed one.
 """
@@ -12,10 +16,14 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable
 
 from agora_control.ladder import blind_pack, canary, levels, review_capacity, scope, scoreboard
+from agora_control.ladder._validate import parse_utc, require_text
+
+_SALT_HEX = re.compile(r"[0-9A-Fa-f]{%d}" % (2 * canary.SALT_BYTES))
 
 EXIT_ACCEPTED = 0
 EXIT_REFUSED = 1
@@ -69,6 +77,7 @@ def _pack(args: argparse.Namespace) -> int:
         args.exclude,
         overlay=_overlay(args.overlay),
         forbidden_strings=args.forbid,
+        manifest_out=args.manifest_out,
     )
     _emit(manifest)
     return EXIT_ACCEPTED
@@ -77,6 +86,9 @@ def _pack(args: argparse.Namespace) -> int:
 def _verify_pack(args: argparse.Namespace) -> int:
     if not Path(args.archive).is_file():
         raise ValueError(f"archive not found: {args.archive}")
+    blind_pack.check_arguments(args.exclude, args.forbid)  # a bad call is exit 2, not a verdict
+    with open(args.archive, "rb"):  # an unreadable archive is an OSError, so exit 2
+        pass
     try:
         members = blind_pack.verify_blind_pack(args.archive, args.exclude, args.forbid)
     except ValueError as exc:
@@ -95,21 +107,30 @@ def _canary_seal(args: argparse.Namespace) -> int:
     commitment = canary.seal(args.description, salt)
     payload: dict[str, Any] = {"commitment": commitment, "salt": salt.hex(), "planted": False}
     if args.ledger is not None:
-        canary.record_plant(args.ledger, args.lot_id, args.repo, args.verifier, commitment, args.utc or _now_utc())
+        canary.record_plant(
+            args.ledger, args.lot_id, args.repo, args.verifier, commitment, _now_utc() if args.utc is None else args.utc
+        )
         payload["planted"] = True
     _emit(payload)
     return EXIT_ACCEPTED
 
 
 def _canary_reveal(args: argparse.Namespace) -> int:
+    if _SALT_HEX.fullmatch(args.salt) is None:
+        raise ValueError(f"--salt must be {2 * canary.SALT_BYTES} hexadecimal characters")
+    salt = bytes.fromhex(args.salt)
+    require_text(args.description, "--description")
+    utc = _now_utc() if args.utc is None else args.utc
+    parse_utc(utc, "--utc")
+    # "r+b" fails on a missing, unreadable, read-only or directory ledger without creating or changing
+    # it: such a ledger is a bad call, and a failed append would otherwise read as a refusal.
+    with open(args.ledger, "r+b"):
+        pass
+    canary.detection_rates(args.ledger)  # a corrupt ledger raises a plain ValueError: exit 2
     try:
-        salt = bytes.fromhex(args.salt)
-    except ValueError:
-        raise ValueError("--salt must be hexadecimal") from None
-    try:
-        canary.record_outcome(args.ledger, args.lot_id, args.found, salt, args.description, args.utc or _now_utc())
-    except ValueError as exc:
-        # An unknown or closed lot, or a reveal that does not open the commitment, is refused.
+        canary.record_outcome(args.ledger, args.lot_id, args.found, salt, args.description, utc)
+    except canary.Refusal as exc:
+        # An unknown or closed lot, a reused salt or a reveal that does not open the commitment.
         _emit({"recorded": False, "reason": " ".join(str(exc).split())})
         return EXIT_REFUSED
     _emit({"recorded": True, "lot_id": args.lot_id, "found": args.found})
@@ -172,7 +193,11 @@ def register(subparsers: Any) -> argparse.ArgumentParser:
     p = command("pack", _pack, "Build the blind archive of a commit and its manifest")
     p.add_argument("--repo", required=True)
     p.add_argument("--commit", required=True)
-    p.add_argument("--out", required=True, help="archive to write; the manifest goes next to it")
+    p.add_argument("--out", required=True, help="archive to write; the manifest goes next to it unless --manifest-out is given")
+    p.add_argument(
+        "--manifest-out",
+        help="write the manifest here instead; keep it with the orchestrator, away from the reviewer",
+    )
     p.add_argument("--exclude", action="append", required=True, help="glob to leave out (repeat)")
     p.add_argument("--overlay", action="append", default=[], help="ARCHIVE_PATH=LOCAL_FILE replacing a file in the archive only")
     p.add_argument("--forbid", action="append", default=[], help="string that must not appear in any kept file")

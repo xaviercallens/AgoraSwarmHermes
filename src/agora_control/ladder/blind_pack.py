@@ -56,6 +56,16 @@ def _exclusions(exclude_globs) -> list[str]:
     return patterns
 
 
+def check_arguments(exclude_globs, forbidden_strings=()) -> None:
+    """Refuse malformed exclusion globs or forbidden strings, before any archive is read.
+
+    ``verify_blind_pack`` and ``build_blind_pack`` run the same checks; a front end calls this
+    first to tell a bad call from a refused archive.
+    """
+    _exclusions(exclude_globs)
+    _string_list(forbidden_strings, "forbidden_strings")
+
+
 def _path(value) -> Path:
     try:
         return Path(value)
@@ -208,11 +218,17 @@ def _write_new(outputs) -> None:
         raise ValueError(f"cannot write the output: {exc}") from exc
 
 
-def build_blind_pack(repo, commit, out_path, exclude_globs, overlay=None, forbidden_strings=()):
+def build_blind_pack(
+    repo, commit, out_path, exclude_globs, overlay=None, forbidden_strings=(), manifest_out=None
+):
     """Write the blind archive of ``commit`` and its manifest; return the manifest.
 
     ``overlay`` maps a kept path to the ``str`` or ``bytes`` that replaces its content in the
     archive only. Existing output files are never overwritten.
+
+    The manifest holds the commit and the hash of every file, so it lets a reader of the repository
+    find an overlaid file. By default it is written next to the archive; give ``manifest_out`` to
+    write it elsewhere, and keep it with the orchestrator, out of the reviewer's reach.
     """
     patterns = _exclusions(exclude_globs)
     forbidden = _string_list(forbidden_strings, "forbidden_strings")
@@ -221,7 +237,9 @@ def build_blind_pack(repo, commit, out_path, exclude_globs, overlay=None, forbid
     elif not isinstance(overlay, Mapping):
         raise ValueError("overlay must be a mapping of path to str or bytes")
     out = _path(out_path)
-    manifest_path = Path(f"{out}.manifest.json")
+    manifest_path = Path(f"{out}.manifest.json") if manifest_out is None else _path(manifest_out)
+    if os.path.abspath(manifest_path) == os.path.abspath(out):
+        raise ValueError("the manifest and the archive cannot be the same file")
     for target in (out, manifest_path):
         if os.path.lexists(target):
             raise ValueError(f"output already exists: {target.name}")
