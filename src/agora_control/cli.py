@@ -69,12 +69,9 @@ def _verification_block(contract: PRTaskContract, verification_kind: str, ledger
     if contract.task_type is not None and contract.review_dir is not None:
         card = TaskCard(contract.task_type, verification_kind, contract.repo, contract.review_dir)
         try:
-            pairing = asdict(plan_pair(card, pending_reviews))
+            block["pairing"] = asdict(plan_pair(card, pending_reviews))
         except ValueError as exc:  # advisory: a card that cannot be paired is reported, never a failure of the plan
             block["pairing_error"] = str(exc)
-        else:
-            block["pairing"] = pairing
-            block["queued"] = pairing["queued"]
     return block
 
 
