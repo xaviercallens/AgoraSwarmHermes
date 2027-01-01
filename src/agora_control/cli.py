@@ -23,7 +23,7 @@ from agora_control.integrations.lean4_oracle import verify_lean_file
 from agora_control.integrations.redis_stm_collector import RedisCliClient
 from agora_control.ladder.cli import register as register_ladder, run as run_ladder
 from agora_control.ladder.pairing import TaskCard, plan_pair
-from agora_control.ladder.review_capacity import load_ledger, lots_from_events, pending
+from agora_control.ladder.review_capacity import LedgerLots, load_ledger, lots_from_events, pending
 from agora_control.loops.daily_posttrain_engine import run_daily_dream_posttraining_cycle
 from agora_control.loops.dream_lora_rl_pipeline import verify_p0_nullspace_lora_and_grpo_step
 from agora_control.loops.egm_goldfish_verifier import (
@@ -53,15 +53,20 @@ def _print_json(data: object) -> None:
     sys.stdout.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def _verification_block(contract: PRTaskContract, verification_kind: str, ledger: Path | None) -> dict[str, object]:
-    """Advisory verification block of `loop plan`; raises ValueError on an unusable ledger or repository."""
-    lots = None
-    orphans: int | None = None
-    if ledger is not None:
-        loaded = lots_from_events(load_ledger(ledger))
-        if loaded.malformed_requests:  # such a request may hide a waiting lot: the queue would look emptier than it is
-            raise ValueError(f"the ledger holds {loaded.malformed_requests} malformed review request(s): the queue cannot be counted")
-        lots, orphans = loaded.lots, loaded.orphan_verdicts
+def _read_review_ledger(ledger: Path) -> LedgerLots:
+    """Read the lots of a review ledger; raises ValueError when it is unreadable or malformed."""
+    loaded = lots_from_events(load_ledger(ledger))
+    if loaded.malformed_requests:  # such a request may hide a waiting lot: the queue would look emptier than it is
+        raise ValueError(f"the ledger holds {loaded.malformed_requests} malformed review request(s): the queue cannot be counted")
+    return loaded
+
+
+def _verification_block(
+    contract: PRTaskContract, verification_kind: str, ledger: Path | None, loaded: LedgerLots | None
+) -> dict[str, object]:
+    """Advisory verification block of `loop plan`; `loaded` is what was read from `ledger`, if one was given."""
+    lots = loaded.lots if loaded is not None else None
+    orphans = loaded.orphan_verdicts if loaded is not None else None
     block: dict[str, object] = {
         "verification_kind": verification_kind,
         "levels_required": list(VERIFICATION_LEVELS[verification_kind]),
@@ -210,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
         "--review-ledger",
         type=Path,
         default=None,
-        help="JSONL of review events; counts the lots waiting for review in the advisory verification block",
+        help="JSONL of review events (always checked, exit 2 if unusable); the lots waiting are counted in the advisory verification block",
     )
 
     args = parser.parse_args(argv)
@@ -432,13 +437,15 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, KeyError) as exc:
             _print_json({"accepted": False, "reason": f"invalid agora_task contract: {exc}"})
             return 2
+        # A ledger that was given is always read and checked, even when the contract asks for no verification.
+        try:
+            loaded = _read_review_ledger(args.review_ledger) if args.review_ledger is not None else None
+        except ValueError as exc:
+            _print_json({"accepted": False, "reason": f"invalid review ledger: {exc}"})
+            return 2
         verification: dict[str, object] | None = None
         if contract.verification_kind is not None:
-            try:
-                verification = _verification_block(contract, contract.verification_kind, args.review_ledger)
-            except ValueError as exc:
-                _print_json({"accepted": False, "reason": f"invalid review ledger: {exc}"})
-                return 2
+            verification = _verification_block(contract, contract.verification_kind, args.review_ledger, loaded)
         plan = plan_pr_dispatch(
             contract,
             goal_register=reg,

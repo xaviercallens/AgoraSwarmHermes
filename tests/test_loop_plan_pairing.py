@@ -140,8 +140,22 @@ def test_no_verification_kind_means_no_block_and_unchanged_keys(plan):
     assert out["contract"]["task_type"] is None and out["contract"]["review_dir"] is None
 
 
-def test_the_ledger_is_not_read_without_verification_kind(plan):
-    code, out = plan(body(), ledger="not json at all\n")
+@pytest.mark.parametrize(
+    "ledger", ["not json at all\n", '{"kind": "review_request", "utc": "2027-01-01T00:00:00Z"}\n']
+)
+def test_a_bad_ledger_is_exit_2_without_verification_kind_too(plan, ledger):
+    code, out = plan(body(), ledger=ledger)
+    assert code == 2 and out["accepted"] is False and out["reason"].startswith("invalid review ledger: ")
+    assert "contract" not in out
+
+
+def test_a_missing_ledger_is_exit_2_without_verification_kind(plan):
+    code, out = plan(body(), "--review-ledger", str(plan.tmp / "nowhere.jsonl"))
+    assert code == 2 and "ledger not found" in out["reason"]
+
+
+def test_control_a_good_ledger_without_verification_kind_adds_no_block(plan):
+    code, out = plan(body(), ledger=request("a", 1) + "\n" + request("b", 2) + "\n")
     assert code == 0 and set(out) == {"contract", "plan"}
 
 
