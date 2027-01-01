@@ -139,15 +139,41 @@ def _canary_reveal(args: argparse.Namespace) -> int:
     return EXIT_ACCEPTED
 
 
+def _canary_status(args: argparse.Namespace) -> int:
+    with open(args.ledger, "rb"):
+        pass
+    rates = canary.detection_rates(args.ledger)
+    payload: dict[str, Any] = {"rates": rates}
+    if args.verifier is not None:
+        alone = canary.may_review_alone(args.ledger, args.verifier, args.min_found, args.window)
+        payload.update(
+            {
+                "verifier": args.verifier,
+                "may_review_alone": alone.allowed,
+                "reason": alone.reason,
+                "min_found": args.min_found,
+                "window": args.window,
+            }
+        )
+        _emit(payload)
+        return EXIT_ACCEPTED if alone.allowed else EXIT_REFUSED
+    _emit(payload)
+    return EXIT_ACCEPTED
+
+
 def _capacity(args: argparse.Namespace) -> int:
     ledger = review_capacity.lots_from_events(review_capacity.load_ledger(args.ledger))
     may_open = review_capacity.can_open_production(ledger.lots, args.repo, args.max_pending)
+    now_utc = _now_utc() if args.now_utc is None else args.now_utc
+    overdue = review_capacity.queue_overdue(ledger.lots, args.repo, now_utc, args.max_pending, args.max_days)
     _emit(
         {
             "repo": args.repo,
             "pending": review_capacity.pending(ledger.lots, args.repo),
             "max_pending": args.max_pending,
             "may_open_production": may_open,
+            "overdue": overdue,
+            "max_days": args.max_days,
             "orphan_verdicts": ledger.orphan_verdicts,
             "malformed_requests": ledger.malformed_requests,
         }
@@ -225,10 +251,18 @@ def register(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--found", action="store_true", help="the verifier found the planted error")
     p.add_argument("--utc", help="timestamp of the outcome (default: now)")
 
+    p = command("canary-status", _canary_status, "Show canary detection rates and check if a verifier may review alone")
+    p.add_argument("--ledger", required=True)
+    p.add_argument("--verifier", help="check may_review_alone for this verifier; exit 1 when below threshold")
+    p.add_argument("--min-found", type=int, default=2)
+    p.add_argument("--window", type=int, default=5)
+
     p = command("capacity", _capacity, "Count the lots waiting for review; exit 1 when no production lot may open")
     p.add_argument("--ledger", required=True)
     p.add_argument("--repo", required=True)
     p.add_argument("--max-pending", type=int, default=2)
+    p.add_argument("--now-utc", help="reference timestamp for overdue check (default: now)")
+    p.add_argument("--max-days", type=int, default=7)
 
     p = command("scoreboard", _scoreboard, "Summarise the result rows")
     p.add_argument("--rows", required=True)
