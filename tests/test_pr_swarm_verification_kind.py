@@ -118,6 +118,13 @@ def test_dispatch_refuses_a_register_that_is_not_one(register, tmp_path):
         plan_pr_dispatch(parse_pr_task_contract(body()), goal_register=register, worktrees_root=tmp_path)
 
 
+@pytest.mark.parametrize("root", ["", " ", "\n", "a\x00b"])
+def test_dispatch_refuses_an_empty_blank_or_nul_root(root):
+    """R3: an empty root would be read as the current directory."""
+    with pytest.raises(ValueError, match="worktrees_root"):
+        plan_pr_dispatch(parse_pr_task_contract(body()), goal_register=_register(), worktrees_root=root)
+
+
 @pytest.mark.parametrize("root", [None, 5, b"wt", ["wt"], object()])
 def test_dispatch_refuses_a_root_that_is_not_a_path(root):
     with pytest.raises(ValueError, match="worktrees_root"):
