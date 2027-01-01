@@ -38,7 +38,7 @@ def ver(day: int, lot_id: str = "a", repo: str = "r") -> dict:
 
 
 def test_review_lot_is_frozen_and_accepts_utc_forms():
-    item = ReviewLot("r", "a", "2026-12-01T00:00:00.5+00:00", "2026-12-01T00:00:01Z")
+    item = ReviewLot("r", "a", "2026-12-01T00:00:00.5Z", "2026-12-01T00:00:01Z")
     with pytest.raises(dataclasses.FrozenInstanceError):
         item.verdict_utc = None  # type: ignore[misc]
 
@@ -295,6 +295,30 @@ def test_disguised_repo_names_are_refused(bad):
     assert lots_from_events([req(1, repo=bad)]).malformed_requests == 1
 
 
+@pytest.mark.parametrize("bad", [".", "..", "../..", "o/..", "../r", "./r", "o/.", ".\\.", "../../.."])
+def test_dot_components_are_not_repository_names(bad):
+    """D4: '.' and '..' fit the character set but are path components, not repositories."""
+    with pytest.raises(ValueError):
+        lot("c", repo=bad)
+    with pytest.raises(ValueError):
+        can_open_production([], bad)
+    with pytest.raises(ValueError):
+        pending([], bad)
+    with pytest.raises(ValueError):
+        queue_overdue([], bad, NOW)
+    assert lots_from_events([req(1, repo=bad)]).malformed_requests == 1
+    assert lots_from_events([ver(1, repo=bad)]).orphan_verdicts == 1
+
+
+@pytest.mark.parametrize("good", ["...", ".github", "o/.github", "a.b", "o/r.", "o/.r", "a..b", "o/a..b"])
+def test_names_that_only_contain_dots_are_still_repository_names(good):
+    """Control of D4: only a whole component made of one or two dots is refused."""
+    item = lot("a", repo=good)
+    assert pending([item], good) == 1
+    assert not can_open_production([item], good, max_pending=1)
+    assert lots_from_events([req(1, repo=good)]).malformed_requests == 0
+
+
 @pytest.mark.parametrize("bad", [" a", "a ", "a\u200b"])
 def test_disguised_lot_ids_are_refused(bad):
     with pytest.raises(ValueError):
@@ -312,7 +336,7 @@ def test_repo_names_are_compared_without_case():
 
 
 def test_request_at_the_time_of_the_closing_verdict_reopens():
-    again = event("review_request", "2026-12-04T00:00:00.0+00:00")
+    again = event("review_request", "2026-12-04T00:00:00.0Z")
     events = [req(1), ver(4), again]
     for order in itertools.permutations(events):
         result = lots_from_events(order)
@@ -444,3 +468,84 @@ def test_queue_overdue_reads_a_generator_once():
 def test_bad_types_and_bounds_are_value_errors(call):
     with pytest.raises(ValueError):
         call()
+
+
+@pytest.mark.parametrize(
+    "utc",
+    ["2026-12-31T10:00:00Z", "2026-12-31T10:00:00.5Z", "2026-12-31T10:00:00.123456Z"],
+)
+def test_canonical_timestamps_are_accepted_in_lots_events_and_now(utc):
+    ReviewLot("r", "a", utc, None)
+    assert lots_from_events([event("review_request", utc)]).malformed_requests == 0
+    assert queue_overdue([], "r", utc) is False
+
+
+@pytest.mark.parametrize(
+    "utc",
+    [
+        "20261231T100000Z", "20261231T100000.5Z", "2026-12-31T10:00:00+00:00", "2026-12-31T10:00:00.5+00:00",
+        "2026-12-31T10:00:00", "2026-12-31", "2026-12-31T10:00:00.Z", "2026-12-31T10:00:00.1234567Z",
+        "2026-12-31T10:00:00Z\n", "\uff12\uff10\uff12\uff16-12-31T10:00:00Z", "2026-02-30T10:00:00Z",
+    ],
+)
+def test_other_timestamp_forms_are_refused_everywhere(utc):
+    """D11: the same rule as in the canary ledger, whatever the entry point."""
+    with pytest.raises(ValueError):
+        ReviewLot("r", "a", utc, None)
+    with pytest.raises(ValueError):
+        ReviewLot("r", "a", NOW, utc)
+    with pytest.raises(ValueError):
+        queue_overdue([], "r", utc)
+    with pytest.raises(ValueError):
+        append_event("unused.jsonl", event("review_request", utc))
+    assert lots_from_events([event("review_request", utc)]).malformed_requests == 1
+    assert lots_from_events([event("review_verdict", utc)]).orphan_verdicts == 1
+
+
+@pytest.mark.parametrize("bad", ["a\x00b", "a\x00", "\x00", "a\u2028b", "a\u2029b", "a\u202eb", "a\u00adb"])
+def test_names_with_control_or_invisible_characters_are_refused(bad):
+    with pytest.raises(ValueError):
+        lot(bad)
+    with pytest.raises(ValueError):
+        lot("a", repo=bad)
+    assert lots_from_events([event("review_request", NOW, lot_id=bad)]).malformed_requests == 1
+
+
+@pytest.mark.parametrize("bad", [None, 5, "abc", b"abc", {"a": 1}, [None], ["a"], [lot("a"), {"repo": "r"}], object()])
+def test_lots_of_the_wrong_type_are_a_value_error(bad):
+    """D12: no TypeError or AttributeError for a lots argument that is not a collection of ReviewLot."""
+    for call in (
+        lambda: pending(bad, "r"),
+        lambda: can_open_production(bad, "r"),
+        lambda: queue_overdue(bad, "r", NOW),
+        lambda: route_with_capacity("p", bad, "r", verification_kind="exact"),
+    ):
+        with pytest.raises(ValueError):
+            call()
+    assert pending(iter([lot("a")]), "r") == 1  # control: any iterable of lots is read
+
+
+@pytest.mark.parametrize("bad", [None, 5, "abc", b"abc", {"kind": "review_request"}, object()])
+def test_events_of_the_wrong_type_are_a_value_error(bad):
+    with pytest.raises(ValueError, match="events"):
+        lots_from_events(bad)
+    assert lots_from_events(iter([req(1)])).lots == lots_from_events([req(1)]).lots  # control
+
+
+@pytest.mark.parametrize("bad", [None, 5, b"ledger.jsonl", ["ledger.jsonl"], object()])
+def test_ledger_path_of_the_wrong_type_is_a_value_error(bad):
+    with pytest.raises(ValueError, match="path"):
+        load_ledger(bad)
+    with pytest.raises(ValueError, match="path"):
+        append_event(bad, req(1))
+
+
+def test_ledger_path_that_is_a_directory_is_a_value_error(tmp_path):
+    with pytest.raises(ValueError, match="cannot read ledger"):
+        load_ledger(tmp_path)
+    with pytest.raises(ValueError, match="cannot append"):
+        append_event(tmp_path, req(1))
+    assert list(tmp_path.iterdir()) == []
+    path = tmp_path / "ledger.jsonl"  # control: a file path in the same directory works, as str or Path
+    append_event(str(path), req(1))
+    assert len(load_ledger(path)) == 1

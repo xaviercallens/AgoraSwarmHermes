@@ -191,6 +191,27 @@ def test_main_invalid_inputs(repo, tmp_path):
     assert main(["--help"]) == 2  # help must not read as "in scope"
 
 
+def test_empty_repo_path_never_means_the_current_directory(repo, tmp_path, monkeypatch, capsys):
+    """D6: ``--repo ""`` used to run git in the current directory and give a verdict."""
+    base = git(repo, "rev-parse", "HEAD").strip()
+    head = commit(repo, {"reviews/r.md": "ok\n"})
+    request = tmp_path / "request.md"
+    monkeypatch.chdir(repo)
+    # Control: the same call with an explicit directory gives a verdict.
+    assert main(["--base", base, "--head", head, "--request", str(request), "--repo", "."]) == 0
+    capsys.readouterr()
+    assert main(["--base", base, "--head", head, "--request", str(request), "--repo", ""]) == 2
+    assert "repository path" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", ["", None, 5, b".", Path(".")])
+def test_git_helper_refuses_empty_or_non_string_repo(bad):
+    from agora_control.ladder.scope import _git
+
+    with pytest.raises(ValueError, match="repository path"):
+        _git(bad, "status")
+
+
 def test_main_unrelated_histories(repo):
     base = git(repo, "rev-parse", "HEAD").strip()
     git(repo, "switch", "-q", "--orphan", "other")
@@ -412,3 +433,42 @@ def test_script_lists_names_the_console_cannot_encode(repo):
 def test_refused_allowed_paths_mapping_is_named():
     with pytest.raises(ValueError, match="allowed_paths must be a list"):
         parse_review_scope(request_text("review_scope: {allowed_paths: {src: 1}}\n"))
+
+
+@pytest.mark.parametrize("output", [None, 5, b"M\ta\n", ["M\ta"], object()])
+def test_name_status_of_the_wrong_type_is_a_value_error(output):
+    """D12: no AttributeError or TypeError for a wrong-type argument."""
+    with pytest.raises(ValueError, match="string"):
+        changed_paths_from_name_status(output)
+    assert changed_paths_from_name_status("") == []  # control
+
+
+def test_run_refuses_a_directory_or_a_wrong_type_as_request(repo, tmp_path):
+    """D12: IsADirectoryError, FileNotFoundError and TypeError become ValueError (``main`` hid them as exit 2)."""
+    from agora_control.ladder.scope import _run
+
+    base = git(repo, "rev-parse", "HEAD").strip()
+    head = commit(repo, {"reviews/r.md": "ok\n"})
+    directory = tmp_path / "a_directory"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="cannot be read"):
+        _run(base, head, str(directory), str(repo))
+    with pytest.raises(ValueError, match="cannot be found"):
+        _run(base, head, str(tmp_path / "missing.md"), str(repo))
+    for bad in (None, 5, b"request.md"):
+        with pytest.raises(ValueError, match="must be a path"):
+            _run(base, head, bad, str(repo))
+    # Control: a readable request in the same place gives a verdict.
+    assert _run(base, head, str(tmp_path / "request.md"), str(repo)).in_scope
+
+
+@pytest.mark.parametrize("status", ["R999", "C999", "R101", "C101", "R200", "R150", "R1000", "R-10", "R+10", "R\uff11\uff10\uff10", "R"])
+def test_rename_or_copy_score_above_100_is_refused(status):
+    """R999: a similarity score is 000 to 100."""
+    with pytest.raises(ValueError, match="unknown status"):
+        changed_paths_from_name_status(f"{status}\told\tnew\n")
+
+
+@pytest.mark.parametrize("status", ["R000", "R001", "R075", "R099", "R100", "C000", "C100", "R5", "R95"])
+def test_rename_or_copy_score_up_to_100_is_read(status):
+    assert changed_paths_from_name_status(f"{status}\told\tnew\n") == ["old", "new"]

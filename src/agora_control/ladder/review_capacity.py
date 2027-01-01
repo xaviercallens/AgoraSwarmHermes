@@ -13,23 +13,19 @@ from pathlib import Path
 import re
 from typing import Any, Iterable, NamedTuple
 
+from agora_control.ladder._validate import parse_utc, require_path
 from agora_control.routing import DEFAULT_MAX_PENDING_REVIEWS, RouteDecision, route_task
 
 REQUEST_KIND = "review_request"
 VERDICT_KIND = "review_verdict"
 
-_UTC_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(?:Z|\+00:00)")
-# "name" or "owner/name", in the ASCII characters GitHub allows.
+# "name" or "owner/name", in the ASCII characters GitHub allows; a "." or ".." component is refused apart.
 _REPO_RE = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?")
 
 
 def _parse_utc(value: Any) -> datetime:
-    """Parse ``YYYY-MM-DDTHH:MM:SS[.f](Z|+00:00)``; anything else is refused."""
-    match = _UTC_RE.fullmatch(value) if isinstance(value, str) else None
-    if match is None:
-        raise ValueError(f"not an ISO 8601 UTC timestamp: {value!r}")
-    base, fraction = match.groups()
-    return datetime.fromisoformat(f"{base}.{(fraction or '').ljust(6, '0')}+00:00")
+    """Parse ``YYYY-MM-DDTHH:MM:SS[.f]Z``; anything else is refused (same rule as the canary ledger)."""
+    return parse_utc(value, "timestamp")
 
 
 def _require_name(value: Any, field: str) -> str:
@@ -42,7 +38,8 @@ def _require_name(value: Any, field: str) -> str:
 
 def _require_repo(value: Any, field: str) -> str:
     _require_name(value, field)
-    if _REPO_RE.fullmatch(value) is None:
+    # '.' and '..' fit the character set but name no repository (they are path components).
+    if _REPO_RE.fullmatch(value) is None or any(part in (".", "..") for part in value.split("/")):
         raise ValueError(f"{field} is not a repository name: {value!r}")
     return value
 
@@ -78,10 +75,24 @@ class LedgerLots(NamedTuple):
     malformed_requests: int
 
 
+def _collection(values: Any, what: str) -> list[Any]:
+    """Read a collection argument once; a value that is not one (or a text or a mapping) is refused."""
+    if isinstance(values, (str, bytes, dict)):
+        raise ValueError(f"{what} must be a collection, got {type(values).__name__}")
+    try:
+        return list(values)
+    except TypeError:
+        raise ValueError(f"{what} must be a collection, got {type(values).__name__}") from None
+
+
 def _of_repo(lots: Iterable[ReviewLot], repo: str) -> list[ReviewLot]:
     """Lots of ``repo``; repository names are compared without case, as GitHub does."""
     wanted = _require_repo(repo, "repo").casefold()
-    return [lot for lot in lots if lot.repo.casefold() == wanted]
+    items = _collection(lots, "lots")
+    for item in items:
+        if not isinstance(item, ReviewLot):
+            raise ValueError(f"not a ReviewLot: {item!r}")
+    return [lot for lot in items if lot.repo.casefold() == wanted]
 
 
 def _waiting(lots: Iterable[ReviewLot], repo: str) -> list[ReviewLot]:
@@ -126,7 +137,7 @@ def lots_from_events(events: Iterable[Any]) -> LedgerLots:
     """
     usable: list[tuple[datetime, int, str, str, str]] = []
     orphans = malformed = 0
-    for event in events:
+    for event in _collection(events, "events"):
         kind = event.get("kind") if isinstance(event, dict) else None
         if isinstance(event, dict) and not isinstance(kind, str):
             malformed += 1
@@ -191,8 +202,9 @@ def load_ledger(path: str | Path) -> list[dict[str, Any]]:
 
     A bad line includes a duplicate key and a number that is not finite.
     """
+    source = require_path(path, "path")
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = source.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise ValueError(f"ledger not found: {path}") from None
     except OSError as exc:
@@ -226,7 +238,7 @@ def append_event(path: str | Path, event: dict[str, Any]) -> None:
         line = json.dumps(event, sort_keys=True, allow_nan=False) + "\n"
     except (TypeError, RecursionError) as exc:
         raise ValueError(f"event is not JSON serialisable: {exc}") from exc
-    target = Path(path)
+    target = require_path(path, "path")
     try:
         content = target.read_bytes() if target.exists() else b""
         if content and not content.endswith(b"\n"):

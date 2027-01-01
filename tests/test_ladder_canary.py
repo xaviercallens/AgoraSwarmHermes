@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import json
 
 import pytest
@@ -59,8 +60,9 @@ def test_seal_refuses_empty_description(text):
 
 def test_shifted_split_cannot_open_a_commitment():
     salt = b"s" * 32
-    commitment = canary.seal("a\nb", salt)
+    commitment = hashlib.sha256(salt + b"\n" + b"a\nb").hexdigest()  # a description with a newline can no longer be sealed
     assert not canary.verify_reveal(commitment, salt + b"\na", "b")
+    assert not canary.verify_reveal(commitment, salt, "a\nb")
 
 
 def test_new_salt_is_32_random_bytes():
@@ -114,8 +116,8 @@ def test_record_plant_refuses_bad_fields(ledger, field, value):
     refused_unchanged(ledger, lambda: canary.record_plant(ledger, **args))
 
 
-def test_record_plant_accepts_explicit_zero_offset(ledger):
-    canary.record_plant(ledger, "L1", "r", "agy", "a" * 64, "2026-12-31T10:00:00+00:00")
+def test_record_plant_accepts_fractional_seconds(ledger):
+    canary.record_plant(ledger, "L1", "r", "agy", "a" * 64, "2026-12-31T10:00:00.5Z")
     assert ledger.exists()
 
 
@@ -231,6 +233,12 @@ PLANT_1_OTHER = canary.seal("another defect", SALT)
         (outcome_line(), "unknown lot"),
         (plant_line() + outcome_line(lot_id="l1"), "unknown lot"),
         (plant_line() + outcome_line() + outcome_line(), "second outcome"),
+        (
+            plant_line() + outcome_line()
+            + plant_line(lot_id="L2", commitment=canary.seal("another defect", SALT))
+            + outcome_line(lot_id="L2", description="another defect"),
+            "already revealed",
+        ),
         (plant_line() + outcome_line(lot_id=["L1"]), "lot_id"),
         (plant_line() + outcome_line(description="edited by hand"), "does not match"),
         (plant_line() + outcome_line(description=None), "does not match"),
@@ -372,7 +380,7 @@ def test_lot_id_differing_by_case_is_not_a_new_lot(ledger):
 
 def test_ledger_lines_store_exactly_what_was_recorded(ledger):
     commitment = canary.seal(TEXT, SALT)
-    planted, closed = "2026-12-30T08:00:00Z", "2026-12-31T09:30:00+00:00"
+    planted, closed = "2026-12-30T08:00:00Z", "2026-12-31T09:30:00.25Z"
     canary.record_plant(ledger, "L7", "owner/some-repo", "claude", commitment, planted)
     canary.record_outcome(ledger, "L7", False, SALT, TEXT, closed)
     assert [json.loads(line) for line in ledger.read_text().splitlines()] == [
@@ -398,7 +406,7 @@ def test_ledger_lines_store_exactly_what_was_recorded(ledger):
 @pytest.mark.parametrize(
     "planted, closed, accepted",
     [
-        ("2026-12-31T10:00:00Z", "2026-12-31T10:00:00+00:00", True),
+        ("2026-12-31T10:00:00Z", "2026-12-31T10:00:00.000001Z", True),
         ("2026-12-31T10:00:00Z", "2026-12-31T10:00:00.5Z", True),
         ("2026-12-31T10:00:00.5Z", "2026-12-31T10:00:00Z", False),
         ("2026-12-31T10:00:00Z", "2020-01-01T00:00:00Z", False),
@@ -449,3 +457,180 @@ def test_verify_reveal_uses_a_constant_time_compare(monkeypatch):
     commitment = canary.seal(TEXT, SALT)
     assert canary.verify_reveal(commitment, SALT, TEXT)
     assert calls == [(commitment, commitment)]
+
+
+def test_salt_already_revealed_for_another_lot_is_refused(ledger):
+    """D9 (reduced): a revealed salt belongs to one lot; reusing it for a second lot is refused."""
+    plant(ledger, "L1", text="first defect", salt=SALT)
+    plant(ledger, "L2", text="second defect", salt=SALT)  # sealed with the same salt: the plant cannot be seen
+    close(ledger, "L1", True, text="first defect", salt=SALT)
+    refused_unchanged(ledger, lambda: close(ledger, "L2", True, text="second defect", salt=SALT), "already revealed")
+    assert not canary.report_counts(ledger, "L2")
+    assert canary.detection_rates(ledger) == {"agy": {"found": 1, "closed": 1}}
+
+
+def test_fresh_salts_close_lots_of_the_same_verifier(ledger):
+    """Control of D9: the same text with another salt is no reuse, and both lots close."""
+    plant(ledger, "L1", salt=lot_salt("L1"))
+    plant(ledger, "L2", salt=lot_salt("L2"))
+    close(ledger, "L1", True, salt=lot_salt("L1"))
+    close(ledger, "L2", False, salt=lot_salt("L2"))
+    assert canary.detection_rates(ledger) == {"agy": {"found": 1, "closed": 2}}
+
+
+def test_salt_reuse_message_does_not_echo_the_salt(ledger):
+    plant(ledger, "L1", text="first defect")
+    plant(ledger, "L2", text="second defect")
+    close(ledger, "L1", True, text="first defect")
+    with pytest.raises(ValueError) as error:
+        close(ledger, "L2", True, text="second defect")
+    assert SALT.hex() not in str(error.value)
+
+
+def test_replay_in_another_ledger_is_a_known_limit(tmp_path):
+    """The tuple is not bound to a lot, repo or verifier: a copy in a separate ledger is accepted."""
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    for ledger in (first, second):
+        plant(ledger, "L1")
+        close(ledger, "L1", True)
+    assert canary.report_counts(first, "L1") and canary.report_counts(second, "L1")
+    assert "not detected" in canary.__doc__
+
+
+HIDDEN = ["v\x00", "v\x00w", "v\n", "v\tw", "v\x7f", "v\u200b", "\u200bv", "a\ufeffb", "a\u00adb", "v\u2028", "v\u2029",
+ "v\u202e", "\u2060"]
+BLANKS = [" v", "v ", "\u00a0v", "v\u3000", "\u2003v"]
+
+
+@pytest.mark.parametrize("text", HIDDEN)
+def test_seal_refuses_control_and_invisible_characters(text):
+    """D11: the described defect is shown to a reviewer later; it must hold no hidden character."""
+    with pytest.raises(ValueError, match="description"):
+        canary.seal("off by one" + text, SALT)
+    with pytest.raises(ValueError, match="description"):
+        canary.seal(text, SALT)
+    assert not canary.verify_reveal("a" * 64, SALT, "x" + text)
+
+
+@pytest.mark.parametrize("text", ["off by one", "  padded  ", "caf\u00e9\u00a0au lait", "ligne un, ligne deux", "\u2013 dash"])
+def test_seal_keeps_accepting_visible_descriptions(text):
+    """Control of D11: spaces (also non-breaking), accents and punctuation are visible."""
+    assert canary.seal(text, SALT) == hashlib.sha256(SALT + b"\n" + text.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("repo", HIDDEN + BLANKS)
+def test_record_plant_refuses_hidden_or_padded_repo(ledger, repo):
+    refused_unchanged(ledger, lambda: plant(ledger, repo=repo), "repo")
+    assert not ledger.exists()
+
+
+@pytest.mark.parametrize("verifier", HIDDEN + BLANKS)
+def test_record_plant_refuses_hidden_or_padded_verifier(ledger, verifier):
+    refused_unchanged(ledger, lambda: plant(ledger, verifier=verifier), "verifier")
+    assert not ledger.exists()
+
+
+def test_record_plant_accepts_visible_repo_names(ledger):
+    plant(ledger, "L1", repo="owner/some-repo")
+    plant(ledger, "L2", repo="my repo", salt=lot_salt("L2"))
+    assert canary.detection_rates(ledger) == {}
+
+
+def test_outcome_with_a_hidden_character_in_the_description_is_refused(ledger):
+    plant(ledger)
+    refused_unchanged(ledger, lambda: close(ledger, "L1", True, text=TEXT + "\u200b"), "does not match")
+    ledger.write_text(plant_line() + outcome_line(description=TEXT + "\x00"))
+    with pytest.raises(ValueError, match="does not match"):
+        canary.report_counts(ledger, "L1")
+
+
+GOOD_UTC = ["2026-12-31T10:00:00Z", "2026-12-31T10:00:00.5Z", "2026-12-31T10:00:00.123456Z", "2026-02-28T23:59:59.9Z"]
+BAD_UTC = [
+    "20261231T100000Z", "20261231T100000.5Z", "2026-12-31T10:00:00+00:00", "2026-12-31T10:00:00.5+00:00",
+    "2026-12-31T10:00:00", "2026-12-31", "2026-12-31 10:00:00Z", "2026-12-31T10:00:00z", "2026-12-31t10:00:00Z",
+    "2026-12-31T10:00:00.Z", "2026-12-31T10:00:00.1234567Z", "2026-12-31T10:00Z", "2026-12-31T10:00:00Z\n",
+    " 2026-12-31T10:00:00Z", "2026-12-31T10:00:00Z ", "2026-12-31T10:00:00+01:00", "2026-12-31T10:00:00-00:00",
+    "2026-13-31T10:00:00Z", "2026-02-30T10:00:00Z", "2026-12-31T24:00:00Z", "2026-12-31T10:00:60Z",
+    "\uff12\uff10\uff12\uff16-12-31T10:00:00Z", "\u0662026-12-31T10:00:00Z", "2026-12-31T10:00:00\u200bZ", "", None, 5,
+]
+
+
+@pytest.mark.parametrize("utc", GOOD_UTC)
+def test_plant_accepts_only_canonical_timestamps(ledger, utc):
+    canary.record_plant(ledger, "L1", "r", "agy", canary.seal(TEXT, SALT), utc)
+    assert canary.detection_rates(ledger) == {}
+
+
+@pytest.mark.parametrize("utc", BAD_UTC)
+def test_plant_and_outcome_refuse_other_timestamps(ledger, utc):
+    refused_unchanged(ledger, lambda: canary.record_plant(ledger, "L1", "r", "agy", canary.seal(TEXT, SALT), utc), "utc")
+    plant(ledger)
+    refused_unchanged(ledger, lambda: canary.record_outcome(ledger, "L1", True, SALT, TEXT, utc), "utc")
+    ledger.write_text(plant_line(utc=utc))
+    with pytest.raises(ValueError, match="utc"):
+        canary.detection_rates(ledger)
+
+
+@pytest.mark.parametrize("bad", [None, 5, b"ledger.jsonl", ["ledger.jsonl"], object()])
+def test_ledger_of_the_wrong_type_is_a_value_error(bad):
+    """D12: no TypeError for a ledger that is not a path."""
+    with pytest.raises(ValueError, match="ledger"):
+        canary.detection_rates(bad)
+    with pytest.raises(ValueError, match="ledger"):
+        canary.report_counts(bad, "L1")
+    with pytest.raises(ValueError, match="ledger"):
+        canary.may_review_alone(bad, "agy")
+    with pytest.raises(ValueError, match="ledger"):
+        plant(bad)
+    with pytest.raises(ValueError, match="ledger"):
+        close(bad, "L1", True)
+
+
+def test_ledger_that_is_a_directory_is_a_value_error(tmp_path):
+    """D12: no IsADirectoryError when the ledger path is a directory."""
+    for call in (
+        lambda: canary.detection_rates(tmp_path),
+        lambda: canary.report_counts(str(tmp_path), "L1"),
+        lambda: canary.may_review_alone(tmp_path, "agy"),
+        lambda: plant(tmp_path),
+        lambda: close(tmp_path, "L1", True),
+    ):
+        with pytest.raises(ValueError, match="cannot read the ledger"):
+            call()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_ledger_in_a_missing_directory_cannot_be_appended(tmp_path):
+    with pytest.raises(ValueError, match="cannot append"):
+        plant(tmp_path / "missing" / "canary.jsonl")
+
+
+def test_ledger_given_as_string_or_path_works_the_same(ledger):
+    """Control of D12."""
+    plant(str(ledger))
+    assert canary.detection_rates(ledger) == canary.detection_rates(str(ledger)) == {}
+
+
+def test_path_like_object_that_gives_bytes_is_a_value_error():
+    class BytesPath:
+        def __fspath__(self):
+            return b"ledger.jsonl"
+
+    with pytest.raises(ValueError, match="text path"):
+        canary.detection_rates(BytesPath())
+
+
+def test_may_review_alone_defaults_are_pinned():
+    """D1: the rule of the plan is 2 canaries found among the last 5; a weaker default must not pass the tests."""
+    parameters = inspect.signature(canary.may_review_alone).parameters
+    assert parameters["min_found"].default == 2
+    assert parameters["window"].default == 5
+    assert list(parameters) == ["ledger", "verifier", "min_found", "window"]
+
+
+def test_may_review_alone_default_threshold_is_two_of_five(ledger):
+    """The defaults decide: 1 of 5 is refused, 2 of 5 is accepted, with no argument given."""
+    run(ledger, [True, False, False, False, False], prefix="A")
+    assert not canary.may_review_alone(ledger, "agy")
+    run(ledger, [False, False, False, True, True], verifier="gemini", prefix="B")
+    assert canary.may_review_alone(ledger, "gemini")

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
+from agora_control.ladder._validate import require_name
 from agora_control.routing import VERIFICATION_LEVELS
 
 LEVEL_NAMES: dict[int, str] = {
@@ -28,10 +29,20 @@ _CROSS_FAMILY_LEVELS = (2, 3)
 _FAMILY_PATTERN = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
 # Words that say the family is not identified.
 _PLACEHOLDER_FAMILIES = frozenset({"unknown", "none", "null", "na", "n_a", "unspecified", "other", "tbd"})
-# Model names commonly written in place of their family.
-_FAMILY_ALIASES = {"claude": "anthropic", "gemini": "google"}
+# Model names and tools commonly written in place of their family.
+_FAMILY_ALIASES = {
+    "claude": "anthropic",
+    "opus": "anthropic",
+    "sonnet": "anthropic",
+    "haiku": "anthropic",
+    "fable": "anthropic",
+    "gemini": "google",
+    "agy": "google",  # the Gemini command-line agent
+}
 # A name that mentions one of these must be exactly the family or its alias ('claude_opus' is refused).
-_RESERVED_NAMES = ("anthropic", "claude", "google", "gemini")
+_RESERVED_NAMES = ("anthropic", "google", *(alias for alias in _FAMILY_ALIASES if alias != "agy"))
+# 'agy' is too short to be searched inside a word ('pedagogy'): it is reserved as a word, with a version.
+_AGY_WORD = re.compile(r"agy[0-9]*")
 
 
 def _is_level(value: object) -> bool:
@@ -47,10 +58,12 @@ def _family(name: object) -> str:
     family = unicodedata.normalize("NFKC", name).strip().lower().replace("-", "_")
     if not _FAMILY_PATTERN.fullmatch(family) or family in _PLACEHOLDER_FAMILIES:
         raise ValueError(f"family is not identified: {name!r}")
-    family = _FAMILY_ALIASES.get(family, family)
-    if family not in _RESERVED_NAMES and any(word in family for word in _RESERVED_NAMES):
+    if family not in _FAMILY_ALIASES and family not in _FAMILY_ALIASES.values() and (
+        any(word in family for word in _RESERVED_NAMES)
+        or any(_AGY_WORD.fullmatch(word) for word in family.split("_"))
+    ):
         raise ValueError(f"ambiguous family name, give the family itself: {name!r}")
-    return family
+    return _FAMILY_ALIASES.get(family, family)
 
 
 @dataclass(frozen=True)
@@ -67,8 +80,7 @@ class Check:
     def __post_init__(self) -> None:
         if not _is_level(self.level):
             raise ValueError(f"level must be an integer from 1 to 4, got {self.level!r}")
-        if not isinstance(self.verifier, str) or not self.verifier.strip():
-            raise ValueError(f"verifier must be a non-empty string, got {self.verifier!r}")
+        require_name(self.verifier, "verifier")
         _family(self.family)
         if type(self.passed) is not bool or type(self.blind) is not bool:
             raise ValueError("passed and blind must be booleans")

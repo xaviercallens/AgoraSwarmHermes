@@ -5,6 +5,7 @@ Every doubt is a refusal (``ValueError``); a refusal of ``build_blind_pack`` wri
 
 Exclusion patterns are case-sensitive ``fnmatch`` patterns matched against the whole
 repository-relative path: ``*`` also crosses ``/``, and ``**/`` also matches no directory.
+A pattern with more than 6 ``**/`` segments is refused (each one doubles the patterns tried).
 A path is excluded if it matches as stored or after Unicode normalisation (NFC or NFD).
 
 Forbidden strings are case-sensitive; each is searched as given and in its NFC and NFD forms.
@@ -30,6 +31,8 @@ from pathlib import Path
 
 _FILE_MODES = {"100644": 0o644, "100755": 0o755}
 _NORMAL_FORMS = ("NFC", "NFD")
+# Each "**/" segment may match no directory, so k segments give up to 2**k patterns.
+_MAX_STAR_SEGMENTS = 6
 
 
 def _string_list(values, what: str) -> list[str]:
@@ -48,6 +51,8 @@ def _exclusions(exclude_globs) -> list[str]:
     patterns = _string_list(exclude_globs, "exclude_globs")
     if not patterns:
         raise ValueError("no exclusion given: the archive would not be blind")
+    for pattern in patterns:
+        _variants(pattern)  # refuses a glob that is too expensive, before any file is read
     return patterns
 
 
@@ -60,7 +65,17 @@ def _path(value) -> Path:
 
 @lru_cache(maxsize=None)
 def _variants(pattern: str) -> frozenset[str]:
-    """Return ``pattern`` with every choice of its ``**/`` segments removed."""
+    """Return ``pattern`` with every choice of its ``**/`` segments removed.
+
+    More than ``_MAX_STAR_SEGMENTS`` such segments are refused: the number of variants doubles with each.
+    """
+    segments = 0
+    start = pattern.find("**/")
+    while start != -1:
+        segments += start == 0 or pattern[start - 1] == "/"
+        start = pattern.find("**/", start + 1)
+    if segments > _MAX_STAR_SEGMENTS:
+        raise ValueError(f"exclusion glob has {segments} '**/' segments, at most {_MAX_STAR_SEGMENTS} are allowed")
     seen = {pattern}
     todo = [pattern]
     while todo:

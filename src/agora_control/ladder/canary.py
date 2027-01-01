@@ -4,6 +4,12 @@ Each verification lot carries one known defect. Its commitment is written to an
 append-only JSONL ledger before the review; the salt and the description are
 written only with the outcome. Identifiers must be in canonical form: a name
 variant is refused, never normalised. Specification: docs/PLAN_VERIFICATION_LADDER.md (WP4).
+
+Known limit: a (commitment, salt, description) tuple is not bound to a lot, a repository or a
+verifier, because ``seal`` hashes only the salt and the description (the plan fixes it). A ledger
+refuses an outcome whose salt was already revealed for another lot of the same ledger, but it
+cannot tell that a revealed tuple was copied into another ledger or onto another lot, repository
+or verifier: such a replay is not detected by this module.
 """
 
 import hashlib
@@ -12,8 +18,10 @@ import json
 import re
 import secrets
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
+
+from agora_control.ladder._validate import parse_utc, require_name, require_path, require_text
 
 SALT_BYTES = 32
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
@@ -45,7 +53,7 @@ def seal(description: str, salt: bytes) -> str:
     # A fixed salt length keeps the salt/description boundary unambiguous.
     if not isinstance(salt, bytes) or len(salt) != SALT_BYTES:
         raise ValueError(f"salt must be exactly {SALT_BYTES} bytes")
-    _require_text(description, "description")
+    require_text(description, "description")
     return hashlib.sha256(salt + b"\n" + description.encode("utf-8")).hexdigest()
 
 
@@ -60,11 +68,6 @@ def verify_reveal(commitment: str, salt: bytes, description: str) -> bool:
     return hmac.compare_digest(commitment, expected)
 
 
-def _require_text(value: object, name: str) -> None:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} must be a non-empty string")
-
-
 def _require_lot_id(value: object) -> None:
     if not isinstance(value, str) or not _LOT_ID.fullmatch(value):
         raise ValueError("lot_id must be ASCII letters and digits joined by . _ : / or -")
@@ -76,19 +79,12 @@ def _require_verifier(value: object) -> None:
 
 
 def _require_utc(value: object) -> datetime:
-    _require_text(value, "utc")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise ValueError("utc is not an ISO 8601 timestamp") from None
-    if parsed.utcoffset() != timedelta(0):
-        raise ValueError("utc must carry a zero UTC offset")
-    return parsed
+    return parse_utc(value, "utc")
 
 
 def _check_plant(entry: dict) -> None:
     _require_lot_id(entry["lot_id"])
-    _require_text(entry["repo"], "repo")
+    require_name(entry["repo"], "repo")
     _require_verifier(entry["verifier"])
     commitment = entry["commitment"]
     if not isinstance(commitment, str) or not _HEX_64.fullmatch(commitment):
@@ -96,7 +92,7 @@ def _check_plant(entry: dict) -> None:
     _require_utc(entry["utc"])
 
 
-def _check_outcome(entry: dict, plant: dict) -> None:
+def _check_outcome(entry: dict, plant: dict, outcomes: dict) -> None:
     if not isinstance(entry["found"], bool):
         raise ValueError("found must be True or False")
     if _require_utc(entry["utc"]) < _require_utc(plant["utc"]):
@@ -104,6 +100,9 @@ def _check_outcome(entry: dict, plant: dict) -> None:
     salt_hex = entry["salt"]
     if not isinstance(salt_hex, str) or not _HEX_64.fullmatch(salt_hex):
         raise ValueError("salt must be 64 lowercase hex characters")
+    # A salt shown once is public: reusing it for another lot would let anyone seal a copy of a canary.
+    if any(other["salt"] == salt_hex for other in outcomes.values()):
+        raise ValueError("this salt was already revealed for another lot")
     if not verify_reveal(plant["commitment"], bytes.fromhex(salt_hex), entry["description"]):
         raise ValueError("reveal does not match the commitment")
 
@@ -129,12 +128,15 @@ def _load(ledger: str | Path) -> tuple[dict, dict]:
 
     A missing file is an empty ledger. Any inconsistent line refuses the whole file.
     """
-    path = Path(ledger)
+    path = require_path(ledger, "ledger")
     plants: dict = {}
     outcomes: dict = {}
     if not path.exists():
         return plants, outcomes
-    text = path.read_bytes().decode("utf-8")
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except OSError as exc:  # a directory, or a file that cannot be read
+        raise ValueError(f"cannot read the ledger: {exc.strerror or type(exc).__name__}") from None
     if text and not text.endswith("\n"):
         raise ValueError("ledger ends with a truncated line")
     for number, line in enumerate(text.split("\n")[:-1], start=1):
@@ -160,7 +162,7 @@ def _load(ledger: str | Path) -> tuple[dict, dict]:
                 raise ValueError(f"ledger line {number}: outcome for an unknown lot")
             if entry["lot_id"] in outcomes:
                 raise ValueError(f"ledger line {number}: second outcome for one lot")
-            _check_outcome(entry, plants[entry["lot_id"]])
+            _check_outcome(entry, plants[entry["lot_id"]], outcomes)
             outcomes[entry["lot_id"]] = entry
         else:
             raise ValueError(f"ledger line {number} has an unknown kind or wrong fields")
@@ -169,8 +171,11 @@ def _load(ledger: str | Path) -> tuple[dict, dict]:
 
 def _append(ledger: str | Path, entry: dict) -> None:
     line = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
-    with Path(ledger).open("ab") as handle:
-        handle.write(line)
+    try:
+        with require_path(ledger, "ledger").open("ab") as handle:
+            handle.write(line)
+    except OSError as exc:
+        raise ValueError(f"cannot append to the ledger: {exc.strerror or type(exc).__name__}") from None
 
 
 def record_plant(
@@ -218,7 +223,7 @@ def record_outcome(
         "description": description,
         "utc": utc,
     }
-    _check_outcome(entry, plants[lot_id])
+    _check_outcome(entry, plants[lot_id], outcomes)
     _append(ledger, entry)
 
 
