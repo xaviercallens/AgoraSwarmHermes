@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 from typing import Iterable, Mapping
 
+from agora_control.ladder._validate import require_path
 from agora_control.routing import VERIFICATION_LEVELS
 
 ROW_FIELDS = (
@@ -104,7 +105,11 @@ def _validate_row(row: object) -> dict:
 
 def _validate_rows(rows: Iterable[Mapping]) -> list[dict]:
     """Validate every row and refuse a model that appears under two families."""
-    checked = [_validate_row(row) for row in rows]
+    try:
+        items = list(rows)
+    except TypeError:
+        raise ValueError(f"rows must be an iterable of mappings, got {type(rows).__name__}") from None
+    checked = [_validate_row(row) for row in items]
     families: dict[str, str] = {}
     for row in checked:
         known = families.setdefault(row["model"], row["family"])
@@ -121,11 +126,14 @@ def append_row(path: str | Path, row: Mapping) -> None:
     """
     checked = _validate_row(row)
     line = json.dumps(checked, allow_nan=False) + "\n"
-    target = Path(path)
+    target = require_path(path, "path")
     if target.exists():
         _validate_rows(load_rows(target) + [checked])
-    with target.open("a", encoding="utf-8") as handle:
-        handle.write(line)
+    try:
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+    except OSError as exc:
+        raise ValueError(f"cannot append to the scoreboard file: {exc.strerror or type(exc).__name__}") from None
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
@@ -137,10 +145,13 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
 
 def load_rows(path: str | Path) -> list[dict]:
     """Read and validate every row. A missing file or any bad line refuses the whole file."""
+    source = require_path(path, "path")
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = source.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise ValueError("scoreboard file not found") from exc
+    except OSError as exc:  # a directory, or a file that cannot be read
+        raise ValueError(f"cannot read the scoreboard file: {exc.strerror or type(exc).__name__}") from None
     if text and not text.endswith("\n"):
         raise ValueError("the scoreboard ends with an incomplete line")
     rows = []
@@ -187,7 +198,10 @@ def accepted_local_ratio(
     """Share of the accepted results that come from a local family; None when nothing was accepted."""
     if isinstance(local_families, str):
         raise ValueError("local_families must be a collection of family names, not a string")
-    local = tuple(local_families)
+    try:
+        local = tuple(local_families)
+    except TypeError:
+        raise ValueError(f"local_families must be a collection of family names, got {type(local_families).__name__}") from None
     if not local:
         raise ValueError("local_families is empty")
     for family in local:
@@ -213,24 +227,41 @@ def _cell(field: str, value: object) -> str:
         return "none"
     # Only the rate is rounded. Money is counted, so it is shown in full.
     if field == "acceptance_rate":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"acceptance_rate must be a number or None: {value!r}")
         return f"{value:.6g}"
-    return str(value).replace("\\", "\\\\").replace("|", "\\|")
+    # A cell stays on one line: every character that does not print (newline, tab, line separator,
+    # zero-width) becomes a space. Then the two characters that would end or split a cell are escaped.
+    text = "".join(char if char.isprintable() else " " for char in str(value))
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _summary_items(summary: object) -> list[tuple[tuple[str, str], Mapping]]:
+    """The ``(model, task_type)`` pairs of a summary with their stats, sorted; anything else is refused."""
+    if not isinstance(summary, Mapping):
+        raise ValueError(f"summary must be a mapping, got {type(summary).__name__}")
+    items = []
+    for key, stats in summary.items():
+        if not (isinstance(key, tuple) and len(key) == 2 and all(isinstance(part, str) and part.strip() for part in key)):
+            raise ValueError(f"a summary key must be a (model, task_type) pair of non-blank strings: {key!r}")
+        if not isinstance(stats, Mapping) or set(stats) != set(SUMMARY_FIELDS):
+            raise ValueError(f"the summary of {key} does not have the fields {list(SUMMARY_FIELDS)}")
+        items.append((key, stats))
+    return sorted(items, key=lambda item: item[0])
 
 
 def render_markdown(summary: Mapping[tuple[str, str], Mapping]) -> str:
-    """Render the result of ``summarise`` as a markdown table."""
+    """Render the result of ``summarise`` as a markdown table.
+
+    A model or task name cannot break the table: ``|`` and ``\\`` are escaped, and a newline or any other
+    character that does not print is replaced by a space.
+    """
     header = ("model", "task_type") + SUMMARY_FIELDS
     lines = [
         "| " + " | ".join(header) + " |",
         "|" + " --- |" * len(header),
     ]
-    for key in sorted(summary):
-        stats = summary[key]
-        if set(stats) != set(SUMMARY_FIELDS):
-            raise ValueError(f"the summary of {key} does not have the fields {list(SUMMARY_FIELDS)}")
-        model, task_type = key
-        _check_name("model", model)
-        _check_name("task_type", task_type)
+    for (model, task_type), stats in _summary_items(summary):
         values = [model, task_type] + [stats[field] for field in SUMMARY_FIELDS]
         lines.append("| " + " | ".join(_cell(field, value) for field, value in zip(header, values)) + " |")
     return "\n".join(lines) + "\n"

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
+import re
 
 import pytest
 
@@ -321,6 +323,135 @@ def test_render_markdown_refuses_a_malformed_summary():
     with pytest.raises(ValueError):
         sb.render_markdown({("gwaya", "lean_proof"): {"rows": 1}})
     with pytest.raises(ValueError):
-        sb.render_markdown({("a\nb", "lean_proof"): stats})
+        sb.render_markdown({("  ", "lean_proof"): stats})  # a blank name is still refused
     with pytest.raises(ValueError):
-        sb.render_markdown({("gwaya", "a\nb"): stats})
+        sb.render_markdown({("gwaya", "\n"): stats})
+
+
+# ---------------------------------------------------------------- a cell cannot break the table (D15)
+
+ONE_ROW_STATS = sb.summarise([make_row()])[("gwaya", "lean_proof")]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["a\nb", "a\r\nb", "a\tb", "a\x0bb", "a\x0cb", "a\x85b", "a\u2028b", "a\u2029b", "a\x00b", "a\u200bb", "a\x1bb", "a\x7fb"],
+)
+def test_a_name_with_a_control_character_cannot_add_a_line_or_a_column(name):
+    for key in ((name, "lean_proof"), ("gwaya", name)):
+        text = sb.render_markdown({key: ONE_ROW_STATS})
+        assert len(text.splitlines()) == 3 and text.count("\n") == 3  # header, rule, one row
+        assert len(text.splitlines()[2].split(" | ")) == 2 + len(sb.SUMMARY_FIELDS)
+        assert re.search(r"a +b", text)  # the character became a space, it did not vanish or stay
+
+
+def test_a_pipe_in_a_name_is_escaped_and_cannot_add_a_column():
+    for name in ["a|b", "a||b", "|", "a\\|b", "a|\nb"]:
+        row = sb.render_markdown({(name, "lean_proof"): ONE_ROW_STATS}).splitlines()[2]
+        cells = [cell for cell in row.replace("\\\\", "").replace("\\|", "").split("|")]
+        assert len(cells) == 2 + 2 + len(sb.SUMMARY_FIELDS)  # outer bars, then one cell per column
+
+
+def test_a_plain_name_is_not_changed():  # control
+    assert sb.render_markdown({("qwen2.5-coder:7b", "lean_proof"): ONE_ROW_STATS}).splitlines()[2].startswith("| qwen2.5-coder:7b | lean_proof |")
+
+
+def test_a_control_character_in_a_value_cell_cannot_break_the_table():
+    stats = {**ONE_ROW_STATS, "rows": "1\n| injected |", "cost_usd_total": "x\u2028y"}
+    text = sb.render_markdown({("gwaya", "lean_proof"): stats})
+    assert len(text.splitlines()) == 3
+    assert "1 \\| injected \\|" in text and "x y" in text
+
+
+@pytest.mark.parametrize("rate", ["0.5", [0.5], True, {"r": 1}, b"1"])
+def test_a_rate_that_is_not_a_number_is_refused_with_value_error(rate):
+    with pytest.raises(ValueError, match="acceptance_rate"):
+        sb.render_markdown({("gwaya", "lean_proof"): {**ONE_ROW_STATS, "acceptance_rate": rate}})
+
+
+# ---------------------------------------------------------------- wrong types and directories raise ValueError (D12, lot B)
+
+@pytest.mark.parametrize("path", [None, 5, 1.5, b"rows.jsonl", ["rows.jsonl"], object()])
+def test_a_wrong_typed_path_is_a_value_error(path):
+    with pytest.raises(ValueError, match="path"):
+        sb.load_rows(path)
+    with pytest.raises(ValueError, match="path"):
+        sb.append_row(path, make_row())
+
+
+def test_a_directory_is_a_value_error_and_nothing_is_written(tmp_path):
+    with pytest.raises(ValueError, match="cannot read"):
+        sb.load_rows(tmp_path)
+    with pytest.raises(ValueError, match="cannot read"):
+        sb.append_row(tmp_path, make_row())
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_missing_parent_directory_is_a_value_error_on_append(tmp_path):
+    target = tmp_path / "no" / "such" / "board.jsonl"
+    with pytest.raises(ValueError, match="cannot append"):
+        sb.append_row(target, make_row())
+    assert not (tmp_path / "no").exists()
+
+
+def test_a_read_only_file_is_a_value_error_on_append(tmp_path):
+    path = tmp_path / "board.jsonl"
+    sb.append_row(path, make_row())
+    path.chmod(0o444)
+    if os.access(path, os.W_OK):
+        pytest.skip("permissions are not enforced for this user")
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="cannot append"):
+        sb.append_row(path, make_row())
+    assert path.read_bytes() == before
+
+
+def test_a_str_and_a_path_like_are_still_accepted(tmp_path):  # control
+    sb.append_row(str(tmp_path / "a.jsonl"), make_row())
+    assert len(sb.load_rows(tmp_path / "a.jsonl")) == 1
+
+
+@pytest.mark.parametrize("rows", [None, 5, 1.5, object()])
+def test_rows_that_are_not_iterable_are_a_value_error(rows):
+    for function in (sb.summarise, sb.accepted_local_ratio, sb.ready_for_learned_router):
+        with pytest.raises(ValueError, match="iterable"):
+            function(rows)
+
+
+def test_rows_given_as_an_iterator_are_still_accepted():  # control
+    assert sb.summarise(iter([make_row()]))[("gwaya", "lean_proof")]["rows"] == 1
+
+
+@pytest.mark.parametrize("families", [None, 5, object()])
+def test_local_families_that_are_not_a_collection_are_a_value_error(families):
+    with pytest.raises(ValueError, match="local_families"):
+        sb.accepted_local_ratio([make_row()], local_families=families)
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [None, 5, [("gwaya", "lean_proof")], "summary", [], ("a", "b")],
+)
+def test_a_summary_that_is_not_a_mapping_is_a_value_error(summary):
+    with pytest.raises(ValueError, match="mapping"):
+        sb.render_markdown(summary)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["ab", ("a",), ("a", "b", "c"), ("a", 1), (1, "b"), (None, "b"), 5, None, ("a", ""), ("", "b")],
+)
+def test_a_summary_key_that_is_not_a_pair_of_names_is_a_value_error(key):
+    with pytest.raises(ValueError, match="key"):
+        sb.render_markdown({key: ONE_ROW_STATS})
+
+
+def test_mixed_summary_keys_do_not_reach_sorted_and_raise_type_error():
+    with pytest.raises(ValueError, match="key"):
+        sb.render_markdown({("a", "b"): ONE_ROW_STATS, 5: ONE_ROW_STATS})
+
+
+@pytest.mark.parametrize("stats", [None, 5, "stats", list(sb.SUMMARY_FIELDS), []])
+def test_stats_that_are_not_a_mapping_are_a_value_error(stats):
+    with pytest.raises(ValueError, match="fields"):
+        sb.render_markdown({("gwaya", "lean_proof"): stats})
