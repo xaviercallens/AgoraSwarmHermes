@@ -34,3 +34,6 @@ stage with `agora_stage`, `stage_owner`, `previous_stage` (and `producer` for re
 - Never use the T4 directly: only via a PR with the `agora:t4` label, when the owner asks.
 - The owner merges. Never force-push. Claude Code has priority on its branches; agy is the V2 verifier.
 - Review and verification by the other harness. Test stage quotes real test output; verification quotes receipt hashes.
+
+## Reviews
+To ask for, take or answer a review, use the skill `agora-fast-review` (shared queue, claims, delta reviews; needs only `gh`).

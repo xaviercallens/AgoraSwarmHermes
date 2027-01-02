@@ -6,6 +6,9 @@ pull requests on GitHub.
 ## Unreleased
 
 ### Added
+- **Fast reviews between agy and Claude Code** (skill `agora-fast-review` with `agora_review.py`, `docs/REVIEW_LESSONS.md`): one queue for seven repositories, one
+  code per commit, a claim of 2 hours so that two verifiers do not do the same work, the exact diff since the last verdict, and pull requests in conflict sent back
+  first. Works with `gh` alone; prints by default, posts only with `--post`, never merges or approves. Ten lessons drawn from 22 coded verdicts.
 - **Goal `G6` and loop `L-LADDER-01`: verification ladder and producer/verifier router.** `docs/PLAN_VERIFICATION_LADDER.md` turns the proposal of 30 Dec 2026
   into eight work packages in two lots, with a specification per module; `configs/loops/verification_ladder_loop.yaml` fixes who produces and who verifies
   (Claude Code and agy, never the same family) and the stop criteria. The modules follow in the next bullet. No tier is set.
