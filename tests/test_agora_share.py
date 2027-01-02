@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fnmatch
 import importlib.util
 import json
 import subprocess
@@ -115,11 +116,16 @@ class FakeGCS:
 
     def __init__(self) -> None:
         self.objects: dict[str, str] = {}
+        self.calls: list[list[str]] = []
 
     def __call__(self, args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess:
         ok = lambda out="", err="": subprocess.CompletedProcess(args, 0, out, err)  # noqa: E731
+        self.calls.append(list(args))
+        if args[0] == "cat":
+            return ok(self.objects[args[1]]) if args[1] in self.objects else subprocess.CompletedProcess(args, 1, "", "not found")
         if args[0] == "ls":
-            names = [u for u in self.objects if u.startswith(args[1])]
+            match = fnmatch.fnmatchcase if "*" in args[1] else str.startswith
+            names = [u for u in self.objects if match(u, args[1])]
             return ok("\n".join(names)) if names else subprocess.CompletedProcess(args, 1, "", "ERROR: One or more URLs matched no objects.")
         if args[:2] == ["cp", "-I"]:
             for uri in stdin.split():
@@ -229,3 +235,64 @@ def test_event_data_round_trip_new_kinds_and_refusals(tmp_path: Path, monkeypatc
     assert json.loads((tmp_path / "in" / verdict_id / "data.json").read_text())["task_id"] == "t1"
     assert s.main(["--transport", "gcs", "publish", "--from", "agy-x", "--kind", "review_verdict", "--summary", "x"]) == 2
     assert "nothing to publish" in capsys.readouterr().err
+
+
+# --- replies linked to the event they answer, and a pull that reads one object -------------------------------------
+
+def test_reply_to_is_signed_listed_and_filtered(tmp_path: Path, monkeypatch, capsys) -> None:
+    fake = FakeGCS()
+    monkeypatch.setattr(s, "gcloud", fake)
+    monkeypatch.setattr(s.subprocess, "run", lambda *a, **k: None)
+    request = s.publish("claude-code-x", "review_request", "please review", [], "gcs", data={"pr": 1})
+    other = s.publish("claude-code-x", "review_request", "another", [], "gcs", data={"pr": 2})
+    verdict = tmp_path / "v.json"
+    verdict.write_text(json.dumps({"verdict": "accept"}))
+    assert s.main(["--transport", "gcs", "publish", "--from", "agy-x", "--kind", "result", "--summary", "ACCEPT",
+                   "--data", str(verdict), "--reply-to", request]) == 0
+    answer = capsys.readouterr().out.strip()
+    (env,) = [e for e in s.events("gcs") if e.event_id == answer]
+    assert env.payload["in_reply_to"] == request  # inside the signed payload
+    forged = env.__dict__ | {"payload": env.payload | {"in_reply_to": other}}
+    fake.objects[f"{s.EVENTS}/2100000000000_amcp-{'2' * 16}.json"] = json.dumps(forged)  # a moved link fails the signature
+    assert s.main(["--transport", "gcs", "inbox", "--replies-to", request]) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(r["id"], r["in_reply_to"]) for r in rows] == [(answer, request)]
+    assert s.main(["--transport", "gcs", "inbox", "--replies-to", other]) == 0
+    assert capsys.readouterr().out == ""
+    assert s.main(["--transport", "gcs", "inbox", "--kind", "review_request"]) == 0
+    assert all("in_reply_to" not in json.loads(line) for line in capsys.readouterr().out.splitlines())
+    # a malformed id is refused before anything is signed or listed
+    before = len(fake.objects)
+    assert s.main(["--transport", "gcs", "publish", "--from", "agy-x", "--kind", "result", "--summary", "x",
+                   "--data", str(verdict), "--reply-to", "PR-99"]) == 2
+    assert s.main(["--transport", "gcs", "inbox", "--replies-to", "amcp-1"]) == 2
+    assert len(fake.objects) == before and "amcp-<16 hex digits>" in capsys.readouterr().err
+    # an event without --reply-to has no in_reply_to key at all (the payload is unchanged)
+    assert "in_reply_to" not in [e for e in s.events("gcs") if e.event_id == other][0].payload
+
+
+def test_pull_over_gcs_reads_only_the_named_object(tmp_path: Path, monkeypatch) -> None:
+    fake = FakeGCS()
+    monkeypatch.setattr(s, "gcloud", fake)
+    secret = s.key()
+    envs = [_signed(secret, at=1_900_000_000.0 + i) for i in range(30)]
+    for env in envs:
+        s.write_gcs_event(env)
+    fake.calls.clear()
+    wanted = envs[7]
+    assert s.find_event(wanted.event_id, "gcs").event_id == wanted.event_id
+    assert fake.calls == [["ls", f"{s.EVENTS}/*_{wanted.event_id}.json"], ["cat", s.event_object(wanted)]]
+    # the name is a hint only: a forged body under the right name is dropped, and the full scan finds nothing either
+    ghost = f"amcp-{'3' * 16}"
+    forged = wanted.__dict__ | {"event_id": ghost}
+    fake.objects[f"{s.EVENTS}/2100000000000_{ghost}.json"] = json.dumps(forged)
+    assert s.find_event(ghost, "gcs") is None
+    # an id that is in no object name falls back to the full listing; an odd id never takes the fast path
+    fake.calls.clear()
+    assert s.find_event(f"amcp-{'4' * 16}", "gcs") is None
+    assert [c[:2] for c in fake.calls] == [["ls", f"{s.EVENTS}/*_amcp-{'4' * 16}.json"], ["ls", s.EVENTS + "/"], ["cp", "-I"]]
+    fake.calls.clear()
+    assert s.find_event("amcp-nope", "gcs") is None and fake.calls[0] == ["ls", s.EVENTS + "/"]
+    monkeypatch.setattr(s, "gcloud", lambda args, stdin=None: subprocess.CompletedProcess(args, 1, "", "403 denied"))
+    with pytest.raises(RuntimeError, match="403"):
+        s.gcs_event_by_id(wanted.event_id)

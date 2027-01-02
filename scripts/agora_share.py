@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Share skills, results and Markdown between coding sessions: files to a private GCS prefix, a signed AMCP event on Kafka or GCS.
 
-  agora_share.py [--transport kafka|gcs|auto] publish --from NAME --kind KIND --summary TEXT [--data FILE.json] [FILE...]
-  agora_share.py [--transport ...] inbox [--kind K] [--since TIME]
+  agora_share.py [--transport kafka|gcs|auto] publish --from NAME --kind KIND --summary TEXT [--data FILE.json]
+                 [--reply-to EVENT_ID] [FILE...]
+  agora_share.py [--transport ...] inbox [--kind K] [--since TIME] [--replies-to EVENT_ID]
   agora_share.py [--transport ...] pull EVENT_ID     (into a new directory; hashes checked)
+
+--reply-to puts the id of the event answered (a review request, say) into the signed payload as in_reply_to;
+inbox --replies-to lists the answers to one event. Over GCS, pull reads the one object named after the event id
+first, and lists the whole prefix only when no such object is there.
 
 Kinds: skill, result, doc (files), and for the guided junior PR loop: loop (status of a loop), review_request (a review
 packet for another AI coding agent), review_verdict (its answer). --data puts a small JSON object into the signed event
@@ -52,6 +57,7 @@ MAX_EVENT_BYTES = 256 * 1024
 KINDS = ("skill", "result", "doc", "loop", "review_request", "review_verdict")
 MAX_DATA_BYTES = 32 * 1024
 EVENT_NAME_RE = re.compile(r"^(\d{13})_(amcp-[0-9a-f]{16})\.json$")
+EVENT_ID_RE = re.compile(r"^amcp-[0-9a-f]{16}$")
 SECRET_RE = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{24,}|hf_[A-Za-z0-9]{30,}|AIza[0-9A-Za-z_-]{35}")
 SECRET_HELP = ("fetch the shared key: gcloud secrets versions access latest --secret=agora-amcp-share-key > ~/.agora/share.key"
                " && chmod 600 ~/.agora/share.key && export AGORA_SHARE_KEY_FILE=~/.agora/share.key")
@@ -156,9 +162,18 @@ def publish_event(env: SignedAMCPEnvelope, transport: str) -> None:
         write_gcs_event(env)
 
 
-def publish(sender: str, kind: str, summary: str, files: list[Path], transport: str = "kafka", data: dict | None = None) -> str:
+def check_event_id(value: str, what: str = "event id") -> str:
+    if not isinstance(value, str) or not EVENT_ID_RE.match(value):
+        raise ValueError(f"{what} must look like amcp-<16 hex digits>, got {value!r}")
+    return value
+
+
+def publish(sender: str, kind: str, summary: str, files: list[Path], transport: str = "kafka", data: dict | None = None,
+            reply_to: str | None = None) -> str:
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r} (one of {', '.join(KINDS)})")
+    if reply_to is not None:
+        check_event_id(reply_to, "--reply-to")
     if not files and data is None:
         raise ValueError("nothing to publish: give at least one file or --data")
     blobs = [(p, check_file(p)) for p in files]  # all files are checked before anything is uploaded
@@ -171,6 +186,8 @@ def publish(sender: str, kind: str, summary: str, files: list[Path], transport: 
         subprocess.run(["gcloud", "storage", "cp", "--quiet", str(path), uri], check=True, capture_output=True, timeout=300)
         entries.append({"name": path.name, "uri": uri, "sha256": digest})
     payload = {"kind": kind, "summary": summary[:500], "files": entries} | ({"data": extra} if extra is not None else {})
+    if reply_to is not None:  # signed with the rest: a reader can trust which event this answers
+        payload["in_reply_to"] = reply_to
     env = sign_amcp_event(topic_key=TOPIC, event_type="io.hivemind.amcp.dev.share", sender_id=sender, sender_kind="ai_agent",
                           payload=payload, secret_key=secret, ttl_s=3600)
     publish_event(env, transport)
@@ -210,6 +227,34 @@ def raw_gcs(since: float | None = None) -> list[str]:
             if f.is_file() and f.stat().st_size <= MAX_EVENT_BYTES:
                 out.append(f.read_text(errors="replace").strip())
         return out
+
+
+def gcs_event_by_id(event_id: str) -> list[str]:
+    """The raw events stored under this id's object name: one small download instead of the whole prefix.
+
+    The name is only a hint, as everywhere else: the caller still verifies the signature and the id in the body."""
+    res = gcloud(["ls", f"{EVENTS}/*_{check_event_id(event_id)}.json"])
+    if res.returncode != 0:
+        if "matched no objects" in res.stderr or "not found" in res.stderr.lower():
+            return []
+        raise RuntimeError(f"gcloud storage ls: {res.stderr.strip()[-400:]}")
+    uris = [u for u in res.stdout.split() if EVENT_NAME_RE.match(u.rsplit("/", 1)[-1])]
+    out = []
+    for uri in uris[:5]:
+        got = gcloud(["cat", uri])
+        if got.returncode == 0 and len(got.stdout.encode()) <= MAX_EVENT_BYTES:
+            out.append(got.stdout.strip())
+    return out
+
+
+def find_event(event_id: str, transport: str) -> SignedAMCPEnvelope | None:
+    """The signed event with this id, or None. Over GCS the object named after it is read first."""
+    if transport == "gcs" and EVENT_ID_RE.match(event_id):
+        match = [e for e in verified(gcs_event_by_id(event_id), key()) if e.event_id == event_id]
+        if match:
+            return match[0]
+    match = [e for e in events(transport) if e.event_id == event_id]
+    return match[0] if match else None
 
 
 def verified(raw: list[str], secret: bytes, since: float | None = None) -> list[SignedAMCPEnvelope]:
@@ -274,10 +319,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--kind", choices=KINDS, required=True)
     p.add_argument("--summary", required=True)
     p.add_argument("--data", type=Path, default=None, help="a small JSON object (a file) carried in the signed event itself")
+    p.add_argument("--reply-to", default=None, help="id of the event this answers (signed as in_reply_to)")
     p.add_argument("files", nargs="*", type=Path)
     i = sub.add_parser("inbox")
     i.add_argument("--kind", choices=KINDS)
     i.add_argument("--since", type=parse_since, help="unix seconds or ISO-8601 (UTC if no zone)")
+    i.add_argument("--replies-to", default=None, help="only the events that answer this event id")
     g = sub.add_parser("pull")
     g.add_argument("event_id")
     a = ap.parse_args(argv)
@@ -285,19 +332,26 @@ def main(argv: list[str] | None = None) -> int:
         transport = resolve_transport(a.transport)
         if a.cmd == "publish":
             data = json.loads(a.data.read_text()) if a.data is not None else None
-            print(publish(a.sender, a.kind, a.summary, a.files, transport, data))
+            print(publish(a.sender, a.kind, a.summary, a.files, transport, data, a.reply_to))
         elif a.cmd == "inbox":
+            if a.replies_to is not None:
+                check_event_id(a.replies_to, "--replies-to")
             for e in events(transport, a.since):
-                if not a.kind or e.payload.get("kind") == a.kind:
-                    row = {"id": e.event_id, "from": e.sender_id, "at": int(e.issued_at), "kind": e.payload.get("kind"),
-                           "summary": e.payload.get("summary"), "files": [f.get("name") for f in e.payload.get("files", [])]}
-                    print(json.dumps(row | ({"data": e.payload["data"]} if "data" in e.payload else {})))
+                if a.kind and e.payload.get("kind") != a.kind:
+                    continue
+                if a.replies_to is not None and e.payload.get("in_reply_to") != a.replies_to:
+                    continue
+                row = {"id": e.event_id, "from": e.sender_id, "at": int(e.issued_at), "kind": e.payload.get("kind"),
+                       "summary": e.payload.get("summary"), "files": [f.get("name") for f in e.payload.get("files", [])]}
+                if isinstance(e.payload.get("in_reply_to"), str):
+                    row["in_reply_to"] = e.payload["in_reply_to"]
+                print(json.dumps(row | ({"data": e.payload["data"]} if "data" in e.payload else {})))
         else:
-            match = [e for e in events(transport) if e.event_id == a.event_id]
-            if not match:
+            found = find_event(a.event_id, transport)
+            if found is None:
                 print(f"no signed event with that id (transport {transport})", file=sys.stderr)
                 return 1
-            print(pull(match[0], inbox_root()))
+            print(pull(found, inbox_root()))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

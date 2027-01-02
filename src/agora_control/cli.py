@@ -102,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("doctor", help="Inspect disk, T4 VRAM guard, installed cockpits, and live local services")
     sub.add_parser("goals", help="Validate and display the Elenchus Goal Register (GOALS.md / goals.yaml)")
 
-    p_route = sub.add_parser("route", help="Route a prompt under the 40% local JEPA-X/GWEN/GWAYA policy")
+    p_route = sub.add_parser("route", help="Route a prompt under the 40%% local JEPA-X/GWEN/GWAYA policy")
     p_route.add_argument("prompt", help="Task prompt to route")
     p_route.add_argument("--risk", choices=("low", "medium", "high"), default="medium")
 
@@ -162,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cver.add_argument("--cert", type=Path, default=None, help="Certificate JSON path")
 
     sub.add_parser("live-check", help="Run zero-VRAM live integration checks against local JEPA, Redis, Kafka, Ollama")
-    sub.add_parser("dream-verify", help="Verify P0 Null-Space LoRA + GRPO math invariants and 10->20->30->40% cascade config")
+    sub.add_parser("dream-verify", help="Verify P0 Null-Space LoRA + GRPO math invariants and 10->20->30->40%% cascade config")
 
     p_dtrain = sub.add_parser("dream-train", help="Execute live Dream Redis harvest + P0 LoRA/GRPO/DPO daily post-training")
     p_dtrain.add_argument("--mode", choices=("consolidate-only", "full-posttrain"), default="full-posttrain")
