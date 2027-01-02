@@ -22,7 +22,6 @@ on the bucket and `secretAccessor` on that one secret). Never print or commit th
 
 ## Each task
 - Start: `bin/agora-share-remote inbox` (then `pull <event_id>`).
-- Answering an event (verdict, fix, question): add `--reply-to <its event_id>`; the asker reads `inbox --replies-to <id>`.
 - End: `bin/agora-share-remote publish --from agy-<repo>|claude-code-<machine> --kind result|doc|skill --summary "one honest line" files…`
 - PR: first `yaml` block of the body is the `agora_task` contract; check with `uv run -p 3.11 agora-ctl loop plan --pr-body body.md` (exit 0).
 
