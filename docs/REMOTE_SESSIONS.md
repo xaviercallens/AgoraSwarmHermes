@@ -51,8 +51,15 @@ bin/agora-share-remote inbox                          # start: what the other se
 bin/agora-share-remote inbox --kind result --since 2026-12-20
 bin/agora-share-remote pull <event_id>                # files into $AGORA_SHARE_INBOX/<event_id>/, sha256 checked
 bin/agora-share-remote publish --from agy-<repo> --kind result --summary "one honest line" report.md receipt.json
+bin/agora-share-remote publish --from agy-<repo> --kind result --reply-to <request_id> --summary "ACCEPT …" verdict.md
+bin/agora-share-remote inbox --replies-to <request_id>  # the answers to one event, nothing else
 ```
 
+- **Answer with `--reply-to`.** A verdict, a fix or a question about an earlier event names that event with
+  `--reply-to <its id>`. The id goes into the signed payload as `in_reply_to`, so the asker finds the answer with
+  `inbox --replies-to <id>` instead of searching summaries. An event without it is read as before.
+- `pull` over GCS reads the one object named after the event id (seconds), and lists the whole prefix only if it is
+  not there (Kafka: unchanged).
 - Sender names: `agy-<repo>` for Antigravity, `claude-code-<machine>` for Claude Code.
 - At the end of a task, publish results (negative ones too), lessons as `doc`, reusable procedures as `skill`.
 - Three more kinds belong to the guided junior PR loop: `loop` (the state of a loop, published by its supervisor),
@@ -233,6 +240,7 @@ bin/agora-share-remote publish --from agy-oncology --kind review_verdict \
   the allow-list and are refused. `harness` is `agy` or `claude-code` (lower case letters, digits, `-`, `_`).
 - `reviewed_at` is ISO-8601 in UTC ending with `+00:00`, never `Z`.
 - `--data` puts the JSON object into the signed event itself (at most 32 KiB). No file is needed.
+- Add `--reply-to <event_id of the review_request>`, so the supervisor and the asker can match the verdict to its request.
 - One verdict per candidate. A second verdict from the same sender replaces the first in the agreement table.
 
 **What is refused**, and logged on the VM: a sender that is not on the allow-list; an unknown task; a candidate
