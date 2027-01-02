@@ -286,6 +286,21 @@ def _all_dead(pids, seconds=10.0) -> bool:
     return not any(_alive(p) for p in pids)
 
 
+def _survivors(pids) -> str:
+    """For a failed ``_all_dead``: state, parent, group and command of each process still alive."""
+    rows = []
+    for pid in pids:
+        if not _alive(pid):
+            continue
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+            rows.append(f"pid {pid} state {fields[0]} ppid {fields[1]} pgrp {fields[2]} cmd {cmd!r}")
+        except (OSError, IndexError) as exc:  # it died while being read
+            rows.append(f"pid {pid} unreadable ({type(exc).__name__})")
+    return "; ".join(rows) or "none"
+
+
 def _wait_for(path: Path, n: int, seconds=10.0) -> list[int]:
     end = time.time() + seconds
     while time.time() < end and (not path.exists() or len(path.read_text().split()) < n):
@@ -305,7 +320,8 @@ def test_run_kills_the_whole_process_group_on_timeout(runner, tmp_path):
         wave.run(["bash", "-c", _family(tmp_path / "pids")], timeout=1.5)
     assert time.time() - t0 < 15 and exc.value.timeout == 1.5
     pids = _wait_for(tmp_path / "pids", 2)
-    assert len(pids) == 2 and _all_dead(pids)                    # no orphan: subprocess.run would have left both
+    assert len(pids) == 2
+    assert _all_dead(pids), f"alive 10 s after the group kill: {_survivors(pids)}"  # subprocess.run would have left both
     # a command that ends in time is unchanged: return code, both streams, check=True
     cp = wave.run(["bash", "-c", "echo out; echo err >&2; exit 3"])
     assert (cp.returncode, cp.stdout, cp.stderr) == (3, "out\n", "err\n")
@@ -326,7 +342,8 @@ def test_an_interrupted_wait_kills_the_group_too(runner, tmp_path, monkeypatch):
     monkeypatch.setattr(proc, "communicate", interrupted)        # Ctrl-C, or SIGTERM turned into SystemExit
     with pytest.raises(KeyboardInterrupt):
         wave.communicate_or_kill(proc, 60)
-    assert proc.poll() is not None and _all_dead(pids)
+    assert proc.poll() is not None
+    assert _all_dead(pids), f"alive 10 s after the group kill (leader pid {proc.pid}): {_survivors(pids)}"
     wave.kill_group(proc)                                        # the group is gone: no error
     proc.stdout.close()
     proc.stderr.close()
@@ -355,7 +372,8 @@ def test_sandbox_commands_are_killed_as_a_group(runner, tmp_path):
                                                  cwd=tmp_path, env={"PATH": os.environ["PATH"]}, timeout_s=1,
                                                  use_unshare=False)
     assert rc is None and 4.5 <= seconds < 30 and out.startswith("started")     # the floor of 5 s is kept
-    assert _all_dead(_wait_for(tmp_path / "pids", 2))
+    pids = _wait_for(tmp_path / "pids", 2)
+    assert _all_dead(pids), f"alive 10 s after the group kill: {_survivors(pids)}"
     done = runner.wave.sandboxed(["bash", "-c", "echo fine"], cwd=tmp_path, env={"PATH": os.environ["PATH"]},
                                  timeout_s=30, use_unshare=False)
     assert done["rc"] == 0 and done["tail"] == "fine\n" and set(done) == {"rc", "seconds", "tail"}
