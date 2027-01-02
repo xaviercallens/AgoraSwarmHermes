@@ -12,6 +12,7 @@ import AgoraSpec.SecondBrainWiki
 import AgoraSpec.GovernanceAmcp
 import AgoraSpec.HardwareFinOpsNightly
 import AgoraSpec.QuantumVerificationGate
+import AgoraSpec.MemoryContextVersionC
 
 -- Module 1: EpistemicElenchus (13 theorems)
 #print axioms AgoraSpec.EpistemicElenchus.tier_chain_strict
@@ -82,3 +83,23 @@ import AgoraSpec.QuantumVerificationGate
 #print axioms AgoraSpec.QuantumVerificationGate.underestimated_eps_permits_false_rejection
 #print axioms AgoraSpec.QuantumVerificationGate.quantum_swarm_wave_soundness
 #print axioms AgoraSpec.QuantumVerificationGate.lesson_i4_quantum_sft_excludes_turn1_failures
+
+-- Module 7: MemoryContextVersionC (18 theorems — Version C Light Sovereign + RunuX/rusty-leveldb + AttentionMatter v2 + IP/CLA + End-to-End)
+#print axioms AgoraSpec.MemoryContextVersionC.runux_single_writer_step
+#print axioms AgoraSpec.MemoryContextVersionC.runux_single_writer_trace_invariant
+#print axioms AgoraSpec.MemoryContextVersionC.runux_capability_blocks_replay_and_forgery
+#print axioms AgoraSpec.MemoryContextVersionC.leveldb_writebatch_crc_fail_closed
+#print axioms AgoraSpec.MemoryContextVersionC.leveldb_snapshot_mvcc_isolation
+#print axioms AgoraSpec.MemoryContextVersionC.leveldb_snapshot_mvcc_batch_isolation
+#print axioms AgoraSpec.MemoryContextVersionC.durable_planes_zero_decay
+#print axioms AgoraSpec.MemoryContextVersionC.bitemporal_invalid_or_unsafe_excluded
+#print axioms AgoraSpec.MemoryContextVersionC.xsurvival_ltm_hygiene_and_forget_sound
+#print axioms AgoraSpec.MemoryContextVersionC.multiresolution_degradation_sound
+#print axioms AgoraSpec.MemoryContextVersionC.lane0_governance_never_evicted
+#print axioms AgoraSpec.MemoryContextVersionC.prefix_cache_stable_under_stm_update
+#print axioms AgoraSpec.MemoryContextVersionC.context_assembly_respects_num_ctx
+#print axioms AgoraSpec.MemoryContextVersionC.stm_reassembly_always_chronological
+#print axioms AgoraSpec.MemoryContextVersionC.feedback_learner_anti_wireheading
+#print axioms AgoraSpec.MemoryContextVersionC.cross_agent_handoff_security_and_isolation
+#print axioms AgoraSpec.MemoryContextVersionC.ip_core_encapsulation_and_scientific_license_sound
+#print axioms AgoraSpec.MemoryContextVersionC.version_c_end_to_end_certification
