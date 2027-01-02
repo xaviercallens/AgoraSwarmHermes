@@ -181,6 +181,21 @@ def test_claims_exclude_each_other(fake) -> None:
     assert cli("claim", "--pr", "7", "--by", "two words") == 1
 
 
+def test_the_producer_family_cannot_hold_the_review(fake) -> None:
+    own = comment(f"CLAUDE-PREND {CODE} claude-self")
+    assert state(FakeGh([own], body=CODE))["state"] == "WAITING"
+    gh = fake([own], body=CODE)
+    assert cli("claim", "--pr", "7", "--by", "agy-a", "--post") == 0 and len(gh.posted) == 1
+    gh = fake(body=CODE)
+    gh.rival = comment(f"CLAUDE-PREND {CODE} claude-self", "2027-01-02T12:00:04Z", cid=98)
+    assert cli("claim", "--pr", "7", "--by", "agy-a", "--post") == 0  # an older claim of the producer does not win
+
+
+def test_claim_refused_on_a_conflicting_pr(fake) -> None:
+    gh = fake(body=CODE, mergeable=False)
+    assert cli("claim", "--pr", "7", "--by", "agy-a", "--post") == 1 and gh.posted == []
+
+
 GOOD = f"AGY {CODE} RÉSERVES\n\n### Vérifié\n- a\n\n### Non vérifié\n- b\n"
 
 

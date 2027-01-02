@@ -125,9 +125,9 @@ def producer_of(pr: dict, found: dict[str, list[dict]]) -> str:
     return "agy" if "agy" in re.split(r"[/_-]", pr["head"].get("ref", "")) else "claude"
 
 
-def live_claim(found: dict[str, list[dict]], code: str, now: datetime) -> dict | None:
-    """The oldest claim of this code that is under CLAIM_HOURS old: the first to claim wins."""
-    fresh = [c for c in found["claim"] if c["code"] == code and now - utc(c["at"]) < timedelta(hours=CLAIM_HOURS)]
+def live_claim(found: dict[str, list[dict]], code: str, verifier: str, now: datetime) -> dict | None:
+    """The oldest claim of this code by the verifier's family that is under CLAIM_HOURS old: the first to claim wins."""
+    fresh = [c for c in found["claim"] if c["code"] == code and c["family"] == verifier and now - utc(c["at"]) < timedelta(hours=CLAIM_HOURS)]
     return fresh[0] if fresh else None
 
 
@@ -139,7 +139,7 @@ def state_of(repo: str, pr: dict, comments: list[dict], now: datetime) -> dict[s
     now_verdicts = [v for v in found["verdict"] if v["code"] == code]
     older = [v for v in found["verdict"] if v["code"] != code]
     requests = [r for r in found["request"] if r["code"] == code]
-    claim = live_claim(found, code, now)
+    claim = live_claim(found, code, OTHER[producer], now)
     asked = bool(requests) or code in (pr.get("body") or "")
     words = {v["verdict"] for v in now_verdicts}
     if len(words) > 1:
@@ -279,6 +279,8 @@ def cmd_claim(a: argparse.Namespace, now: datetime) -> int:
     row = state_of(a.repo, pr, comments, now)
     if pr["state"] != "open":
         return refused(f"PR {a.pr} is {pr['state']}")
+    if pr.get("mergeable") is False:
+        return refused(f"PR {a.pr} conflicts with its base; resolving it changes the code {row['code']}, so resolve first")
     if row["state"] == "CLAIMED" and row["claimed_by"] != a.by:
         return refused(f"{row['code']} is taken by {row['claimed_by']} (a claim lasts {CLAIM_HOURS} h)")
     if row["state"] in ("PASS", "RÉSERVES", "REJECT", "DISAGREE"):
@@ -289,7 +291,7 @@ def cmd_claim(a: argparse.Namespace, now: datetime) -> int:
     if a.post and row["state"] != "CLAIMED":
         post(a.repo, a.pr, line + "\n")
         # Two sessions can post at once: read again, the oldest claim wins.
-        winner = live_claim(read_comments(pages(f"{base(a.repo)}/issues/{a.pr}/comments")), row["code"], now)
+        winner = live_claim(read_comments(pages(f"{base(a.repo)}/issues/{a.pr}/comments")), row["code"], row["verifier"], now)
         if not winner or winner["by"] != a.by:
             return refused(f"{row['code']} was taken first by {winner['by'] if winner else 'nobody visible'}")
     print(line)
