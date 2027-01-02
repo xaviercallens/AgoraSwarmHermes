@@ -26,7 +26,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from collections.abc import Callable, Mapping, Sequence
-import fcntl
+from agora_control import _flock as fcntl
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any

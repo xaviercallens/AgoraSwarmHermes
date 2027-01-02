@@ -7,7 +7,7 @@ Nothing here is ever edited or deleted.
 from __future__ import annotations
 
 import datetime as dt
-import fcntl
+from agora_control import _flock as fcntl
 import json
 import os
 from collections import Counter

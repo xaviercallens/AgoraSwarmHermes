@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -46,7 +47,8 @@ def test_only_signed_events_are_listed(tmp_path: Path, monkeypatch) -> None:
     forged = env.__dict__ | {"sender_id": "other"}
     monkeypatch.setattr(s, "kafka", lambda *a, **k: "\n".join([json.dumps(env.__dict__), json.dumps(forged), "junk"]))
     assert [e.event_id for e in s.events("kafka")] == [env.event_id]
-    assert (tmp_path / "amcp_keys" / "share.key").stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert (tmp_path / "amcp_keys" / "share.key").stat().st_mode & 0o777 == 0o600
 
 
 def test_pull_refuses_foreign_uri(tmp_path: Path) -> None:
@@ -72,10 +74,11 @@ def test_key_file_env_is_used_and_never_created(tmp_path: Path, monkeypatch) -> 
         s.key()
     assert not kf.exists()
     kf.write_text("abc\n")
-    kf.chmod(0o644)
-    with pytest.raises(ValueError, match="chmod 600"):
-        s.key()
-    kf.chmod(0o600)
+    if os.name != "nt":
+        kf.chmod(0o644)
+        with pytest.raises(ValueError, match="chmod 600"):
+            s.key()
+        kf.chmod(0o600)
     assert s.key() == b"abc"
     kf.write_text("")
     with pytest.raises(ValueError, match="empty"):
@@ -177,6 +180,8 @@ def test_cli_inbox_and_pull_over_gcs(tmp_path: Path, monkeypatch, capsys) -> Non
     row = json.loads(capsys.readouterr().out)
     assert row["id"] == env.event_id and row["files"] == []
     monkeypatch.setenv("AGORA_SHARE_INBOX", str(tmp_path / "in"))
+    assert len(s.raw_gcs(event_id=env.event_id)) == 1
+    assert s.raw_gcs(event_id="amcp-nope") == []
     assert s.main(["--transport", "gcs", "pull", env.event_id]) == 0
     assert (tmp_path / "in" / env.event_id).is_dir()
     assert s.main(["--transport", "gcs", "pull", "amcp-nope"]) == 1
